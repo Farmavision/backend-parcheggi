@@ -117,7 +117,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 "anchoredSteps" to 0,
                 "nPassi" to p.getInt("n_passi", 50).coerceIn(5, 500),
                 "t0PassiSec" to p.getInt("t0_passi_sec", 30).coerceIn(5, 300),
+                "tGpsNoStepSec" to p.getInt("tgps_senzapasso_sec", 30).coerceIn(10, 180),
                 "tCountdownSec" to p.getInt("t_countdown_sec", 30).coerceIn(5, 120),
+                "autoReleaseDelaySec" to p.getInt("auto_release_delay_s", 60).coerceIn(5, 600),
                 "kRetroProiezioneParcheggio" to (try { p.getFloat("k_retro_proiezione_parcheggio", 1.0f) } catch (_: Exception) { 1.0f }).coerceIn(0.0f, 2.5f).toDouble(),
                 "isCharging" to false,
                 "departureCountdownActive" to false,
@@ -222,6 +224,25 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     // [AUDIT_FIXES_V1]
     private var activeRingtone: android.media.Ringtone? = null
     private var ringtoneStopRunnable: Runnable? = null
+
+    // [DEPARTURE_SYNC_FIX_V1]
+    private var lastRemoteSettingsSyncMs: Long = 0L
+    private val recentMotionSamples = mutableListOf<NativeGpsSample>()
+    private var movingGpsVerifyActive: Boolean = false
+    private var movingWalkStartMs: Long = 0L
+    private var lastMovingVerifyCooldownMs: Long = 0L
+    private var movingVerifyTimeoutRunnable: Runnable? = null
+    private val movingVerifyLocationCallback = object : LocationCallback() {
+        override fun onLocationResult(result: LocationResult) {
+            val loc = result.lastLocation ?: return
+            lastKnownUserLocation = loc
+            val spd = checkVehicleDepartureFromGps(loc)
+            currentSpeedKmh = spd
+            if (userActivityState != STATE_IN_CAR) {
+                persistAndBroadcastState(forceNotification = false)
+            }
+        }
+    }
 
     // [K_RETRO_PARKING_V1]
     private data class WalkFixSample(
@@ -379,6 +400,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         registerStepSensors()
         registerReceivers()
         registerWifiNetworkCallback()
+        syncRemoteSystemSettingsIfNeeded(force = true)
         startGeofenceSyncWatchdog()
 
         evaluateConnectedWifiState()
@@ -401,6 +423,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         if (instance === this) instance = null
         stopNoStepGpsWindow()
         stopGeofenceApproachMonitor()
+        stopMovingVerifyGps()
         stopPassiveInCarLocation()
         stopParkingCaptureSession()
         updateDynamicAccelerometerRegistration(shouldListen = false)
@@ -449,7 +472,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         val coords = getParkedLatLon()
         return hashMapOf(
             "userActivityState" to userActivityState,
-            "gpsActive" to (gpsHighAccuracyActive || approachMonitorMode == 2 || parkingCaptureGpsActive),
+            "gpsActive" to (gpsHighAccuracyActive || approachMonitorMode == 2 || parkingCaptureGpsActive || movingGpsVerifyActive),
             "gpsRemainingSec" to gpsWindowRemainingSec,
             "gpsCycle" to noStepGpsCycleCount,
             "speedKmh" to currentSpeedKmh.toDouble(),
@@ -472,8 +495,10 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             "nPassi" to getNPassi(),
             "t0PassiSec" to getT0PassiSec(),
             "deltaGpsM" to getDeltaGpsMeters().toInt(),
+            "tGpsNoStepSec" to getTGpsNoStepSec(),
             "tGraziaMin" to getTGraziaMin(),
             "tCountdownSec" to getTCountdownSec(),
+            "autoReleaseDelaySec" to prefs.getInt("auto_release_delay_s", 60).coerceIn(5, 600),
             "kRetroProiezioneParcheggio" to getKRetroProiezioneParcheggio().toDouble(),
             "isCharging" to isDeviceCharging,
             "departureCountdownActive" to (departureCountdownRemainingSec > 0),
@@ -678,8 +703,10 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         } else {
             evaluateConnectedWifiState()
         }
-        if (args.containsKey("hasParked")) {
+        if (args.containsKey("hasParked") || args["clearParking"] == true) {
             persistAndBroadcastState(forceNotification = true)
+        } else if (args.containsKey("tCountdownSec") || args.containsKey("tGraziaMin") || args.containsKey("kRetroProiezioneParcheggio") || args.containsKey("nPassi")) {
+            persistAndBroadcastState(forceNotification = false)
         }
         return buildSnapshotMap()
     }
@@ -815,6 +842,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         anchoredStationaryState = null
         noStepGpsCycleCount = 0
         gpsRestingAfterAnalysis = true
+        isWalking = false
+        recentWindowSteps = 0
+        boutStepsSinceStationary = 0
+        stepStoppedRunnable?.let { handler.removeCallbacks(it); stepStoppedRunnable = null }
+        recentMotionSamples.clear()
+        stopMovingVerifyGps()
         stopNoStepGpsWindow()
         stopGeofenceApproachMonitor()
         updateDynamicAccelerometerRegistration(shouldListen = false)
@@ -1163,12 +1196,13 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         scheduleWalkStopTimeout()
 
         if (userActivityState == STATE_IN_CAR) {
-            if (inCarDepartureConfirmedForSession) {
+            if (departureCountdownRemainingSec > 0) {
+                // Durante Tcountdown (silenzio-assenso con solo tasto NEGA), vibrazioni/passi non annullano il countdown
+                persistAndBroadcastState(forceNotification = false)
+            } else if (inCarDepartureConfirmedForSession) {
                 handleCanaleCStepInCar(stepDelta, eventElapsedNs)
-            } else if (recentWindowSteps >= 6) {
-                stopDepartureCountdown(clearNotif = true)
+            } else if (recentWindowSteps >= 8) {
                 stopPassiveInCarLocation()
-                inCarDepartureConfirmedForSession = false
                 isWalking = true
                 gpsRestingAfterAnalysis = false
                 evaluateNoFixedWifiAlgorithm()
@@ -1178,9 +1212,19 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             return
         }
 
+        if ((gpsHighAccuracyActive || movingGpsVerifyActive) && currentSpeedKmh >= 14.0f) {
+            return
+        }
+
         if (recentWindowSteps >= 3) {
+            if (!isWalking) {
+                movingWalkStartMs = now
+            }
             isWalking = true
             evaluateNoFixedWifiAlgorithm()
+            if (!hasActiveParking() && !movingGpsVerifyActive && (now - movingWalkStartMs) >= 14_000L && (now - lastMovingVerifyCooldownMs) >= 40_000L) {
+                startMovingVehicleVerifyGps()
+            }
         } else {
             persistAndBroadcastState(forceNotification = false)
         }
@@ -1208,7 +1252,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         val lz = az - gravZ
         val linearAcc = sqrt(lx * lx + ly * ly + lz * lz)
 
-        if (linearAcc > 1.35f) {
+        val accWakeThreshold = if (hasActiveParking()) 0.85f else 1.15f
+        if (linearAcc > accWakeThreshold) {
             val now = System.currentTimeMillis()
             if (now - lastInertialHitMs > 3_000L) {
                 inertialWakeupHits = 1
@@ -1600,8 +1645,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     private fun handleFusedLocation(loc: Location) {
         lastKnownUserLocation = loc
-        val instKmh = if (loc.hasSpeed()) max(0f, loc.speed * 3.6f) else 0f
+        val instKmh = checkVehicleDepartureFromGps(loc)
         currentSpeedKmh = instKmh
+        if (userActivityState == STATE_IN_CAR) return
         if (gpsHighAccuracyActive) {
             if (loc.accuracy <= 35f || gpsWindowSamples.isEmpty()) {
                 gpsWindowSamples.add(NativeGpsSample(System.currentTimeMillis(), loc.latitude, loc.longitude, instKmh, loc.accuracy))
@@ -1629,6 +1675,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     private fun handleApproachLocation(loc: Location) {
         lastKnownUserLocation = loc
+        val instKmh = checkVehicleDepartureFromGps(loc)
+        currentSpeedKmh = instKmh
+        if (userActivityState == STATE_IN_CAR) return
         evaluateDistanceToParkedCar(loc)
         persistAndBroadcastState(forceNotification = false)
     }
@@ -1670,7 +1719,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             !inHomeExitAntiOverlap &&
             !awaitingGeofenceExitBeforeTrigger2
         if (!isOnFixedWifi() && canFireGeofenceTrigger && recentMove && dist <= r) {
-            stopGeofenceApproachMonitor()
+            if (userActivityState == STATE_MOVING) applyApproachLocationRequest(2) else stopGeofenceApproachMonitor()
             triggerReleaseConfirmationPrompt()
             return
         }
@@ -1685,7 +1734,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
         if (userActivityState == STATE_MOVING && !isOnFixedWifi()) {
             val delta = getDeltaGpsMeters()
-            val allowHighAccForEta = isLeavingSoonActive || (!promptShownForCurrentSession && !awaitingGeofenceExitBeforeTrigger2)
+            val nearParkedCar = dist <= 75f
+            val allowHighAccForEta = isLeavingSoonActive || nearParkedCar || (!promptShownForCurrentSession && !awaitingGeofenceExitBeforeTrigger2)
             val desired = if (!allowHighAccForEta) {
                 1
             } else if (approachMonitorMode == 2) {
@@ -1734,7 +1784,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
         val r = getGeofenceRadiusMeters()
         val delta = getDeltaGpsMeters()
-        val allowHighAcc = isLeavingSoonActive || !promptShownForCurrentSession
+        val nearParkedCar = lastDistanceFromCarMeters == null || lastDistanceFromCarMeters!! <= 75f
+        val allowHighAcc = isLeavingSoonActive || nearParkedCar || !promptShownForCurrentSession
         val desired = if (!allowHighAcc) 1 else if (lastDistanceFromCarMeters == null || lastDistanceFromCarMeters!! <= r + delta) 2 else 1
         if (approachMonitorMode != desired) applyApproachLocationRequest(desired)
     }
@@ -2130,9 +2181,13 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
         if (p1 == null) {
             if (!forceCommit) return
-            val fb = captureBestFix ?: pickFallbackRecentLocation(maxAgeSec = 90L)
-            exitInCarAfterConfirmedWalkParking()
-            if (fb != null) {
+            val fb = captureBestFix
+            val nowNs = SystemClock.elapsedRealtimeNanos()
+            val freshSlowFix = fb != null &&
+                (nowNs - fb.elapsedRealtimeNanos) <= 10_000_000_000L &&
+                (!fb.hasSpeed() || (fb.speed * 3.6f) < 8.0f)
+            if (freshSlowFix && fb != null) {
+                exitInCarAfterConfirmedWalkParking()
                 finalizeAutoParkingSpot(
                     lat = fb.latitude,
                     lon = fb.longitude,
@@ -2140,7 +2195,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                     detectionMethod = "AUTO_STEPS_P1_FALLBACK",
                     telemetry = buildTelemetryJson(
                         channel = "SENSORS_2PHASE",
-                        source = "COARSE_OR_RECENT_FALLBACK",
+                        source = "COARSE_SLOW_FALLBACK",
                         finalLat = fb.latitude,
                         finalLon = fb.longitude,
                         p1Lat = fb.latitude,
@@ -2151,6 +2206,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 )
             } else {
                 stopParkingCaptureSession()
+                persistAndBroadcastState(forceNotification = false)
             }
             return
         }
@@ -2360,6 +2416,149 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
     }
 
+    private fun startMovingVehicleVerifyGps() {
+        if (movingGpsVerifyActive || gpsHighAccuracyActive || isOnFixedWifi() || userActivityState == STATE_IN_CAR || !hasLocationPermissionForParking()) return
+        movingGpsVerifyActive = true
+        try {
+            val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1_500L)
+                .setMinUpdateIntervalMillis(800L)
+                .build()
+            fusedLocationClient.requestLocationUpdates(req, movingVerifyLocationCallback, Looper.getMainLooper())
+        } catch (_: Exception) {
+            movingGpsVerifyActive = false
+            return
+        }
+        movingVerifyTimeoutRunnable?.let { handler.removeCallbacks(it) }
+        movingVerifyTimeoutRunnable = Runnable {
+            lastMovingVerifyCooldownMs = System.currentTimeMillis()
+            stopMovingVerifyGps()
+            persistAndBroadcastState(forceNotification = false)
+        }
+        handler.postDelayed(movingVerifyTimeoutRunnable!!, 12_000L)
+        persistAndBroadcastState(forceNotification = false)
+    }
+
+    private fun stopMovingVerifyGps() {
+        movingVerifyTimeoutRunnable?.let { handler.removeCallbacks(it) }
+        movingVerifyTimeoutRunnable = null
+        if (!movingGpsVerifyActive) return
+        movingGpsVerifyActive = false
+        try {
+            fusedLocationClient.removeLocationUpdates(movingVerifyLocationCallback)
+        } catch (_: Exception) {}
+    }
+
+    private fun checkVehicleDepartureFromGps(loc: Location): Float {
+        val nowMs = System.currentTimeMillis()
+        val nowNs = SystemClock.elapsedRealtimeNanos()
+        val ageNs = nowNs - loc.elapsedRealtimeNanos
+        val dopplerKmh = if (loc.hasSpeed()) max(0f, loc.speed * 3.6f) else 0f
+        if (ageNs > 6_000_000_000L || loc.accuracy > 40f) {
+            return dopplerKmh
+        }
+
+        while (recentMotionSamples.isNotEmpty() && (nowMs - recentMotionSamples.first().timestampMs) > 25_000L) {
+            recentMotionSamples.removeAt(0)
+        }
+
+        var effectiveKmh = dopplerKmh
+        if (!loc.hasSpeed() && recentMotionSamples.isNotEmpty()) {
+            val prev = recentMotionSamples.last()
+            val dtSec = (nowMs - prev.timestampMs) / 1000.0f
+            if (dtSec >= 1.8f) {
+                val segDist = distanceMetersBetween(prev.lat, prev.lon, loc.latitude, loc.longitude)
+                if (segDist > (loc.accuracy + prev.accuracy)) {
+                    effectiveKmh = (segDist / dtSec) * 3.6f
+                }
+            }
+        }
+
+        recentMotionSamples.add(NativeGpsSample(nowMs, loc.latitude, loc.longitude, effectiveKmh, loc.accuracy))
+
+        if (userActivityState == STATE_MOVING && approachMonitorMode == 1 && effectiveKmh >= 14.0f) {
+            applyApproachLocationRequest(2)
+        }
+
+        if (!isOnFixedWifi() && userActivityState != STATE_IN_CAR && !(isCarBtConnected && btDeniedUntilDisconnect)) {
+            val accurate = recentMotionSamples.filter { it.accuracy <= 28f }
+            if (accurate.size >= 3) {
+                val tail3 = accurate.takeLast(3)
+                val first = accurate.first()
+                val netFromFirst = distanceMetersBetween(first.lat, first.lon, loc.latitude, loc.longitude)
+                val netFromParked = getParkedLatLon()?.let { distanceMetersBetween(it.first, it.second, loc.latitude, loc.longitude) } ?: 0f
+                val nearStallContext = passedThroughStall || (lastDistanceFromCarMeters != null && lastDistanceFromCarMeters!! <= 140f)
+                val effectiveDisp = if (nearStallContext) max(netFromFirst, netFromParked) else netFromFirst
+                val minDisp = max(38f, first.accuracy + loc.accuracy + 8f)
+                if (tail3.all { it.speedKmh >= 15.0f } && tail3.last().speedKmh >= 16.5f && effectiveDisp >= minDisp) {
+                    carPromptShownInCurrentBout = true
+                    enterInCarWithDepartureCountdown(source = "gps")
+                    return effectiveKmh
+                }
+            }
+        }
+        return effectiveKmh
+    }
+
+    private fun syncRemoteSystemSettingsIfNeeded(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && (now - lastRemoteSettingsSyncMs) < 45_000L) return
+        lastRemoteSettingsSyncMs = now
+        Thread {
+            try {
+                val conn = (URL("https://parknow-api.onrender.com/api/admin/settings").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                }
+                if (conn.responseCode == 200) {
+                    val raw = conn.inputStream.bufferedReader().use { it.readText() }
+                    val root = JSONObject(raw)
+                    val cfg = root.optJSONObject("settings") ?: root
+                    handler.post {
+                        val ed = prefs.edit()
+                        var changed = false
+                        fun syncInt(key: String, minV: Int, maxV: Int, defV: Int) {
+                            if (!cfg.isNull(key)) {
+                                val v = cfg.optDouble(key, Double.NaN)
+                                if (!v.isNaN()) {
+                                    val clamped = v.toInt().coerceIn(minV, maxV)
+                                    if (prefs.getInt(key, defV) != clamped) {
+                                        ed.putInt(key, clamped)
+                                        changed = true
+                                    }
+                                }
+                            }
+                        }
+                        syncInt("tgps_senzapasso_sec", 10, 180, 30)
+                        syncInt("n_passi", 5, 500, 50)
+                        syncInt("t0_passi_sec", 5, 300, 30)
+                        syncInt("geofence_radius_m", 20, 2000, 100)
+                        syncInt("delta_gps_m", 50, 500, 150)
+                        syncInt("t_grazia_min", 1, 60, 5)
+                        syncInt("t_countdown_sec", 5, 120, 30)
+                        syncInt("auto_release_delay_s", 5, 600, 60)
+                        if (!cfg.isNull("k_retro_proiezione_parcheggio")) {
+                            val kv = cfg.optDouble("k_retro_proiezione_parcheggio", Double.NaN)
+                            if (!kv.isNaN()) {
+                                val kf = kv.toFloat().coerceIn(0.0f, 2.5f)
+                                val prevK = getKRetroProiezioneParcheggio()
+                                if (abs(prevK - kf) > 0.0005f) {
+                                    ed.putFloat("k_retro_proiezione_parcheggio", kf)
+                                    changed = true
+                                }
+                            }
+                        }
+                        if (changed) {
+                            ed.apply()
+                            persistAndBroadcastState(forceNotification = false)
+                        }
+                    }
+                }
+                conn.disconnect()
+            } catch (_: Exception) {}
+        }.start()
+    }
+
     private fun postAutoParkedSpotToServer(
         lat: Double,
         lon: Double,
@@ -2368,27 +2567,36 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         telemetry: JSONObject
     ) {
         val uid = resolveActiveUserId()
+        val body = JSONObject().apply {
+            put("userId", uid)
+            put("latitude", safeJsonNum(lat, 7))
+            put("longitude", safeJsonNum(lon, 7))
+            put("detectionMethod", detectionMethod)
+            put("accuracyM", safeJsonNum(accuracyM.toDouble(), 1))
+            put("telemetry", telemetry)
+        }.toString()
         Thread {
-            try {
-                val conn = (URL("https://parknow-api.onrender.com/api/parking/park").openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 9000
-                    readTimeout = 9000
-                    setRequestProperty("Content-Type", "application/json")
-                    doOutput = true
+            val delays = longArrayOf(0L, 2_500L, 4_500L)
+            for (d in delays) {
+                if (d > 0L) {
+                    try { Thread.sleep(d) } catch (_: Exception) {}
                 }
-                val body = JSONObject().apply {
-                    put("userId", uid)
-                    put("latitude", safeJsonNum(lat, 7))
-                    put("longitude", safeJsonNum(lon, 7))
-                    put("detectionMethod", detectionMethod)
-                    put("accuracyM", safeJsonNum(accuracyM.toDouble(), 1))
-                    put("telemetry", telemetry)
-                }.toString()
-                conn.outputStream.use { it.write(body.toByteArray()) }
-                conn.responseCode
-                conn.disconnect()
-            } catch (_: Exception) {}
+                var ok = false
+                try {
+                    val conn = (URL("https://parknow-api.onrender.com/api/parking/park").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 9000
+                        readTimeout = 9000
+                        setRequestProperty("Content-Type", "application/json")
+                        doOutput = true
+                    }
+                    conn.outputStream.use { it.write(body.toByteArray()) }
+                    val code = conn.responseCode
+                    conn.disconnect()
+                    if (code in 200..299) ok = true
+                } catch (_: Exception) {}
+                if (ok) break
+            }
         }.start()
     }
 
@@ -2512,6 +2720,10 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         triggerServerRelease(0)
         showDepartureReleasedNotification()
         resetSessionFlagsAndClearParking()
+        if (userActivityState == STATE_IN_CAR) {
+            inCarDepartureConfirmedForSession = true
+            startPassiveInCarLocation()
+        }
         persistAndBroadcastState(forceNotification = true)
     }
 
@@ -2764,6 +2976,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         geofenceWatchdogRunnable = object : Runnable {
             override fun run() {
                 registerStepSensors()
+                syncRemoteSystemSettingsIfNeeded(force = false)
                 syncRemoteActiveParkingIfNeeded(force = false)
                 syncNativeGeofenceWithActiveParking()
                 evaluateConnectedWifiState()
@@ -2887,35 +3100,44 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     private fun triggerServerRelease(minutes: Int) {
         val uid = resolveActiveUserId()
+        val endpoint = if (minutes <= 0) {
+            "https://parknow-api.onrender.com/api/parking/release"
+        } else {
+            "https://parknow-api.onrender.com/api/parking/confirm-release"
+        }
+        val body = if (minutes <= 0) {
+            JSONObject().apply {
+                put("userId", uid)
+                put("triggerSource", "NATIVE_AUTO_DEPARTURE")
+            }.toString()
+        } else {
+            JSONObject().apply {
+                put("userId", uid)
+                put("availableInMinutes", minutes)
+            }.toString()
+        }
         Thread {
-            try {
-                val endpoint = if (minutes <= 0) {
-                    "https://parknow-api.onrender.com/api/parking/release"
-                } else {
-                    "https://parknow-api.onrender.com/api/parking/confirm-release"
+            val delays = longArrayOf(0L, 2_500L, 4_500L)
+            for (d in delays) {
+                if (d > 0L) {
+                    try { Thread.sleep(d) } catch (_: Exception) {}
                 }
-                val url = URL(endpoint)
-                val conn = url.openConnection() as HttpURLConnection
-                conn.requestMethod = "POST"
-                conn.connectTimeout = 8000
-                conn.readTimeout = 8000
-                conn.setRequestProperty("Content-Type", "application/json")
-                conn.doOutput = true
-                val body = if (minutes <= 0) {
-                    JSONObject().apply {
-                        put("userId", uid)
-                        put("triggerSource", "NATIVE_AUTO_DEPARTURE")
-                    }.toString()
-                } else {
-                    JSONObject().apply {
-                        put("userId", uid)
-                        put("availableInMinutes", minutes)
-                    }.toString()
-                }
-                conn.outputStream.use { it.write(body.toByteArray()) }
-                conn.responseCode
-                conn.disconnect()
-            } catch (_: Exception) {}
+                var ok = false
+                try {
+                    val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 9000
+                        readTimeout = 9000
+                        setRequestProperty("Content-Type", "application/json")
+                        doOutput = true
+                    }
+                    conn.outputStream.use { it.write(body.toByteArray()) }
+                    val code = conn.responseCode
+                    conn.disconnect()
+                    if (code in 200..299 || code == 404) ok = true
+                } catch (_: Exception) {}
+                if (ok) break
+            }
         }.start()
     }
 

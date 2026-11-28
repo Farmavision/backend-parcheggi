@@ -258,14 +258,30 @@ class SensorFusionEngine extends ChangeNotifier {
     currentSpeedKmh = (snap['speedKmh'] as num?)?.toDouble() ?? 0.0;
     sessionSteps = (snap['sessionSteps'] as num?)?.toInt() ?? 0;
     anchoredPendingSteps = (snap['anchoredSteps'] as num?)?.toInt() ?? 0;
+    // [DEPARTURE_SYNC_FIX_V1]
+    if (snap['tGpsNoStepSec'] != null) tGpsNoStepSec = (snap['tGpsNoStepSec'] as num).toInt();
     if (snap['nPassi'] != null) nPassi = (snap['nPassi'] as num).toInt();
     if (snap['t0PassiSec'] != null) t0PassiSec = (snap['t0PassiSec'] as num).toInt();
     if (snap['geofenceRadiusM'] != null) geofenceRadiusMeters = (snap['geofenceRadiusM'] as num).toDouble();
     if (snap['deltaGpsM'] != null) deltaGpsMeters = (snap['deltaGpsM'] as num).toInt();
     if (snap['tGraziaMin'] != null) tGraziaMin = (snap['tGraziaMin'] as num).toInt();
-    if (snap['tCountdownSec'] != null) tCountdownSec = (snap['tCountdownSec'] as num).toInt();
+    if (snap['tCountdownSec'] != null) {
+      final newTc = (snap['tCountdownSec'] as num).toInt();
+      if (tCountdownSec != newTc) {
+        tCountdownSec = newTc;
+        SharedPreferences.getInstance().then((p) => p.setInt('t_countdown_sec', newTc));
+      }
+    }
     if (snap['kRetroProiezioneParcheggio'] != null) {
-      kRetroProiezioneParcheggio = (snap['kRetroProiezioneParcheggio'] as num).toDouble();
+      final newKr = (snap['kRetroProiezioneParcheggio'] as num).toDouble();
+      if (kRetroProiezioneParcheggio != newKr) {
+        kRetroProiezioneParcheggio = newKr;
+        SharedPreferences.getInstance().then((p) => p.setDouble('k_retro_proiezione_parcheggio', newKr));
+      }
+    }
+    if (snap['autoReleaseDelaySec'] != null) {
+      final newAr = (snap['autoReleaseDelaySec'] as num).toInt();
+      SharedPreferences.getInstance().then((p) => p.setInt('auto_release_delay_s', newAr));
     }
     if (snap['isCharging'] != null) isDeviceCharging = snap['isCharging'] == true;
     departureCountdownActive = snap['departureCountdownActive'] == true;
@@ -352,14 +368,6 @@ class SensorFusionEngine extends ChangeNotifier {
         'uiDetectedWifiSsid': currentConnectedWifiSsid ?? '',
         'carBtMac': targetCarBluetoothMac ?? '',
         'autoShareEnabled': autoShareEnabled,
-        'tGpsNoStepSec': tGpsNoStepSec,
-        'nPassi': nPassi,
-        't0PassiSec': t0PassiSec,
-        'geofenceRadiusM': geofenceRadiusMeters.round(),
-        'deltaGpsM': deltaGpsMeters,
-        'tGraziaMin': tGraziaMin,
-        'tCountdownSec': tCountdownSec,
-        'kRetroProiezioneParcheggio': kRetroProiezioneParcheggio,
         'ignoredWifis': _ignoredWifis,
         if (clearParking) 'clearParking': true,
         if (!clearParking && parkedLat != null && parkedLon != null) 'parkedLat': parkedLat,
