@@ -249,7 +249,9 @@ app.get('/api/parking/nearby', async (req, res) => {
     const result = (lat && lon)
       ? formatted.filter(s => s.distanceMeters <= parseFloat(radius)).sort((a, b) => a.distanceMeters - b.distanceMeters)
       : formatted;
-    res.json({ count: result.length, appliedRadius: Number(radius), tStalloLiberoSec, tStalloForseLiberoSec, spots: result });
+    // [GEOFENCE_SOLID_V4]
+    const feeSearch = Number(settings.fee_search ?? settings.search_fee ?? 5);
+    res.json({ count: result.length, appliedRadius: Number(radius), feeSearch, tStalloLiberoSec, tStalloForseLiberoSec, spots: result });
   } catch (err) {
     res.status(500).json({ error: 'Errore interno del database' });
   }

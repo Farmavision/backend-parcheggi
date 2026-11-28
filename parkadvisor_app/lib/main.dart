@@ -56,6 +56,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       onManualReleaseConfirmed: _handleManualReleaseConfirmed,
       onEtaUpdated: _handleEtaUpdated,
       onCarReleased: _handleCarReleased,
+      onNativeParkingCleared: _handleNativeParkingCleared,
       onAutoShareSkipped: _handleAutoShareSkipped,
       onUnknownWifiDetected: _promptSaveUnknownWifi,
       onUnknownBluetoothDetected: _promptSaveUnknownBluetooth,
@@ -65,6 +66,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       if (!mounted) return;
       setState(() {});
       _syncDepartureFullScreenAlert();
+      _syncReleaseAlertDismissal();
     });
     _initApp();
     _antiFraudWatchTimer = Timer.periodic(const Duration(seconds: 15), (_) => _checkPendingReleaseExpiration());
@@ -419,35 +421,72 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     } catch (_) {}
   }
 
+  // [GEOFENCE_SOLID_V4]
+  BuildContext? _releaseAlertCtx;
+  bool _isReleaseAlertOpen = false;
+
+  void _syncReleaseAlertDismissal() {
+    if (!_isReleaseAlertOpen) return;
+    if (!_sensorEngine.isCarParked ||
+        _sensorEngine.isManualReleaseConfirmed ||
+        _sensorEngine.departureCountdownActive ||
+        _sensorEngine.nativeGraceRearmActive) {
+      final ctx = _releaseAlertCtx;
+      _releaseAlertCtx = null;
+      _isReleaseAlertOpen = false;
+      if (ctx != null && ctx.mounted) {
+        Navigator.of(ctx).pop();
+      }
+    }
+  }
+
   Future<void> _handleApproachingCar100m(int estimatedMinutes) async {
     if (!mounted) return;
+    if (_isReleaseAlertOpen && _releaseAlertCtx != null && _releaseAlertCtx!.mounted) {
+      Navigator.of(_releaseAlertCtx!).pop();
+    }
+    _isReleaseAlertOpen = true;
+    bool actionChosen = false;
     SystemSound.play(SystemSoundType.alert);
     HapticFeedback.heavyImpact();
     final minLabel = estimatedMinutes == 1 ? '1 minuto' : '$estimatedMinutes minuti';
+    final liveTitle = _sensorEngine.releasePromptTitle;
+    final liveBody = _sensorEngine.releasePromptBody;
     showDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        icon: const Icon(Icons.notifications_active, color: Colors.orange, size: 34),
-        title: const Text('Stai lasciando il parcheggio?'),
-        content: Text('Rilevato stato In Movimento (arrivo stimato in $minLabel).\n\nConferma per segnalare lo stallo in rilascio o rifiuta se non stai prendendo l\'auto.'),
-        actions: [
-          TextButton(
-            onPressed: () {
-              _sensorEngine.cancelAutoRelease();
-              Navigator.pop(ctx);
-            },
-            child: const Text('Rifiuta / Non parto'),
-          ),
-          ElevatedButton(
-            onPressed: () {
-              _sensorEngine.confirmManualRelease(estimatedMinutes);
-              Navigator.pop(ctx);
-            },
-            child: const Text('Conferma Rilascio'),
-          ),
-        ],
-      ),
-    );
+      builder: (ctx) {
+        _releaseAlertCtx = ctx;
+        return AlertDialog(
+          icon: const Icon(Icons.notifications_active, color: Colors.orange, size: 34),
+          title: Text(liveTitle),
+          content: Text('$liveBody\n\nArrivo stimato all\'auto: $minLabel.'),
+          actions: [
+            TextButton(
+              onPressed: () {
+                actionChosen = true;
+                _sensorEngine.cancelAutoRelease();
+                Navigator.pop(ctx);
+              },
+              child: const Text('Rifiuta / Non parto'),
+            ),
+            ElevatedButton(
+              onPressed: () {
+                actionChosen = true;
+                _sensorEngine.confirmManualRelease(estimatedMinutes);
+                Navigator.pop(ctx);
+              },
+              child: const Text('Conferma Rilascio'),
+            ),
+          ],
+        );
+      },
+    ).whenComplete(() {
+      _isReleaseAlertOpen = false;
+      _releaseAlertCtx = null;
+      if (!actionChosen) {
+        _sensorEngine.silenceReleaseAlarmOnly();
+      }
+    });
   }
 
   Future<void> _handleManualReleaseConfirmed(int minutes) async {
@@ -468,6 +507,23 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         body: json.encode({'userId': _userId, 'availableInMinutes': minutes}),
       );
     } catch (_) {}
+  }
+
+  Future<void> _handleNativeParkingCleared({required bool isNativeAutoRelease}) async {
+    Future.delayed(const Duration(milliseconds: 1400), () {
+      if (mounted) _loadLocalAndRemoteUser();
+    });
+    Future.delayed(const Duration(milliseconds: 4500), () {
+      if (mounted) _loadLocalAndRemoteUser();
+    });
+    if (isNativeAutoRelease && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: Colors.green.shade700,
+          content: const Text('Ripartenza confermata: parcheggio liberato sulla mappa.'),
+        ),
+      );
+    }
   }
 
   Future<void> _handleCarReleased() async {

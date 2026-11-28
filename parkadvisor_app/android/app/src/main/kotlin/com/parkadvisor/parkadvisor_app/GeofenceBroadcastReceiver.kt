@@ -1,8 +1,10 @@
 package com.parkadvisor.parkadvisor_app
 
+// [GEOFENCE_SOLID_V4]
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import androidx.core.content.ContextCompat
 
 class GeofenceBroadcastReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -10,10 +12,13 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
         if (svc != null) {
             svc.onExternalGeofenceIntent(intent)
         } else {
-            val fwd = Intent(FixedWifiMonitorService.ACTION_GEOFENCE_TRANSITION)
-                .setPackage(context.packageName)
-            intent.extras?.let { fwd.putExtras(it) }
-            context.sendBroadcast(fwd)
+            val startSvc = Intent(context, FixedWifiMonitorService::class.java).apply {
+                action = FixedWifiMonitorService.ACTION_GEOFENCE_TRANSITION
+                intent.extras?.let { putExtras(it) }
+            }
+            try {
+                ContextCompat.startForegroundService(context, startSvc)
+            } catch (_: Exception) {}
         }
     }
 }

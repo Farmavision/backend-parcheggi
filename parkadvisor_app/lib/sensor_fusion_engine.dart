@@ -62,6 +62,11 @@ class SensorFusionEngine extends ChangeNotifier {
   // [LIVE_NOTIFICATIONS_V1]
   String departureCountdownTitle = 'Il sistema ha rilevato la ripartenza';
   String departureCountdownBody = 'Conferma automatica tra {sec}s • Premi NEGA se non sei in auto.';
+  // [GEOFENCE_SOLID_V4]
+  String releasePromptTitle = 'Stai lasciando il parcheggio?';
+  String releasePromptBody = 'Ti stai avvicinando alla tua auto. Conferma per segnalare lo stallo in rilascio.';
+  bool nativeGraceRearmActive = false;
+  int _lastHandledNativeReleaseMs = 0;
   bool _wasBleCarConnected = false;
   bool isDeviceCharging = false;
   bool departureCountdownActive = false;
@@ -81,6 +86,7 @@ class SensorFusionEngine extends ChangeNotifier {
   final Future<void> Function(int estimatedMinutes)? onManualReleaseConfirmed;
   final Future<void> Function(int estimatedMinutes)? onEtaUpdated;
   final Future<void> Function() onCarReleased;
+  final Future<void> Function({required bool isNativeAutoRelease})? onNativeParkingCleared;
   final void Function(String reason)? onAutoShareSkipped;
   final void Function(String ssid)? onUnknownWifiDetected;
   final void Function(String mac, String name)? onUnknownBluetoothDetected;
@@ -151,6 +157,7 @@ class SensorFusionEngine extends ChangeNotifier {
     required this.onCarParked,
     required this.onApproachingCar100m,
     required this.onCarReleased,
+    this.onNativeParkingCleared,
     this.onManualReleaseConfirmed,
     this.onEtaUpdated,
     this.onAutoShareSkipped,
@@ -292,6 +299,13 @@ class SensorFusionEngine extends ChangeNotifier {
     if (snap['notifDepartureBody'] is String && (snap['notifDepartureBody'] as String).trim().isNotEmpty) {
       departureCountdownBody = (snap['notifDepartureBody'] as String).trim();
     }
+    if (snap['notifReleaseTitle'] is String && (snap['notifReleaseTitle'] as String).trim().isNotEmpty) {
+      releasePromptTitle = (snap['notifReleaseTitle'] as String).trim();
+    }
+    if (snap['notifReleaseBody'] is String && (snap['notifReleaseBody'] as String).trim().isNotEmpty) {
+      releasePromptBody = (snap['notifReleaseBody'] as String).trim();
+    }
+    nativeGraceRearmActive = snap['graceRearmActive'] == true;
     if (snap['isCharging'] != null) isDeviceCharging = snap['isCharging'] == true;
     departureCountdownActive = snap['departureCountdownActive'] == true;
     departureCountdownSec = (snap['departureCountdownSec'] as num?)?.toInt() ?? 0;
@@ -329,10 +343,17 @@ class SensorFusionEngine extends ChangeNotifier {
           p.setDouble('parked_lon', newLon!);
         });
       }
-      if (currentState != VehicleState.leavingSoon) {
+      if (snap['isLeavingSoon'] == true) {
+        _manualReleaseConfirmed = true;
+        currentState = VehicleState.leavingSoon;
+      } else if (currentState != VehicleState.leavingSoon) {
         currentState = VehicleState.parked;
       }
     } else if (snap.containsKey('hasParked')) {
+      final nativeRelMs = (snap['lastNativeServerReleaseMs'] as num?)?.toInt() ?? 0;
+      final isNewNativeAutoRel = nativeRelMs > 0 && nativeRelMs != _lastHandledNativeReleaseMs;
+      if (nativeRelMs > 0) _lastHandledNativeReleaseMs = nativeRelMs;
+
       final hadLocalParked = parkedLat != null || parkedLon != null || _manualReleaseConfirmed;
       parkedLat = null;
       parkedLon = null;
@@ -346,7 +367,9 @@ class SensorFusionEngine extends ChangeNotifier {
       }
       if (hadLocalParked || currentState == VehicleState.parked || currentState == VehicleState.leavingSoon) {
         currentState = isOnKnownPrivateWifi ? VehicleState.stayAtHome : VehicleState.driving;
-        unawaited(onCarReleased());
+        if (onNativeParkingCleared != null) {
+          unawaited(onNativeParkingCleared!(isNativeAutoRelease: isNewNativeAutoRel));
+        }
       }
     }
 
@@ -555,6 +578,10 @@ class SensorFusionEngine extends ChangeNotifier {
     _autoReleaseManager.cancelCountdown();
     _bgServiceChannel.invokeMethod('syncConfigToNative', {'dismissReleaseNotif': true});
     notifyListeners();
+  }
+
+  void silenceReleaseAlarmOnly() {
+    _bgServiceChannel.invokeMethod('syncConfigToNative', {'silenceReleaseAlarm': true});
   }
 
   void resetExpiredReleaseConfirmation() {
@@ -835,9 +862,6 @@ class SensorFusionEngine extends ChangeNotifier {
   Future<void> simulateApproach100m() async {
     if (!isCarParked) await simulateParkHere();
     distanceFromCarMeters = 45.0;
-    if (!isOnKnownPrivateWifi && _pendingWifiConfirmationSsid == null) {
-      _autoReleaseManager.startCountdownIfBetaTester();
-    }
     await onApproachingCar100m(estimatedMinutesToRelease);
     notifyListeners();
   }
