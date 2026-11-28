@@ -584,6 +584,86 @@ async function adjustUserCredits(){
   alert('Rettifica applicata! Nuovo saldo: '+d.newBalance+' crediti');
   loadUsers();loadUserDetail(ACTIVE_UID);
 }
-</script></body></html>`);
+</script>
+<script id="kretro-web-admin-v1">
+(function(){
+  function parseKRetro(v){
+    var n = parseFloat(String(v == null ? '1' : v).replace(',', '.'));
+    if (isNaN(n)) n = 1.0;
+    return Math.round(Math.max(0, Math.min(2.5, n)) * 1000) / 1000;
+  }
+  function ensureKRetroInput(){
+    var existing = document.querySelector('[name="k_retro_proiezione_parcheggio"], #k_retro_proiezione_parcheggio, [data-key="k_retro_proiezione_parcheggio"], [data-setting="k_retro_proiezione_parcheggio"]');
+    if (existing) {
+      existing.setAttribute('step', '0.05');
+      existing.setAttribute('min', '0');
+      existing.setAttribute('max', '2.5');
+      return existing;
+    }
+    var anchor = document.querySelector('[name="t_countdown_sec"], #t_countdown_sec, [data-key="t_countdown_sec"], [data-setting="t_countdown_sec"], [name="auto_release_delay_s"], #auto_release_delay_s, [data-key="auto_release_delay_s"], [name="reward_release"], #reward_release');
+    if (!anchor) {
+      var inputs = Array.from(document.querySelectorAll('input[type="number"]'));
+      anchor = inputs.length ? inputs[inputs.length - 1] : null;
+    }
+    if (!anchor) return null;
+    var wrap = anchor.closest('.form-group, .field, .param-item, .setting-row, tr, div') || anchor.parentElement;
+    if (!wrap || !wrap.parentElement) return null;
+    var clone = wrap.cloneNode(true);
+    var inp = clone.querySelector('input');
+    if (!inp) return null;
+    inp.id = 'k_retro_proiezione_parcheggio';
+    inp.name = 'k_retro_proiezione_parcheggio';
+    inp.setAttribute('data-key', 'k_retro_proiezione_parcheggio');
+    inp.setAttribute('data-setting', 'k_retro_proiezione_parcheggio');
+    inp.setAttribute('type', 'number');
+    inp.setAttribute('step', '0.05');
+    inp.setAttribute('min', '0');
+    inp.setAttribute('max', '2.5');
+    inp.value = window.__kRetroCachedVal != null ? String(window.__kRetroCachedVal) : '1';
+    var lbl = clone.querySelector('label, th, td:first-child, .label, strong, span');
+    if (lbl && lbl !== inp) {
+      lbl.textContent = 'K retro proiezione parcheggio (default 1.0, 0-2.5)';
+    }
+    var small = clone.querySelector('small, .hint, .desc, p');
+    if (small && small !== lbl) {
+      small.textContent = 'Fattore sperimentale amplificazione retro-proiezione punto parcheggio (0 = disattivato, 1 = 1:1).';
+    }
+    wrap.parentElement.insertBefore(clone, wrap.nextSibling);
+    return inp;
+  }
+  var origFetch = window.fetch;
+  if (origFetch) {
+    window.fetch = function(input, init){
+      var url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+      if (url.indexOf('/api/admin/settings') !== -1 && init && String(init.method || 'GET').toUpperCase() === 'POST' && init.body) {
+        try {
+          var el = ensureKRetroInput();
+          var bodyObj = JSON.parse(init.body);
+          if (el) bodyObj.k_retro_proiezione_parcheggio = parseKRetro(el.value);
+          else if (bodyObj.k_retro_proiezione_parcheggio != null) bodyObj.k_retro_proiezione_parcheggio = parseKRetro(bodyObj.k_retro_proiezione_parcheggio);
+          init = Object.assign({}, init, { body: JSON.stringify(bodyObj) });
+        } catch (_e) {}
+      }
+      var p = origFetch.apply(this, [input, init]);
+      if (url.indexOf('/api/admin/settings') !== -1 && (!init || String(init.method || 'GET').toUpperCase() === 'GET')) {
+        p.then(function(r){ return r.clone().json(); }).then(function(d){
+          var src = (d && d.settings) ? d.settings : d;
+          if (src && src.k_retro_proiezione_parcheggio != null) {
+            window.__kRetroCachedVal = src.k_retro_proiezione_parcheggio;
+            var el = ensureKRetroInput();
+            if (el) el.value = String(src.k_retro_proiezione_parcheggio);
+          } else {
+            ensureKRetroInput();
+          }
+        }).catch(function(){});
+      }
+      return p;
+    };
+  }
+  document.addEventListener('DOMContentLoaded', function(){ setTimeout(ensureKRetroInput, 350); });
+  setInterval(ensureKRetroInput, 2000);
+})();
+</script>
+</body></html>`);
   });
 };

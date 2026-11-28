@@ -43,7 +43,9 @@ class _AdminScreenState extends State<AdminScreen> {
   final _geofenceRadiusMCtrl = TextEditingController(text: '100');
   final _deltaGpsMCtrl = TextEditingController(text: '150');
   final _tGraziaMinCtrl = TextEditingController(text: '5');
+  // [K_RETRO_PARKING_V1]
   final _tCountdownSecCtrl = TextEditingController(text: '30');
+  final _kRetroProiezioneCtrl = TextEditingController(text: '1.0');
   final _tStalloLiberoSecCtrl = TextEditingController(text: '60');
   final _tStalloForseLiberoSecCtrl = TextEditingController(text: '120');
   final _deltaCtrl = TextEditingController(text: '5');
@@ -116,8 +118,13 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
           _deltaGpsMCtrl.text = (data['delta_gps_m'] ?? spLoad.getInt('delta_gps_m') ?? 150).toString();
           _tGraziaMinCtrl.text = (data['t_grazia_min'] ?? spLoad.getInt('t_grazia_min') ?? 5).toString();
           _tCountdownSecCtrl.text = (data['t_countdown_sec'] ?? spLoad.getInt('t_countdown_sec') ?? 30).toString();
+          final rawKRetro = data['k_retro_proiezione_parcheggio'] ?? spLoad.getDouble('k_retro_proiezione_parcheggio') ?? 1.0;
+          final parsedKRetro = (double.tryParse(rawKRetro.toString().replaceAll(',', '.')) ?? 1.0).clamp(0.0, 2.5);
+          _kRetroProiezioneCtrl.text = parsedKRetro.toString();
+          spLoad.setDouble('k_retro_proiezione_parcheggio', parsedKRetro);
           _tStalloLiberoSecCtrl.text = (data['t_stallo_libero_sec'] ?? spLoad.getInt('t_stallo_libero_sec') ?? 60).toString();
-          _tStalloForseLiberoSecCtrl.text = (data['t_stallo_forselibero_sec'] ?? spLoad.getInt('t_stallo_forselibero_sec') ?? 120).toString(); });
+          _tStalloForseLiberoSecCtrl.text = (data['t_stallo_forselibero_sec'] ?? spLoad.getInt('t_stallo_forselibero_sec') ?? 120).toString();
+          if (mounted) setState(() {}); });
           if (data['auto_release_delay_s'] != null) {
             _autoReleaseDelayCtrl.text = data['auto_release_delay_s'].toString();
             final val = int.tryParse(_autoReleaseDelayCtrl.text);
@@ -140,6 +147,7 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
       final deltaGpsVal = (int.tryParse(_deltaGpsMCtrl.text) ?? 150).clamp(50, 500);
       final tGraziaVal = (int.tryParse(_tGraziaMinCtrl.text) ?? 5).clamp(1, 60);
       final tCountdownVal = (int.tryParse(_tCountdownSecCtrl.text) ?? 30).clamp(5, 120);
+      final kRetroVal = ((double.tryParse(_kRetroProiezioneCtrl.text.trim().replaceAll(',', '.')) ?? 1.0).clamp(0.0, 2.5) * 1000).round() / 1000.0;
       final tStalloLiberoVal = (int.tryParse(_tStalloLiberoSecCtrl.text) ?? 60).clamp(10, 600);
       final tStalloForseLiberoVal = (int.tryParse(_tStalloForseLiberoSecCtrl.text) ?? 120).clamp(10, 900);
       await prefs.setInt('tgps_senzapasso_sec', (int.tryParse(_tGpsSenzaPassoCtrl.text) ?? 30).clamp(10, 180));
@@ -149,6 +157,7 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
       await prefs.setInt('delta_gps_m', deltaGpsVal);
       await prefs.setInt('t_grazia_min', tGraziaVal);
       await prefs.setInt('t_countdown_sec', tCountdownVal);
+      await prefs.setDouble('k_retro_proiezione_parcheggio', kRetroVal);
       await prefs.setInt('t_stallo_libero_sec', tStalloLiberoVal);
       await prefs.setInt('t_stallo_forselibero_sec', tStalloForseLiberoVal);
       try {
@@ -160,6 +169,7 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
           'deltaGpsM': deltaGpsVal,
           'tGraziaMin': tGraziaVal,
           'tCountdownSec': tCountdownVal,
+          'kRetroProiezioneParcheggio': kRetroVal,
         });
       } catch (_) {}
 
@@ -180,6 +190,7 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
       'delta_gps_m': deltaGpsVal,
       't_grazia_min': tGraziaVal,
       't_countdown_sec': tCountdownVal,
+      'k_retro_proiezione_parcheggio': kRetroVal,
       't_stallo_libero_sec': tStalloLiberoVal,
       't_stallo_forselibero_sec': tStalloForseLiberoVal,
       'release_delta_minutes': int.tryParse(_deltaCtrl.text) ?? 5,
@@ -244,6 +255,7 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
     _deltaGpsMCtrl.dispose();
     _tGraziaMinCtrl.dispose();
     _tCountdownSecCtrl.dispose();
+    _kRetroProiezioneCtrl.dispose();
     _tStalloLiberoSecCtrl.dispose();
     _tStalloForseLiberoSecCtrl.dispose();
     _deltaCtrl.dispose();
@@ -439,6 +451,16 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
           decoration: const InputDecoration(
             labelText: 'Tcountdown — Conto alla rovescia ripartenza In Auto (secondi)',
             helperText: 'Default: 30s (5-120s). Durata avviso a schermo intero (solo tasto Nega) prima della conferma automatica.',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          controller: _kRetroProiezioneCtrl,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: const InputDecoration(
+            labelText: 'K retro proiezione parcheggio',
+            helperText: 'Default: 1.0 (0.0-2.5, es. 1.15). Fattore sperimentale di amplificazione arretramento punto di parcheggio (0 = disattivato).',
             border: OutlineInputBorder(),
           ),
         ),

@@ -34,7 +34,8 @@ function getDistanceMeters(lat1, lon1, lat2, lon2) {
 }
 
 async function getSystemSettings() {
-  const defaults = { reward_release: 10, fee_search: 5, penalty_false_release: 15, wifi_exit_timeout_sec: 35, gps_idle_timeout_min: 12, release_delta_minutes: 5, auto_release_delay_s: 60 }; // Aggiunto il parametro di default
+  // [K_RETRO_PARKING_V1]
+  const defaults = { reward_release: 10, fee_search: 5, penalty_false_release: 15, wifi_exit_timeout_sec: 35, gps_idle_timeout_min: 12, release_delta_minutes: 5, auto_release_delay_s: 60, t_grazia_min: 5, t_countdown_sec: 30, t_stallo_libero_sec: 60, t_stallo_forselibero_sec: 120, k_retro_proiezione_parcheggio: 1.0 };
   if (!useSupabase) return defaults;
   const { data } = await supabase.from('system_settings').select('setting_key, setting_value');
   if (data) data.forEach(r => { defaults[r.setting_key] = Number(r.setting_value); });
@@ -184,7 +185,7 @@ app.get('/api/parking/nearby', async (req, res) => {
 
 app.post('/api/parking/park', async (req, res) => {
   try {
-    const { userId, latitude, longitude, detectionMethod = 'SENSOR_FUSION' } = req.body;
+    const { userId, latitude, longitude, detectionMethod = 'SENSOR_FUSION', accuracyM = null, telemetry = null } = req.body;
     if (!userId || latitude == null || longitude == null) return res.status(400).json({ error: 'Parametri mancanti' });
     const spotId = `SPOT-${userId}-${Date.now()}`;
     const nowIso = new Date().toISOString();
@@ -196,7 +197,18 @@ app.post('/api/parking/park', async (req, res) => {
       });
       if (error) throw error;
     }
-    await logAuditEvent(userId, 'PARKED', { triggerSource: detectionMethod, lat: latitude, lon: longitude, spotId });
+    const cleanMeta = (telemetry && typeof telemetry === 'object') ? telemetry : {};
+    const resolvedAcc = accuracyM != null ? Number(accuracyM) : (cleanMeta.accuracy_m != null ? Number(cleanMeta.accuracy_m) : null);
+    const resolvedDist = cleanMeta.d_back_m != null ? Number(cleanMeta.d_back_m) : null;
+    await logAuditEvent(userId, 'PARKED', {
+      triggerSource: detectionMethod,
+      lat: latitude,
+      lon: longitude,
+      accuracyM: resolvedAcc,
+      distanceM: resolvedDist,
+      spotId,
+      meta: cleanMeta,
+    });
     res.status(201).json({ success: true, spotId, status: 'OCCUPIED' });
   } catch (err) {
     res.status(500).json({ error: 'Errore registrazione parcheggio' });
@@ -325,8 +337,12 @@ app.post('/api/admin/settings', async (req, res) => {
   try {
     if (useSupabase) {
       for (const [k, v] of Object.entries(req.body)) {
-        // Salvataggio flessibile di qualsiasi parametro, incluso il nuovo auto_release_delay_s
-        await supabase.from('system_settings').upsert({ setting_key: k, setting_value: Number(v) }, { onConflict: 'setting_key' });
+        const rawNum = typeof v === 'string' ? Number(v.replace(',', '.')) : Number(v);
+        if (!Number.isFinite(rawNum)) continue;
+        const cleanVal = k === 'k_retro_proiezione_parcheggio'
+          ? Math.round(Math.max(0, Math.min(2.5, rawNum)) * 1000) / 1000
+          : rawNum;
+        await supabase.from('system_settings').upsert({ setting_key: k, setting_value: cleanVal }, { onConflict: 'setting_key' });
       }
     }
     res.json({ success: true, settings: await getSystemSettings() });

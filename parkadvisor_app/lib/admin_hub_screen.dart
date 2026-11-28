@@ -334,7 +334,8 @@ class _AdminHubScreenState extends State<AdminHubScreen> {
                 child: Icon(Icons.tune, color: Colors.orange.shade900),
               ),
               title: const Text('Parametri Algoritmo & Geofence', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
-              subtitle: const Text('Npassi, T0passi, Rgeofence, DeltaGps, Tgps_senzapasso, Silenzio-Assenso e crediti'),
+              // [K_RETRO_PARKING_V1]
+              subtitle: const Text('K retro proiezione parcheggio, Npassi, T0passi, Rgeofence, DeltaGps, Tgrazia, Tcountdown e crediti'),
               trailing: const Icon(Icons.chevron_right),
               onTap: () {
                 Navigator.push(

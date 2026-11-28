@@ -57,6 +57,9 @@ class SensorFusionEngine extends ChangeNotifier {
   int deltaGpsMeters = 150;
   int tGraziaMin = 5;
   int tCountdownSec = 30;
+  // [K_RETRO_PARKING_V1]
+  double kRetroProiezioneParcheggio = 1.0;
+  bool _wasBleCarConnected = false;
   bool isDeviceCharging = false;
   bool departureCountdownActive = false;
   int departureCountdownSec = 0;
@@ -261,6 +264,9 @@ class SensorFusionEngine extends ChangeNotifier {
     if (snap['deltaGpsM'] != null) deltaGpsMeters = (snap['deltaGpsM'] as num).toInt();
     if (snap['tGraziaMin'] != null) tGraziaMin = (snap['tGraziaMin'] as num).toInt();
     if (snap['tCountdownSec'] != null) tCountdownSec = (snap['tCountdownSec'] as num).toInt();
+    if (snap['kRetroProiezioneParcheggio'] != null) {
+      kRetroProiezioneParcheggio = (snap['kRetroProiezioneParcheggio'] as num).toDouble();
+    }
     if (snap['isCharging'] != null) isDeviceCharging = snap['isCharging'] == true;
     departureCountdownActive = snap['departureCountdownActive'] == true;
     departureCountdownSec = (snap['departureCountdownSec'] as num?)?.toInt() ?? 0;
@@ -287,8 +293,17 @@ class SensorFusionEngine extends ChangeNotifier {
 
     final hasParked = snap['hasParked'] == true;
     if (hasParked) {
-      parkedLat = (snap['parkedLat'] as num?)?.toDouble() ?? parkedLat;
-      parkedLon = (snap['parkedLon'] as num?)?.toDouble() ?? parkedLon;
+      final newLat = (snap['parkedLat'] as num?)?.toDouble();
+      final newLon = (snap['parkedLon'] as num?)?.toDouble();
+      final changedCoords = newLat != null && newLon != null && (parkedLat != newLat || parkedLon != newLon);
+      parkedLat = newLat ?? parkedLat;
+      parkedLon = newLon ?? parkedLon;
+      if (changedCoords) {
+        SharedPreferences.getInstance().then((p) {
+          p.setDouble('parked_lat', newLat!);
+          p.setDouble('parked_lon', newLon!);
+        });
+      }
       if (currentState != VehicleState.leavingSoon) {
         currentState = VehicleState.parked;
       }
@@ -329,13 +344,14 @@ class SensorFusionEngine extends ChangeNotifier {
     }
   }
 
-  Future<void> _pushConfigToNative({String? forceUserState, bool isSimulation = false, bool skipRemoteSync = false}) async {
+  Future<void> _pushConfigToNative({String? forceUserState, bool isSimulation = false, bool skipRemoteSync = false, bool clearParking = false}) async {
     try {
       final rawRes = await _bgServiceChannel.invokeMethod('syncConfigToNative', {
         'homeWifiSsid': homeWifiSsid ?? '',
         'workWifiSsid': workWifiSsid ?? '',
         'uiDetectedWifiSsid': currentConnectedWifiSsid ?? '',
         'carBtMac': targetCarBluetoothMac ?? '',
+        'autoShareEnabled': autoShareEnabled,
         'tGpsNoStepSec': tGpsNoStepSec,
         'nPassi': nPassi,
         't0PassiSec': t0PassiSec,
@@ -343,9 +359,11 @@ class SensorFusionEngine extends ChangeNotifier {
         'deltaGpsM': deltaGpsMeters,
         'tGraziaMin': tGraziaMin,
         'tCountdownSec': tCountdownSec,
+        'kRetroProiezioneParcheggio': kRetroProiezioneParcheggio,
         'ignoredWifis': _ignoredWifis,
-        'parkedLat': parkedLat,
-        'parkedLon': parkedLon,
+        if (clearParking) 'clearParking': true,
+        if (!clearParking && parkedLat != null && parkedLon != null) 'parkedLat': parkedLat,
+        if (!clearParking && parkedLat != null && parkedLon != null) 'parkedLon': parkedLon,
         if (isSimulation) 'isSimulation': true,
         if (!isSimulation && !skipRemoteSync) 'syncRemoteSpot': true,
         if (forceUserState != null) 'forceUserState': forceUserState,
@@ -404,6 +422,7 @@ class SensorFusionEngine extends ChangeNotifier {
       deltaGpsMeters = (prefs.getInt('delta_gps_m') ?? 150).clamp(50, 500);
       tGraziaMin = (prefs.getInt('t_grazia_min') ?? 5).clamp(1, 60);
       tCountdownSec = (prefs.getInt('t_countdown_sec') ?? 30).clamp(5, 120);
+      kRetroProiezioneParcheggio = (prefs.getDouble('k_retro_proiezione_parcheggio') ?? 1.0).clamp(0.0, 2.5);
       _ignoredWifis = prefs.getStringList('ignored_wifis') ?? [];
       _ignoredBtMacs = prefs.getStringList('ignored_bt_macs') ?? [];
       if (parkedLat != null && parkedLon != null) currentState = VehicleState.parked;
@@ -430,8 +449,8 @@ class SensorFusionEngine extends ChangeNotifier {
     } catch (_) {}
 
     await _checkCurrentWifi(promptIfUnknown: true);
-    await _pushConfigToNative();
     await syncFromNativeBackgroundService();
+    await _pushConfigToNative();
 
     if (!initialPermissionsCompleter.isCompleted) {
       initialPermissionsCompleter.complete();
@@ -457,6 +476,7 @@ class SensorFusionEngine extends ChangeNotifier {
     deltaGpsMeters = (prefs.getInt('delta_gps_m') ?? 150).clamp(50, 500);
     tGraziaMin = (prefs.getInt('t_grazia_min') ?? 5).clamp(1, 60);
     tCountdownSec = (prefs.getInt('t_countdown_sec') ?? 30).clamp(5, 120);
+    kRetroProiezioneParcheggio = (prefs.getDouble('k_retro_proiezione_parcheggio') ?? 1.0).clamp(0.0, 2.5);
     await _pushConfigToNative();
     await syncFromNativeBackgroundService();
   }
@@ -639,16 +659,9 @@ class SensorFusionEngine extends ChangeNotifier {
         final mac = (args['mac'] as String?)?.toUpperCase() ?? '';
         final name = (args['name'] as String?) ?? 'Dispositivo BT';
         final connected = args['connected'] == true;
-        if (targetCarBluetoothMac != null && mac == targetCarBluetoothMac) {
+        if (targetCarBluetoothMac != null && targetCarBluetoothMac!.isNotEmpty && _csvContains(targetCarBluetoothMac, mac)) {
           isCarBtConnected = connected;
-          if (!connected && !isCarParked && !isOnKnownPrivateWifi) {
-            await _recordParkingSpot('BLUETOOTH_DISCONNECT');
-          } else if (connected) {
-            userActivityState = UserActivityState.inCar;
-            if (isCarParked) {
-              await _triggerCarReleased();
-            }
-          }
+          await syncFromNativeBackgroundService();
           notifyListeners();
         } else if (connected && mac.isNotEmpty && !_ignoredBtMacs.contains(mac) && _lastPromptedBtMac != mac) {
           _lastPromptedBtMac = mac;
@@ -706,16 +719,27 @@ class SensorFusionEngine extends ChangeNotifier {
   // [BLE_COUNTDOWN_FIX_V1]
   void _startBleBluetoothMonitor() {
     _btCheckTimer?.cancel();
-    _btCheckTimer = Timer.periodic(const Duration(seconds: 15), (_) async {
+    _btCheckTimer = Timer.periodic(const Duration(seconds: 12), (_) async {
       try {
         final connected = FlutterBluePlus.connectedDevices;
         if (targetCarBluetoothMac != null && targetCarBluetoothMac!.isNotEmpty) {
           final found = connected.any((d) => _csvContains(targetCarBluetoothMac, d.remoteId.str));
-          if (found && !isCarBtConnected) {
+          if (found && !_wasBleCarConnected) {
+            _wasBleCarConnected = true;
             isCarBtConnected = true;
             final rawRes = await _bgServiceChannel.invokeMethod('syncConfigToNative', {
               'carBtMac': targetCarBluetoothMac ?? '',
               'triggerCarBtConnected': true,
+            });
+            if (rawRes is Map) {
+              _applyNativeSnapshotMap(Map<String, dynamic>.from(rawRes));
+            }
+            notifyListeners();
+          } else if (!found && _wasBleCarConnected) {
+            _wasBleCarConnected = false;
+            isCarBtConnected = false;
+            final rawRes = await _bgServiceChannel.invokeMethod('syncConfigToNative', {
+              'triggerCarBtDisconnected': true,
             });
             if (rawRes is Map) {
               _applyNativeSnapshotMap(Map<String, dynamic>.from(rawRes));
@@ -781,7 +805,7 @@ class SensorFusionEngine extends ChangeNotifier {
     await prefs.remove('parked_lat');
     await prefs.remove('parked_lon');
 
-    await _pushConfigToNative(forceUserState: forceUserState, skipRemoteSync: true);
+    await _pushConfigToNative(forceUserState: forceUserState, skipRemoteSync: true, clearParking: true);
     await onCarReleased();
     notifyListeners();
   }
