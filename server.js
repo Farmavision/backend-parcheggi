@@ -33,12 +33,84 @@ function getDistanceMeters(lat1, lon1, lat2, lon2) {
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
+// [LIVE_NOTIFICATIONS_V1]
+const DEFAULT_NOTIFICATION_TEMPLATES = {
+  home_exit_release: {
+    title: "Stai andando a prendere l'auto?",
+    body: "Hai appena lasciato casa o lavoro. Conferma se stai per liberare il tuo parcheggio."
+  },
+  geofence_release: {
+    title: "Stai lasciando il parcheggio?",
+    body: "Ti stai avvicinando alla tua auto. Conferma per segnalare lo stallo in rilascio."
+  },
+  departure_countdown: {
+    title: "Il sistema ha rilevato la ripartenza",
+    body: "Conferma automatica tra {sec}s • Premi NEGA se non sei in auto."
+  },
+  unknown_wifi: {
+    title: "Nuova rete Wi-Fi: {ssid}",
+    body: "È Casa o Lavoro?"
+  },
+  departure_released: {
+    title: "Parcheggio liberato",
+    body: "Segnaposto P attivato sulla mappa: stallo segnalato come libero."
+  }
+};
+
+let memoryNotificationTemplates = JSON.parse(JSON.stringify(DEFAULT_NOTIFICATION_TEMPLATES));
+
+function sanitizeNotificationTemplates(raw) {
+  const out = JSON.parse(JSON.stringify(DEFAULT_NOTIFICATION_TEMPLATES));
+  if (!raw || typeof raw !== 'object') return out;
+  for (const key of Object.keys(DEFAULT_NOTIFICATION_TEMPLATES)) {
+    const item = raw[key];
+    if (item && typeof item === 'object') {
+      const t = typeof item.title === 'string' ? item.title.trim().slice(0, 120) : '';
+      const b = typeof item.body === 'string' ? item.body.trim().slice(0, 280) : '';
+      if (t) out[key].title = t;
+      if (b) out[key].body = b;
+    }
+  }
+  return out;
+}
+
+async function getNotificationTemplates() {
+  if (!useSupabase) return JSON.parse(JSON.stringify(memoryNotificationTemplates));
+  try {
+    const { data } = await supabase
+      .from('users')
+      .select('home_wifi_ssid')
+      .eq('external_user_id', '__SYSTEM_ADMIN_NOTIFICATIONS__')
+      .maybeSingle();
+    if (data && data.home_wifi_ssid) {
+      const parsed = JSON.parse(data.home_wifi_ssid);
+      memoryNotificationTemplates = sanitizeNotificationTemplates(parsed);
+      return JSON.parse(JSON.stringify(memoryNotificationTemplates));
+    }
+  } catch (_) {}
+  return JSON.parse(JSON.stringify(memoryNotificationTemplates));
+}
+
+async function saveNotificationTemplates(raw) {
+  const clean = sanitizeNotificationTemplates(raw);
+  memoryNotificationTemplates = clean;
+  if (!useSupabase) return clean;
+  await supabase.from('users').upsert({
+    external_user_id: '__SYSTEM_ADMIN_NOTIFICATIONS__',
+    home_wifi_ssid: JSON.stringify(clean),
+    updated_at: new Date().toISOString()
+  }, { onConflict: 'external_user_id' });
+  return clean;
+}
+
 async function getSystemSettings() {
   // [K_RETRO_PARKING_V1]
   const defaults = { reward_release: 10, fee_search: 5, penalty_false_release: 15, wifi_exit_timeout_sec: 35, gps_idle_timeout_min: 12, release_delta_minutes: 5, auto_release_delay_s: 60, t_grazia_min: 5, t_countdown_sec: 30, t_stallo_libero_sec: 60, t_stallo_forselibero_sec: 120, k_retro_proiezione_parcheggio: 1.0 };
-  if (!useSupabase) return defaults;
-  const { data } = await supabase.from('system_settings').select('setting_key, setting_value');
-  if (data) data.forEach(r => { defaults[r.setting_key] = Number(r.setting_value); });
+  if (useSupabase) {
+    const { data } = await supabase.from('system_settings').select('setting_key, setting_value');
+    if (data) data.forEach(r => { defaults[r.setting_key] = Number(r.setting_value); });
+  }
+  defaults.notifications = await getNotificationTemplates();
   return defaults;
 }
 
@@ -335,8 +407,12 @@ app.post('/api/user/profile', async (req, res) => {
 app.get('/api/admin/settings', async (req, res) => res.json(await getSystemSettings()));
 app.post('/api/admin/settings', async (req, res) => {
   try {
+    if (req.body && req.body.notifications && typeof req.body.notifications === 'object') {
+      await saveNotificationTemplates(req.body.notifications);
+    }
     if (useSupabase) {
-      for (const [k, v] of Object.entries(req.body)) {
+      for (const [k, v] of Object.entries(req.body || {})) {
+        if (k === 'notifications') continue;
         const rawNum = typeof v === 'string' ? Number(v.replace(',', '.')) : Number(v);
         if (!Number.isFinite(rawNum)) continue;
         const cleanVal = k === 'k_retro_proiezione_parcheggio'
@@ -349,6 +425,33 @@ app.post('/api/admin/settings', async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: 'Errore impostazioni admin' });
   }
+});
+
+// [CARBON_AUDIT_FIX_V2] Deduplica atomica su POST /api/parking/release (anti doppio accredito Kotlin + Flutter / retry)
+const recentReleasePromises = new Map();
+app.use('/api/parking/release', (req, res, next) => {
+  if (req.method !== 'POST') return next();
+  const uid = String((req.body && req.body.userId) || '').trim();
+  if (!uid) return next();
+  const now = Date.now();
+  const prev = recentReleasePromises.get(uid);
+  if (prev && (now - prev.ts) < 6000) {
+    return prev.promise.then((cached) => res.status(cached.status).json(cached.body));
+  }
+  let resolveCache;
+  const promise = new Promise((r) => { resolveCache = r; });
+  recentReleasePromises.set(uid, { ts: now, promise });
+  const origJson = res.json.bind(res);
+  res.json = (body) => {
+    resolveCache({ status: res.statusCode || 200, body });
+    setTimeout(() => {
+      const cur = recentReleasePromises.get(uid);
+      if (cur && cur.promise === promise) recentReleasePromises.delete(uid);
+    }, 6000);
+    return origJson(body);
+  };
+  res.on('finish', () => resolveCache({ status: 200, body: { success: true, deduped: true } }));
+  next();
 });
 
 require('./parking_routes')(app, { useSupabase, supabase, db, getSystemSettings });

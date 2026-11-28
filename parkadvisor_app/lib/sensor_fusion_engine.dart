@@ -59,6 +59,9 @@ class SensorFusionEngine extends ChangeNotifier {
   int tCountdownSec = 30;
   // [K_RETRO_PARKING_V1]
   double kRetroProiezioneParcheggio = 1.0;
+  // [LIVE_NOTIFICATIONS_V1]
+  String departureCountdownTitle = 'Il sistema ha rilevato la ripartenza';
+  String departureCountdownBody = 'Conferma automatica tra {sec}s • Premi NEGA se non sei in auto.';
   bool _wasBleCarConnected = false;
   bool isDeviceCharging = false;
   bool departureCountdownActive = false;
@@ -283,6 +286,12 @@ class SensorFusionEngine extends ChangeNotifier {
       final newAr = (snap['autoReleaseDelaySec'] as num).toInt();
       SharedPreferences.getInstance().then((p) => p.setInt('auto_release_delay_s', newAr));
     }
+    if (snap['notifDepartureTitle'] is String && (snap['notifDepartureTitle'] as String).trim().isNotEmpty) {
+      departureCountdownTitle = (snap['notifDepartureTitle'] as String).trim();
+    }
+    if (snap['notifDepartureBody'] is String && (snap['notifDepartureBody'] as String).trim().isNotEmpty) {
+      departureCountdownBody = (snap['notifDepartureBody'] as String).trim();
+    }
     if (snap['isCharging'] != null) isDeviceCharging = snap['isCharging'] == true;
     departureCountdownActive = snap['departureCountdownActive'] == true;
     departureCountdownSec = (snap['departureCountdownSec'] as num?)?.toInt() ?? 0;
@@ -369,9 +378,10 @@ class SensorFusionEngine extends ChangeNotifier {
         'carBtMac': targetCarBluetoothMac ?? '',
         'autoShareEnabled': autoShareEnabled,
         'ignoredWifis': _ignoredWifis,
+        // [CARBON_AUDIT_FIX_V2] Invia coordinate da Dart solo su Tasto 1 (SIMULATION)
         if (clearParking) 'clearParking': true,
-        if (!clearParking && parkedLat != null && parkedLon != null) 'parkedLat': parkedLat,
-        if (!clearParking && parkedLat != null && parkedLon != null) 'parkedLon': parkedLon,
+        if (!clearParking && isSimulation && parkedLat != null && parkedLon != null) 'parkedLat': parkedLat,
+        if (!clearParking && isSimulation && parkedLat != null && parkedLon != null) 'parkedLon': parkedLon,
         if (isSimulation) 'isSimulation': true,
         if (!isSimulation && !skipRemoteSync) 'syncRemoteSpot': true,
         if (forceUserState != null) 'forceUserState': forceUserState,

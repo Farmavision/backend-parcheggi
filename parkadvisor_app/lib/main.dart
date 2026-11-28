@@ -249,16 +249,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                   ),
                                 ),
                                 const SizedBox(height: 28),
-                                const Text(
-                                  'Il sistema ha rilevato la ripartenza',
-                                  style: TextStyle(color: Colors.white, fontSize: 28, fontWeight: FontWeight.bold, height: 1.2),
+                                // [LIVE_NOTIFICATIONS_V1]
+                                Text(
+                                  _sensorEngine.departureCountdownTitle.replaceAll('{sec}', '$rem'),
+                                  style: const TextStyle(color: Colors.white, fontSize: 28, fontWeight: FontWeight.bold, height: 1.2),
                                   textAlign: TextAlign.center,
                                 ),
                                 const SizedBox(height: 12),
                                 Text(
-                                  _sensorEngine.isCarParked
-                                      ? 'Stato impostato su In Auto. Allo scadere del conto alla rovescia il parcheggio verrà rilasciato automaticamente.'
-                                      : 'Stato impostato su In Auto. Allo scadere del conto alla rovescia la ripartenza sarà confermata automaticamente.',
+                                  _sensorEngine.departureCountdownBody.replaceAll('{sec}', '$rem'),
                                   style: const TextStyle(color: Colors.white70, fontSize: 15, height: 1.4),
                                   textAlign: TextAlign.center,
                                 ),

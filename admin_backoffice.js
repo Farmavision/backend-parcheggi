@@ -121,7 +121,9 @@ module.exports = function registerAdminBackoffice(app, { useSupabase, supabase, 
       const { data: usersData, error: uErr } = await supabase
         .from('users')
         .select('*')
+        // [LIVE_NOTIFICATIONS_V1]
         .neq('external_user_id', '__SYSTEM_ADMIN_ZONES__')
+        .neq('external_user_id', '__SYSTEM_ADMIN_NOTIFICATIONS__')
         .order('updated_at', { ascending: false });
       if (uErr) throw uErr;
 

@@ -46,6 +46,17 @@ class _AdminScreenState extends State<AdminScreen> {
   // [K_RETRO_PARKING_V1]
   final _tCountdownSecCtrl = TextEditingController(text: '30');
   final _kRetroProiezioneCtrl = TextEditingController(text: '1.0');
+  // [LIVE_NOTIFICATIONS_V1]
+  final _nHomeExitTitleCtrl = TextEditingController(text: "Stai andando a prendere l'auto?");
+  final _nHomeExitBodyCtrl = TextEditingController(text: "Hai appena lasciato casa o lavoro. Conferma se stai per liberare il tuo parcheggio.");
+  final _nGeofenceTitleCtrl = TextEditingController(text: "Stai lasciando il parcheggio?");
+  final _nGeofenceBodyCtrl = TextEditingController(text: "Ti stai avvicinando alla tua auto. Conferma per segnalare lo stallo in rilascio.");
+  final _nCountdownTitleCtrl = TextEditingController(text: "Il sistema ha rilevato la ripartenza");
+  final _nCountdownBodyCtrl = TextEditingController(text: "Conferma automatica tra {sec}s • Premi NEGA se non sei in auto.");
+  final _nWifiTitleCtrl = TextEditingController(text: "Nuova rete Wi-Fi: {ssid}");
+  final _nWifiBodyCtrl = TextEditingController(text: "È Casa o Lavoro?");
+  final _nReleasedTitleCtrl = TextEditingController(text: "Parcheggio liberato");
+  final _nReleasedBodyCtrl = TextEditingController(text: "Segnaposto P attivato sulla mappa: stallo segnalato come libero.");
   final _tStalloLiberoSecCtrl = TextEditingController(text: '60');
   final _tStalloForseLiberoSecCtrl = TextEditingController(text: '120');
   final _deltaCtrl = TextEditingController(text: '5');
@@ -124,6 +135,21 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
           spLoad.setDouble('k_retro_proiezione_parcheggio', parsedKRetro);
           _tStalloLiberoSecCtrl.text = (data['t_stallo_libero_sec'] ?? spLoad.getInt('t_stallo_libero_sec') ?? 60).toString();
           _tStalloForseLiberoSecCtrl.text = (data['t_stallo_forselibero_sec'] ?? spLoad.getInt('t_stallo_forselibero_sec') ?? 120).toString();
+          final notifs = data['notifications'];
+          if (notifs is Map) {
+            void fillN(String k, TextEditingController tCtrl, TextEditingController bCtrl) {
+              final item = notifs[k];
+              if (item is Map) {
+                if (item['title'] != null && item['title'].toString().trim().isNotEmpty) tCtrl.text = item['title'].toString();
+                if (item['body'] != null && item['body'].toString().trim().isNotEmpty) bCtrl.text = item['body'].toString();
+              }
+            }
+            fillN('home_exit_release', _nHomeExitTitleCtrl, _nHomeExitBodyCtrl);
+            fillN('geofence_release', _nGeofenceTitleCtrl, _nGeofenceBodyCtrl);
+            fillN('departure_countdown', _nCountdownTitleCtrl, _nCountdownBodyCtrl);
+            fillN('unknown_wifi', _nWifiTitleCtrl, _nWifiBodyCtrl);
+            fillN('departure_released', _nReleasedTitleCtrl, _nReleasedBodyCtrl);
+          }
           if (mounted) setState(() {}); });
           if (data['auto_release_delay_s'] != null) {
             _autoReleaseDelayCtrl.text = data['auto_release_delay_s'].toString();
@@ -170,6 +196,13 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
           'tGraziaMin': tGraziaVal,
           'tCountdownSec': tCountdownVal,
           'kRetroProiezioneParcheggio': kRetroVal,
+          'notifications': {
+            'home_exit_release': {'title': _nHomeExitTitleCtrl.text.trim(), 'body': _nHomeExitBodyCtrl.text.trim()},
+            'geofence_release': {'title': _nGeofenceTitleCtrl.text.trim(), 'body': _nGeofenceBodyCtrl.text.trim()},
+            'departure_countdown': {'title': _nCountdownTitleCtrl.text.trim(), 'body': _nCountdownBodyCtrl.text.trim()},
+            'unknown_wifi': {'title': _nWifiTitleCtrl.text.trim(), 'body': _nWifiBodyCtrl.text.trim()},
+            'departure_released': {'title': _nReleasedTitleCtrl.text.trim(), 'body': _nReleasedBodyCtrl.text.trim()},
+          },
         });
       } catch (_) {}
 
@@ -191,6 +224,13 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
       't_grazia_min': tGraziaVal,
       't_countdown_sec': tCountdownVal,
       'k_retro_proiezione_parcheggio': kRetroVal,
+      'notifications': {
+        'home_exit_release': {'title': _nHomeExitTitleCtrl.text.trim(), 'body': _nHomeExitBodyCtrl.text.trim()},
+        'geofence_release': {'title': _nGeofenceTitleCtrl.text.trim(), 'body': _nGeofenceBodyCtrl.text.trim()},
+        'departure_countdown': {'title': _nCountdownTitleCtrl.text.trim(), 'body': _nCountdownBodyCtrl.text.trim()},
+        'unknown_wifi': {'title': _nWifiTitleCtrl.text.trim(), 'body': _nWifiBodyCtrl.text.trim()},
+        'departure_released': {'title': _nReleasedTitleCtrl.text.trim(), 'body': _nReleasedBodyCtrl.text.trim()},
+      },
       't_stallo_libero_sec': tStalloLiberoVal,
       't_stallo_forselibero_sec': tStalloForseLiberoVal,
       'release_delta_minutes': int.tryParse(_deltaCtrl.text) ?? 5,
@@ -256,6 +296,16 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
     _tGraziaMinCtrl.dispose();
     _tCountdownSecCtrl.dispose();
     _kRetroProiezioneCtrl.dispose();
+    _nHomeExitTitleCtrl.dispose();
+    _nHomeExitBodyCtrl.dispose();
+    _nGeofenceTitleCtrl.dispose();
+    _nGeofenceBodyCtrl.dispose();
+    _nCountdownTitleCtrl.dispose();
+    _nCountdownBodyCtrl.dispose();
+    _nWifiTitleCtrl.dispose();
+    _nWifiBodyCtrl.dispose();
+    _nReleasedTitleCtrl.dispose();
+    _nReleasedBodyCtrl.dispose();
     _tStalloLiberoSecCtrl.dispose();
     _tStalloForseLiberoSecCtrl.dispose();
     _deltaCtrl.dispose();
@@ -494,6 +544,32 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
                     border: OutlineInputBorder(),
                   ),
                 ),
+                const SizedBox(height: 24),
+                const Divider(),
+                const SizedBox(height: 8),
+                const Text('Notifiche di Sistema (Modificabili Live)', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+                const SizedBox(height: 4),
+                const Text('Le modifiche si aggiornano sui telefoni senza generare un nuovo APK. Segnaposto supportati: {sec}, {ssid}.', style: TextStyle(fontSize: 12, color: Colors.black54)),
+                const SizedBox(height: 12),
+                TextField(controller: _nHomeExitTitleCtrl, decoration: const InputDecoration(labelText: '1. Uscita Casa/Lavoro — Titolo', border: OutlineInputBorder())),
+                const SizedBox(height: 8),
+                TextField(controller: _nHomeExitBodyCtrl, maxLines: 2, decoration: const InputDecoration(labelText: '1. Uscita Casa/Lavoro — Testo', border: OutlineInputBorder())),
+                const SizedBox(height: 14),
+                TextField(controller: _nGeofenceTitleCtrl, decoration: const InputDecoration(labelText: '2. Avvicinamento Auto (Geofence) — Titolo', border: OutlineInputBorder())),
+                const SizedBox(height: 8),
+                TextField(controller: _nGeofenceBodyCtrl, maxLines: 2, decoration: const InputDecoration(labelText: '2. Avvicinamento Auto (Geofence) — Testo', border: OutlineInputBorder())),
+                const SizedBox(height: 14),
+                TextField(controller: _nCountdownTitleCtrl, decoration: const InputDecoration(labelText: '3. Ripartenza In Auto (Tcountdown) — Titolo', border: OutlineInputBorder())),
+                const SizedBox(height: 8),
+                TextField(controller: _nCountdownBodyCtrl, maxLines: 2, decoration: const InputDecoration(labelText: '3. Ripartenza In Auto — Testo (usa {sec})', border: OutlineInputBorder())),
+                const SizedBox(height: 14),
+                TextField(controller: _nWifiTitleCtrl, decoration: const InputDecoration(labelText: '4. Nuova Rete Wi-Fi — Titolo (usa {ssid})', border: OutlineInputBorder())),
+                const SizedBox(height: 8),
+                TextField(controller: _nWifiBodyCtrl, maxLines: 2, decoration: const InputDecoration(labelText: '4. Nuova Rete Wi-Fi — Testo', border: OutlineInputBorder())),
+                const SizedBox(height: 14),
+                TextField(controller: _nReleasedTitleCtrl, decoration: const InputDecoration(labelText: '5. Parcheggio Liberato (Silenziosa) — Titolo', border: OutlineInputBorder())),
+                const SizedBox(height: 8),
+                TextField(controller: _nReleasedBodyCtrl, maxLines: 2, decoration: const InputDecoration(labelText: '5. Parcheggio Liberato (Silenziosa) — Testo', border: OutlineInputBorder())),
                 const SizedBox(height: 20),
                 ElevatedButton.icon(
                   onPressed: _loading ? null : _saveConfig,

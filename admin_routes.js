@@ -664,6 +664,101 @@ async function adjustUserCredits(){
   setInterval(ensureKRetroInput, 2000);
 })();
 </script>
+
+<script id="live-notifs-web-admin-v1">
+(function(){
+  var NOTIF_SPECS = [
+    { key: 'home_exit_release', label: '1. Uscita da Casa/Lavoro (dopo Npassi)', hint: 'Avviso prioritario all\'uscita da casa o lavoro.', defTitle: "Stai andando a prendere l'auto?", defBody: "Hai appena lasciato casa o lavoro. Conferma se stai per liberare il tuo parcheggio." },
+    { key: 'geofence_release', label: '2. Avvicinamento Auto (Geofence)', hint: 'Rete di sicurezza quando entri entro Rgeofence dall\'auto.', defTitle: "Stai lasciando il parcheggio?", defBody: "Ti stai avvicinando alla tua auto. Conferma per segnalare lo stallo in rilascio." },
+    { key: 'departure_countdown', label: '3. Ripartenza In Auto (Tcountdown + Full-Screen)', hint: 'Supporta il segnaposto {sec} per i secondi residui.', defTitle: "Il sistema ha rilevato la ripartenza", defBody: "Conferma automatica tra {sec}s • Premi NEGA se non sei in auto." },
+    { key: 'unknown_wifi', label: '4. Nuova Rete Wi-Fi Sconosciuta', hint: 'Supporta il segnaposto {ssid} per il nome della rete.', defTitle: "Nuova rete Wi-Fi: {ssid}", defBody: "È Casa o Lavoro?" },
+    { key: 'departure_released', label: '5. Conferma Parcheggio Liberato (Silenziosa)', hint: 'Notifica silenziosa (senza suono né vibrazione) a rilascio completato.', defTitle: "Parcheggio liberato", defBody: "Segnaposto P attivato sulla mappa: stallo segnalato come libero." }
+  ];
+
+  function ensureNotifPanel(){
+    var panel = document.getElementById('live-notifications-panel');
+    if (panel) return panel;
+    var saveBtn = document.querySelector('button[onclick*="saveAll"]');
+    if (!saveBtn || !saveBtn.parentElement) return null;
+    panel = document.createElement('div');
+    panel.id = 'live-notifications-panel';
+    panel.style.cssText = 'margin:18px 0;padding:16px;border:1px solid #cbd5e1;border-radius:10px;background:#f8fafc;';
+    var html = '<h3 style="margin:0 0 6px 0;font-size:16px;color:#0f172a;">Notifiche di Sistema (Modificabili Live)</h3>' +
+      '<p style="margin:0 0 14px 0;font-size:12px;color:#475569;">Le modifiche vengono applicate automaticamente sui telefoni entro 45s senza rigenerare l\'APK.</p>';
+    NOTIF_SPECS.forEach(function(s){
+      var cached = (window.__liveNotifsCache && window.__liveNotifsCache[s.key]) || {};
+      var tVal = (cached.title || s.defTitle).replace(/"/g, '&quot;');
+      var bVal = (cached.body || s.defBody).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      html += '<div style="margin-bottom:12px;padding:10px;background:#fff;border:1px solid #e2e8f0;border-radius:8px;">' +
+        '<div style="font-weight:700;font-size:13px;color:#1e293b;margin-bottom:2px;">' + s.label + '</div>' +
+        '<div style="font-size:11px;color:#64748b;margin-bottom:8px;">' + s.hint + '</div>' +
+        '<label style="display:block;font-size:11px;font-weight:600;margin-bottom:2px;">Titolo</label>' +
+        '<input type="text" id="notif_' + s.key + '_title" value="' + tVal + '" style="width:100%;box-sizing:border-box;padding:7px 9px;margin-bottom:6px;border:1px solid #cbd5e1;border-radius:6px;" />' +
+        '<label style="display:block;font-size:11px;font-weight:600;margin-bottom:2px;">Testo</label>' +
+        '<textarea id="notif_' + s.key + '_body" rows="2" style="width:100%;box-sizing:border-box;padding:7px 9px;border:1px solid #cbd5e1;border-radius:6px;font-family:inherit;">' + bVal + '</textarea>' +
+      '</div>';
+    });
+    panel.innerHTML = html;
+    saveBtn.parentElement.insertBefore(panel, saveBtn);
+    return panel;
+  }
+
+  function applyNotifsToInputs(notifs){
+    if (!notifs || typeof notifs !== 'object') return;
+    window.__liveNotifsCache = notifs;
+    ensureNotifPanel();
+    NOTIF_SPECS.forEach(function(s){
+      var item = notifs[s.key];
+      if (!item) return;
+      var tEl = document.getElementById('notif_' + s.key + '_title');
+      var bEl = document.getElementById('notif_' + s.key + '_body');
+      if (tEl && item.title) tEl.value = item.title;
+      if (bEl && item.body) bEl.value = item.body;
+    });
+  }
+
+  function collectNotifsFromInputs(){
+    var panel = ensureNotifPanel();
+    if (!panel) return null;
+    var out = {};
+    NOTIF_SPECS.forEach(function(s){
+      var tEl = document.getElementById('notif_' + s.key + '_title');
+      var bEl = document.getElementById('notif_' + s.key + '_body');
+      out[s.key] = {
+        title: (tEl && tEl.value.trim()) ? tEl.value.trim() : s.defTitle,
+        body: (bEl && bEl.value.trim()) ? bEl.value.trim() : s.defBody
+      };
+    });
+    return out;
+  }
+
+  var prevFetch = window.fetch;
+  if (prevFetch) {
+    window.fetch = function(input, init){
+      var url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+      if (url.indexOf('/api/admin/settings') !== -1 && init && String(init.method || 'GET').toUpperCase() === 'POST' && init.body) {
+        try {
+          var bodyObj = JSON.parse(init.body);
+          var collected = collectNotifsFromInputs();
+          if (collected) bodyObj.notifications = collected;
+          init = Object.assign({}, init, { body: JSON.stringify(bodyObj) });
+        } catch (_e) {}
+      }
+      var p = prevFetch.apply(this, [input, init]);
+      if (url.indexOf('/api/admin/settings') !== -1 && (!init || String(init.method || 'GET').toUpperCase() === 'GET')) {
+        p.then(function(r){ return r.clone().json(); }).then(function(d){
+          var src = (d && d.settings) ? d.settings : d;
+          if (src && src.notifications) applyNotifsToInputs(src.notifications);
+          else ensureNotifPanel();
+        }).catch(function(){});
+      }
+      return p;
+    };
+  }
+  document.addEventListener('DOMContentLoaded', function(){ setTimeout(ensureNotifPanel, 450); });
+  setInterval(ensureNotifPanel, 2500);
+})();
+</script>
 </body></html>`);
   });
 };

@@ -67,6 +67,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         const val CHANNEL_FG = "parknow_fg_service_v1"
         const val CHANNEL_ALERT = "parknow_urgent_alarm_v4"
         const val CHANNEL_DEPARTURE_FS = "parknow_departure_fullscreen_v1"
+        // [LIVE_NOTIFICATIONS_V1]
+        const val CHANNEL_SILENT = "parknow_silent_info_v1"
         const val FG_NOTIF_ID = 4101
         const val PROMPT_NOTIF_ID = 4102
         const val IN_CAR_PROMPT_NOTIF_ID = 4103
@@ -228,9 +230,11 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     // [DEPARTURE_SYNC_FIX_V1]
     private var lastRemoteSettingsSyncMs: Long = 0L
     private val recentMotionSamples = mutableListOf<NativeGpsSample>()
+    // [CARBON_AUDIT_FIX_V2]
     private var movingGpsVerifyActive: Boolean = false
     private var movingWalkStartMs: Long = 0L
     private var lastMovingVerifyCooldownMs: Long = 0L
+    private var movingVerifyNextCooldownMs: Long = 40_000L
     private var movingVerifyTimeoutRunnable: Runnable? = null
     private val movingVerifyLocationCallback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
@@ -503,7 +507,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             "isCharging" to isDeviceCharging,
             "departureCountdownActive" to (departureCountdownRemainingSec > 0),
             "departureCountdownSec" to departureCountdownRemainingSec,
-            "departureTriggerSource" to departureTriggerSource
+            "departureTriggerSource" to departureTriggerSource,
+            "notifDepartureTitle" to getNotifText("departure_countdown", "title", "Il sistema ha rilevato la ripartenza"),
+            "notifDepartureBody" to getNotifText("departure_countdown", "body", "Conferma automatica tra {sec}s • Premi NEGA se non sei in auto.")
         )
     }
 
@@ -539,6 +545,15 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         (args["tCountdownSec"] as? Number)?.toInt()?.let { ed.putInt("t_countdown_sec", it.coerceIn(5, 120)) }
         (args["kRetroProiezioneParcheggio"] as? Number)?.toFloat()?.let {
             ed.putFloat("k_retro_proiezione_parcheggio", it.coerceIn(0.0f, 2.5f))
+        }
+        (args["notifications"] as? Map<*, *>)?.let { nMap ->
+            for (nKey in listOf("home_exit_release", "geofence_release", "departure_countdown", "unknown_wifi", "departure_released")) {
+                val entry = nMap[nKey] as? Map<*, *> ?: continue
+                val t = (entry["title"] as? String)?.trim()
+                val b = (entry["body"] as? String)?.trim()
+                if (!t.isNullOrEmpty()) ed.putString("notif_${nKey}_title", t)
+                if (!b.isNullOrEmpty()) ed.putString("notif_${nKey}_body", b)
+            }
         }
         (args["autoShareEnabled"] as? Boolean)?.let { ed.putBoolean("auto_share_enabled", it) }
         val triggerBleConnect = args["triggerCarBtConnected"] == true
@@ -607,7 +622,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 val hadBefore = hasActiveParking()
                 val isSim = args["isSimulation"] == true
                 val existingSrc = prefs.getString("parked_source", "") ?: ""
-                if (!hadBefore || isSim || existingSrc != "auto") {
+                val recentlyReleased = (System.currentTimeMillis() - lastLocalReleaseMs) < 45_000L
+                val allowSyncWrite = isSim || (!recentlyReleased && userActivityState != STATE_IN_CAR && (!hadBefore || existingSrc != "auto"))
+                if (allowSyncWrite) {
                     val prevCoords = getParkedLatLon()
                     val coordsChanged = prevCoords == null ||
                         abs(prevCoords.first - lat) > 0.00015 ||
@@ -718,6 +735,11 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private fun getDeltaGpsMeters(): Float = prefs.getInt("delta_gps_m", 150).coerceIn(50, 500).toFloat()
     private fun getTGraziaMin(): Int = prefs.getInt("t_grazia_min", 5).coerceIn(1, 60)
     private fun getTCountdownSec(): Int = prefs.getInt("t_countdown_sec", 30).coerceIn(5, 120)
+    private fun getNotifText(key: String, field: String, fallback: String): String {
+        val v = prefs.getString("notif_${key}_${field}", null)?.trim()
+        return if (!v.isNullOrEmpty()) v else fallback
+    }
+
     private fun getKRetroProiezioneParcheggio(): Float {
         return try {
             prefs.getFloat("k_retro_proiezione_parcheggio", 1.0f).coerceIn(0.0f, 2.5f)
@@ -939,7 +961,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
         prefs.edit().putBoolean("prompt_release", true).apply()
         cancelPromptNotification()
-        showReleasePromptNotification()
+        showReleasePromptNotification(isHomeExit = true)
         persistAndBroadcastState(forceNotification = true)
     }
 
@@ -1094,9 +1116,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 val prev = lastStepCounterHardwareVal
                 lastStepCounterHardwareVal = rawTotal
                 lastStepCounterEventMs = System.currentTimeMillis()
-                if (prev != null) {
-                    val rawDelta = (rawTotal - prev).coerceIn(0, 25)
-                    val missed = (rawDelta - detectorStepsSinceLastCounterSync).coerceAtLeast(0)
+                if (prev != null && rawTotal >= prev) {
+                    val rawDelta = rawTotal - prev
+                    val missed = (rawDelta - detectorStepsSinceLastCounterSync).coerceIn(0, 20)
                     detectorStepsSinceLastCounterSync = 0
                     if (missed > 0) {
                         onHardwareStepsDetected(missed, SystemClock.elapsedRealtimeNanos())
@@ -1120,6 +1142,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             isWalking = false
             recentWindowSteps = 0
             boutStepsSinceStationary = 0
+            movingVerifyNextCooldownMs = 40_000L
             if (wasWalkingBeforeStop && !isOnFixedWifi() && userActivityState != STATE_IN_CAR) {
                 gpsRestingAfterAnalysis = false
                 evaluateNoFixedWifiAlgorithm()
@@ -1222,7 +1245,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             }
             isWalking = true
             evaluateNoFixedWifiAlgorithm()
-            if (!hasActiveParking() && !movingGpsVerifyActive && (now - movingWalkStartMs) >= 14_000L && (now - lastMovingVerifyCooldownMs) >= 40_000L) {
+            if (!hasActiveParking() && !movingGpsVerifyActive && (now - movingWalkStartMs) >= 14_000L && (now - lastMovingVerifyCooldownMs) >= movingVerifyNextCooldownMs) {
                 startMovingVehicleVerifyGps()
             }
         } else {
@@ -1369,6 +1392,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             recentWindowSteps = 0
             currentSpeedKmh = 0f
             val wasConfirmedInCarBeforeWifi = (userActivityState == STATE_IN_CAR && inCarDepartureConfirmedForSession)
+            stopMovingVerifyGps()
             stopNoStepGpsWindow()
             stopDepartureCountdown(clearNotif = true)
             inCarDepartureConfirmedForSession = false
@@ -2297,10 +2321,15 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private fun exitInCarAfterConfirmedWalkParking() {
         stopDepartureCountdown(clearNotif = true)
         stopPassiveInCarLocation()
+        stopNoStepGpsWindow()
         inCarDepartureConfirmedForSession = false
-        isWalking = true
+        anchoredStationaryState = null
+        noStepGpsCycleCount = 0
         gpsRestingAfterAnalysis = false
-        evaluateNoFixedWifiAlgorithm()
+        isWalking = true
+        updateDynamicAccelerometerRegistration(shouldListen = false)
+        userActivityState = STATE_MOVING
+        lastMovingStateMs = System.currentTimeMillis()
     }
 
     private fun pickFallbackRecentLocation(maxAgeSec: Long): Location? {
@@ -2431,6 +2460,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         movingVerifyTimeoutRunnable?.let { handler.removeCallbacks(it) }
         movingVerifyTimeoutRunnable = Runnable {
             lastMovingVerifyCooldownMs = System.currentTimeMillis()
+            movingVerifyNextCooldownMs = if (currentSpeedKmh < 8.0f) 150_000L else 45_000L
             stopMovingVerifyGps()
             persistAndBroadcastState(forceNotification = false)
         }
@@ -2548,6 +2578,22 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                                 }
                             }
                         }
+                        val notifsObj = cfg.optJSONObject("notifications")
+                        if (notifsObj != null) {
+                            for (nKey in listOf("home_exit_release", "geofence_release", "departure_countdown", "unknown_wifi", "departure_released")) {
+                                val item = notifsObj.optJSONObject(nKey) ?: continue
+                                val t = item.optString("title", "").trim()
+                                val b = item.optString("body", "").trim()
+                                if (t.isNotEmpty() && prefs.getString("notif_${nKey}_title", null) != t) {
+                                    ed.putString("notif_${nKey}_title", t)
+                                    changed = true
+                                }
+                                if (b.isNotEmpty() && prefs.getString("notif_${nKey}_body", null) != b) {
+                                    ed.putString("notif_${nKey}_body", b)
+                                    changed = true
+                                }
+                            }
+                        }
                         if (changed) {
                             ed.apply()
                             persistAndBroadcastState(forceNotification = false)
@@ -2654,7 +2700,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
         prefs.edit().putBoolean("prompt_release", true).apply()
         cancelPromptNotification()
-        showReleasePromptNotification()
+        showReleasePromptNotification(isHomeExit = false)
         persistAndBroadcastState(forceNotification = true)
     }
 
@@ -2704,6 +2750,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         carPromptShownInCurrentBout = true
         inCarDepartureConfirmedForSession = false
         stopDepartureCountdown(clearNotif = true)
+        stopMovingVerifyGps()
         stopPassiveInCarLocation()
         stopParkingCaptureSession()
         gpsRestingAfterAnalysis = true
@@ -2813,6 +2860,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         gpsRestingAfterAnalysis = false
         carPromptShownInCurrentBout = false
         boutStepsSinceStationary = 0
+        stopMovingVerifyGps()
+        stopPassiveInCarLocation()
+        stopParkingCaptureSession()
         stopNoStepGpsWindow()
         stopDepartureCountdown(clearNotif = true)
         inCarDepartureConfirmedForSession = false
@@ -2865,10 +2915,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 Intent(ACTION_IGNORE_WIFI).setPackage(packageName).putExtra("wifi_ssid", ssid),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
+            val wifiTitle = getNotifText("unknown_wifi", "title", "Nuova rete Wi-Fi: {ssid}").replace("{ssid}", ssid)
+            val wifiBody = getNotifText("unknown_wifi", "body", "È Casa o Lavoro?").replace("{ssid}", ssid)
             val notif = NotificationCompat.Builder(this, CHANNEL_ALERT)
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentTitle("Nuova rete Wi-Fi: $ssid")
-                .setContentText("È Casa o Lavoro?")
+                .setContentTitle(wifiTitle)
+                .setContentText(wifiBody)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setAutoCancel(true)
                 .addAction(0, "Casa", homePi)
@@ -3159,15 +3211,13 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 Intent(ACTION_DENY_IN_CAR).setPackage(packageName),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
+            val depTitle = getNotifText("departure_countdown", "title", "Il sistema ha rilevato la ripartenza").replace("{sec}", remainingSec.toString())
+            val depBody = getNotifText("departure_countdown", "body", "Conferma automatica tra {sec}s • Premi NEGA se non sei in auto.").replace("{sec}", remainingSec.toString())
             val builder = NotificationCompat.Builder(this, CHANNEL_DEPARTURE_FS)
                 .setSmallIcon(android.R.drawable.ic_dialog_alert)
-                .setContentTitle("Il sistema ha rilevato la ripartenza")
-                .setContentText("Conferma automatica tra ${remainingSec}s • Premi NEGA per annullare")
-                .setStyle(
-                    NotificationCompat.BigTextStyle().bigText(
-                        "Stato In Auto rilevato. Tra ${remainingSec} secondi la ripartenza verrà confermata automaticamente. Premi NEGA se non sei in auto."
-                    )
-                )
+                .setContentTitle(depTitle)
+                .setContentText(depBody)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(depBody))
                 .setPriority(NotificationCompat.PRIORITY_MAX)
                 .setCategory(NotificationCompat.CATEGORY_ALARM)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -3234,6 +3284,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val fgChannel = NotificationChannel(CHANNEL_FG, "Monitoraggio Stato Utente", NotificationManager.IMPORTANCE_LOW)
             nm.createNotificationChannel(fgChannel)
+            val silentChannel = NotificationChannel(CHANNEL_SILENT, "Conferme Silenziose Parcheggio", NotificationManager.IMPORTANCE_LOW).apply {
+                setSound(null, null)
+                enableVibration(false)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
+            nm.createNotificationChannel(silentChannel)
 
             val alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM) ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
             val audioAttrs = AudioAttributes.Builder()
@@ -3294,7 +3350,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         try { activeRingtone?.stop(); activeRingtone = null } catch (_: Exception) {}
     }
 
-    private fun showReleasePromptNotification() {
+    private fun showReleasePromptNotification(isHomeExit: Boolean = false) {
         val openPi = PendingIntent.getActivity(this, 20, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val confirmPi = PendingIntent.getBroadcast(
             this, 21,
@@ -3306,11 +3362,21 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             Intent(ACTION_DENY_RELEASE).setPackage(packageName),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val nKey = if (isHomeExit) "home_exit_release" else "geofence_release"
+        val defTitle = if (isHomeExit) "Stai andando a prendere l'auto?" else "Stai lasciando il parcheggio?"
+        val defBody = if (isHomeExit) {
+            "Hai appena lasciato casa o lavoro. Conferma se stai per liberare il tuo parcheggio."
+        } else {
+            "Ti stai avvicinando alla tua auto. Conferma per segnalare lo stallo in rilascio."
+        }
+        val title = getNotifText(nKey, "title", defTitle)
+        val body = getNotifText(nKey, "body", defBody)
 
         val notif = NotificationCompat.Builder(this, CHANNEL_ALERT)
             .setSmallIcon(android.R.drawable.ic_menu_mylocation)
-            .setContentTitle("Stai lasciando il parcheggio?")
-            .setContentText("Rilevato stato In Movimento. Conferma per segnalare lo stallo in rilascio.")
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -3337,11 +3403,15 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     private fun showDepartureReleasedNotification() {
         val openPi = PendingIntent.getActivity(this, 25, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val notif = NotificationCompat.Builder(this, CHANNEL_ALERT)
+        val title = getNotifText("departure_released", "title", "Parcheggio liberato")
+        val body = getNotifText("departure_released", "body", "Segnaposto P attivato sulla mappa: stallo segnalato come libero.")
+        val notif = NotificationCompat.Builder(this, CHANNEL_SILENT)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle("Ripartenza in auto rilevata")
-            .setContentText("Segnaposto P attivato: parcheggio liberato sulla mappa.")
-            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setSilent(true)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
             .setContentIntent(openPi)
