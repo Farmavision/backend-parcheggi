@@ -105,7 +105,7 @@ async function saveNotificationTemplates(raw) {
 
 async function getSystemSettings() {
   // [K_RETRO_PARKING_V1]
-  const defaults = { reward_release: 10, fee_search: 5, penalty_false_release: 15, wifi_exit_timeout_sec: 35, gps_idle_timeout_min: 12, release_delta_minutes: 5, auto_release_delay_s: 60, t_grazia_min: 5, t_countdown_sec: 30, t_stallo_libero_sec: 60, t_stallo_forselibero_sec: 120, k_retro_proiezione_parcheggio: 1.0 };
+  const defaults = { reward_release: 10, fee_search: 5, penalty_false_release: 15, wifi_exit_timeout_sec: 35, gps_idle_timeout_min: 12, release_delta_minutes: 5, auto_release_delay_s: 60, t_grazia_min: 5, t_countdown_sec: 30, t_stallo_libero_sec: 60, t_stallo_forselibero_sec: 120, k_retro_proiezione_parcheggio: 1.0, v_min_ripartenza_kmh: 10.0, n_misure_ripartenza: 3, d_min_ripartenza_m: 25 }; // [GPS_SOLO_DEPARTURE_V9]
   if (useSupabase) {
     const { data } = await supabase.from('system_settings').select('setting_key, setting_value');
     if (data) data.forEach(r => { defaults[r.setting_key] = Number(r.setting_value); });
@@ -417,9 +417,11 @@ app.post('/api/admin/settings', async (req, res) => {
         if (k === 'notifications') continue;
         const rawNum = typeof v === 'string' ? Number(v.replace(',', '.')) : Number(v);
         if (!Number.isFinite(rawNum)) continue;
-        const cleanVal = k === 'k_retro_proiezione_parcheggio'
-          ? Math.round(Math.max(0, Math.min(2.5, rawNum)) * 1000) / 1000
-          : rawNum;
+        let cleanVal = rawNum;
+        if (k === 'k_retro_proiezione_parcheggio') cleanVal = Math.round(Math.max(0, Math.min(2.5, rawNum)) * 1000) / 1000;
+        else if (k === 'v_min_ripartenza_kmh') cleanVal = Math.round(Math.max(6, Math.min(25, rawNum)) * 10) / 10;
+        else if (k === 'n_misure_ripartenza') cleanVal = Math.round(Math.max(2, Math.min(8, rawNum)));
+        else if (k === 'd_min_ripartenza_m') cleanVal = Math.round(Math.max(10, Math.min(100, rawNum)));
         await supabase.from('system_settings').upsert({ setting_key: k, setting_value: cleanVal }, { onConflict: 'setting_key' });
       }
     }

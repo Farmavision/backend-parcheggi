@@ -46,6 +46,10 @@ class _AdminScreenState extends State<AdminScreen> {
   // [K_RETRO_PARKING_V1]
   final _tCountdownSecCtrl = TextEditingController(text: '30');
   final _kRetroProiezioneCtrl = TextEditingController(text: '1.0');
+  // [GPS_SOLO_DEPARTURE_V9]
+  final _vMinRipartenzaCtrl = TextEditingController(text: '10.0');
+  final _nMisureRipartenzaCtrl = TextEditingController(text: '3');
+  final _dMinRipartenzaCtrl = TextEditingController(text: '25');
   // [LIVE_NOTIFICATIONS_V1]
   final _nHomeExitTitleCtrl = TextEditingController(text: "Stai andando a prendere l'auto?");
   final _nHomeExitBodyCtrl = TextEditingController(text: "Hai appena lasciato casa o lavoro. Conferma se stai per liberare il tuo parcheggio.");
@@ -133,6 +137,16 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
           final parsedKRetro = (double.tryParse(rawKRetro.toString().replaceAll(',', '.')) ?? 1.0).clamp(0.0, 2.5);
           _kRetroProiezioneCtrl.text = parsedKRetro.toString();
           spLoad.setDouble('k_retro_proiezione_parcheggio', parsedKRetro);
+          final rawVMin = data['v_min_ripartenza_kmh'] ?? spLoad.getDouble('v_min_ripartenza_kmh') ?? 10.0;
+          final parsedVMin = (double.tryParse(rawVMin.toString().replaceAll(',', '.')) ?? 10.0).clamp(6.0, 25.0);
+          _vMinRipartenzaCtrl.text = parsedVMin.toString();
+          spLoad.setDouble('v_min_ripartenza_kmh', parsedVMin);
+          final parsedNMis = (int.tryParse((data['n_misure_ripartenza'] ?? spLoad.getInt('n_misure_ripartenza') ?? 3).toString()) ?? 3).clamp(2, 8);
+          _nMisureRipartenzaCtrl.text = parsedNMis.toString();
+          spLoad.setInt('n_misure_ripartenza', parsedNMis);
+          final parsedDMin = (int.tryParse((data['d_min_ripartenza_m'] ?? spLoad.getInt('d_min_ripartenza_m') ?? 25).toString()) ?? 25).clamp(10, 100);
+          _dMinRipartenzaCtrl.text = parsedDMin.toString();
+          spLoad.setInt('d_min_ripartenza_m', parsedDMin);
           _tStalloLiberoSecCtrl.text = (data['t_stallo_libero_sec'] ?? spLoad.getInt('t_stallo_libero_sec') ?? 60).toString();
           _tStalloForseLiberoSecCtrl.text = (data['t_stallo_forselibero_sec'] ?? spLoad.getInt('t_stallo_forselibero_sec') ?? 120).toString();
           final notifs = data['notifications'];
@@ -174,6 +188,9 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
       final tGraziaVal = (int.tryParse(_tGraziaMinCtrl.text) ?? 5).clamp(1, 60);
       final tCountdownVal = (int.tryParse(_tCountdownSecCtrl.text) ?? 30).clamp(5, 120);
       final kRetroVal = ((double.tryParse(_kRetroProiezioneCtrl.text.trim().replaceAll(',', '.')) ?? 1.0).clamp(0.0, 2.5) * 1000).round() / 1000.0;
+      final vMinRipVal = ((double.tryParse(_vMinRipartenzaCtrl.text.trim().replaceAll(',', '.')) ?? 10.0).clamp(6.0, 25.0) * 10).round() / 10.0;
+      final nMisureRipVal = (int.tryParse(_nMisureRipartenzaCtrl.text.trim()) ?? 3).clamp(2, 8);
+      final dMinRipVal = (int.tryParse(_dMinRipartenzaCtrl.text.trim()) ?? 25).clamp(10, 100);
       final tStalloLiberoVal = (int.tryParse(_tStalloLiberoSecCtrl.text) ?? 60).clamp(10, 600);
       final tStalloForseLiberoVal = (int.tryParse(_tStalloForseLiberoSecCtrl.text) ?? 120).clamp(10, 900);
       await prefs.setInt('tgps_senzapasso_sec', (int.tryParse(_tGpsSenzaPassoCtrl.text) ?? 30).clamp(10, 180));
@@ -184,6 +201,9 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
       await prefs.setInt('t_grazia_min', tGraziaVal);
       await prefs.setInt('t_countdown_sec', tCountdownVal);
       await prefs.setDouble('k_retro_proiezione_parcheggio', kRetroVal);
+      await prefs.setDouble('v_min_ripartenza_kmh', vMinRipVal);
+      await prefs.setInt('n_misure_ripartenza', nMisureRipVal);
+      await prefs.setInt('d_min_ripartenza_m', dMinRipVal);
       await prefs.setInt('t_stallo_libero_sec', tStalloLiberoVal);
       await prefs.setInt('t_stallo_forselibero_sec', tStalloForseLiberoVal);
       try {
@@ -196,6 +216,9 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
           'tGraziaMin': tGraziaVal,
           'tCountdownSec': tCountdownVal,
           'kRetroProiezioneParcheggio': kRetroVal,
+          'vMinRipartenzaKmh': vMinRipVal,
+          'nMisureRipartenza': nMisureRipVal,
+          'dMinRipartenzaM': dMinRipVal,
           'notifications': {
             'home_exit_release': {'title': _nHomeExitTitleCtrl.text.trim(), 'body': _nHomeExitBodyCtrl.text.trim()},
             'geofence_release': {'title': _nGeofenceTitleCtrl.text.trim(), 'body': _nGeofenceBodyCtrl.text.trim()},
@@ -224,6 +247,9 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
       't_grazia_min': tGraziaVal,
       't_countdown_sec': tCountdownVal,
       'k_retro_proiezione_parcheggio': kRetroVal,
+      'v_min_ripartenza_kmh': vMinRipVal,
+      'n_misure_ripartenza': nMisureRipVal,
+      'd_min_ripartenza_m': dMinRipVal,
       'notifications': {
         'home_exit_release': {'title': _nHomeExitTitleCtrl.text.trim(), 'body': _nHomeExitBodyCtrl.text.trim()},
         'geofence_release': {'title': _nGeofenceTitleCtrl.text.trim(), 'body': _nGeofenceBodyCtrl.text.trim()},
@@ -296,6 +322,9 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
     _tGraziaMinCtrl.dispose();
     _tCountdownSecCtrl.dispose();
     _kRetroProiezioneCtrl.dispose();
+    _vMinRipartenzaCtrl.dispose();
+    _nMisureRipartenzaCtrl.dispose();
+    _dMinRipartenzaCtrl.dispose();
     _nHomeExitTitleCtrl.dispose();
     _nHomeExitBodyCtrl.dispose();
     _nGeofenceTitleCtrl.dispose();
@@ -511,6 +540,36 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
           decoration: const InputDecoration(
             labelText: 'K retro proiezione parcheggio',
             helperText: 'Default: 1.0 (0.0-2.5, es. 1.15). Fattore sperimentale di amplificazione arretramento punto di parcheggio (0 = disattivato).',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          controller: _vMinRipartenzaCtrl,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: const InputDecoration(
+            labelText: 'Vmin_ripartenza — Velocità minima analisi solo-GPS (km/h)',
+            helperText: 'Default: 10.0 km/h (6-25). Attiva solo senza BT/ricarica: soglia Doppler che apre la catena di conferma.',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          controller: _nMisureRipartenzaCtrl,
+          keyboardType: TextInputType.number,
+          decoration: const InputDecoration(
+            labelText: 'Nmisure_ripartenza — Misurazioni GPS consecutive a conferma',
+            helperText: 'Default: 3 fix consecutivi (2-8). Misurazioni successive sopra Vmin per confermare In Auto.',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          controller: _dMinRipartenzaCtrl,
+          keyboardType: TextInputType.number,
+          decoration: const InputDecoration(
+            labelText: 'Dmin_ripartenza — Spostamento minimo di conferma (metri)',
+            helperText: 'Default: 25 m (10-100). Percorso reale richiesto dal punto di sosta per confermare la ripartenza.',
             border: OutlineInputBorder(),
           ),
         ),

@@ -759,6 +759,93 @@ async function adjustUserCredits(){
   setInterval(ensureNotifPanel, 2500);
 })();
 </script>
+
+<script id="gps-departure-web-admin-v1">
+(function(){
+  function clampNum(v, minV, maxV, defV, dec){
+    var n = parseFloat(String(v == null ? defV : v).replace(',', '.'));
+    if (isNaN(n)) n = defV;
+    n = Math.max(minV, Math.min(maxV, n));
+    var f = Math.pow(10, dec || 0);
+    return Math.round(n * f) / f;
+  }
+  function ensureGpsDepPanel(){
+    var panel = document.getElementById('gps-departure-params-panel');
+    if (panel) return panel;
+    var anchor = document.getElementById('live-notifications-panel') || document.querySelector('button[onclick*="saveAll"]');
+    if (!anchor || !anchor.parentElement) return null;
+    var c = window.__gpsDepCache || {};
+    var vMin = c.v_min_ripartenza_kmh != null ? c.v_min_ripartenza_kmh : 10;
+    var nMis = c.n_misure_ripartenza != null ? c.n_misure_ripartenza : 3;
+    var dMin = c.d_min_ripartenza_m != null ? c.d_min_ripartenza_m : 25;
+    panel = document.createElement('div');
+    panel.id = 'gps-departure-params-panel';
+    panel.style.cssText = 'margin:18px 0;padding:16px;border:1px solid #93c5fd;border-radius:10px;background:#eff6ff;';
+    panel.innerHTML =
+      '<h3 style="margin:0 0 6px 0;font-size:16px;color:#1e3a8a;">Prontezza Ripartenza Solo-GPS (Senza BT / Ricarica)</h3>' +
+      '<p style="margin:0 0 12px 0;font-size:12px;color:#334155;">Attivi solo quando mancano Bluetooth Auto e cavo di ricarica: avvia l\'analisi a Vmin e conferma dopo N misurazioni consecutive e Dmin metri.</p>' +
+      '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;">' +
+        '<div style="background:#fff;padding:10px;border:1px solid #bfdbfe;border-radius:8px;">' +
+          '<label style="display:block;font-size:12px;font-weight:700;color:#1e293b;margin-bottom:4px;">Velocità minima analisi (km/h)</label>' +
+          '<input type="number" id="param_v_min_ripartenza_kmh" min="6" max="25" step="0.5" value="' + vMin + '" style="width:100%;box-sizing:border-box;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />' +
+          '<small style="display:block;margin-top:4px;font-size:11px;color:#64748b;">Default: 10 km/h (6-25). Soglia Doppler di aggancio.</small>' +
+        '</div>' +
+        '<div style="background:#fff;padding:10px;border:1px solid #bfdbfe;border-radius:8px;">' +
+          '<label style="display:block;font-size:12px;font-weight:700;color:#1e293b;margin-bottom:4px;">Misurazioni consecutive conferma</label>' +
+          '<input type="number" id="param_n_misure_ripartenza" min="2" max="8" step="1" value="' + nMis + '" style="width:100%;box-sizing:border-box;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />' +
+          '<small style="display:block;margin-top:4px;font-size:11px;color:#64748b;">Default: 3 fix consecutivi (2 = rapido, 4-5 = prudente).</small>' +
+        '</div>' +
+        '<div style="background:#fff;padding:10px;border:1px solid #bfdbfe;border-radius:8px;">' +
+          '<label style="display:block;font-size:12px;font-weight:700;color:#1e293b;margin-bottom:4px;">Spostamento minimo conferma (m)</label>' +
+          '<input type="number" id="param_d_min_ripartenza_m" min="10" max="100" step="5" value="' + dMin + '" style="width:100%;box-sizing:border-box;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />' +
+          '<small style="display:block;margin-top:4px;font-size:11px;color:#64748b;">Default: 25 m (10-100). Percorso reale richiesto.</small>' +
+        '</div>' +
+      '</div>';
+    anchor.parentElement.insertBefore(panel, anchor);
+    return panel;
+  }
+  function applyGpsDepValues(src){
+    if (!src || typeof src !== 'object') return;
+    window.__gpsDepCache = src;
+    ensureGpsDepPanel();
+    var elV = document.getElementById('param_v_min_ripartenza_kmh');
+    var elN = document.getElementById('param_n_misure_ripartenza');
+    var elD = document.getElementById('param_d_min_ripartenza_m');
+    if (elV && src.v_min_ripartenza_kmh != null) elV.value = String(src.v_min_ripartenza_kmh);
+    if (elN && src.n_misure_ripartenza != null) elN.value = String(src.n_misure_ripartenza);
+    if (elD && src.d_min_ripartenza_m != null) elD.value = String(src.d_min_ripartenza_m);
+  }
+  var prevFetch = window.fetch;
+  if (prevFetch) {
+    window.fetch = function(input, init){
+      var url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+      if (url.indexOf('/api/admin/settings') !== -1 && init && String(init.method || 'GET').toUpperCase() === 'POST' && init.body) {
+        try {
+          ensureGpsDepPanel();
+          var bodyObj = JSON.parse(init.body);
+          var elV = document.getElementById('param_v_min_ripartenza_kmh');
+          var elN = document.getElementById('param_n_misure_ripartenza');
+          var elD = document.getElementById('param_d_min_ripartenza_m');
+          if (elV) bodyObj.v_min_ripartenza_kmh = clampNum(elV.value, 6, 25, 10, 1);
+          if (elN) bodyObj.n_misure_ripartenza = clampNum(elN.value, 2, 8, 3, 0);
+          if (elD) bodyObj.d_min_ripartenza_m = clampNum(elD.value, 10, 100, 25, 0);
+          init = Object.assign({}, init, { body: JSON.stringify(bodyObj) });
+        } catch (_e) {}
+      }
+      var p = prevFetch.apply(this, [input, init]);
+      if (url.indexOf('/api/admin/settings') !== -1 && (!init || String(init.method || 'GET').toUpperCase() === 'GET')) {
+        p.then(function(r){ return r.clone().json(); }).then(function(d){
+          var src = (d && d.settings) ? d.settings : d;
+          applyGpsDepValues(src);
+        }).catch(function(){});
+      }
+      return p;
+    };
+  }
+  document.addEventListener('DOMContentLoaded', function(){ setTimeout(ensureGpsDepPanel, 500); });
+  setInterval(ensureGpsDepPanel, 2500);
+})();
+</script>
 </body></html>`);
   });
 };

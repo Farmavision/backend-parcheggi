@@ -59,6 +59,10 @@ class SensorFusionEngine extends ChangeNotifier {
   int tCountdownSec = 30;
   // [K_RETRO_PARKING_V1]
   double kRetroProiezioneParcheggio = 1.0;
+  // [GPS_SOLO_DEPARTURE_V9]
+  double vMinRipartenzaKmh = 10.0;
+  int nMisureRipartenza = 3;
+  int dMinRipartenzaM = 25;
   // [LIVE_NOTIFICATIONS_V1]
   String departureCountdownTitle = 'Il sistema ha rilevato la ripartenza';
   String departureCountdownBody = 'Conferma automatica tra {sec}s • Premi NEGA se non sei in auto.';
@@ -287,6 +291,27 @@ class SensorFusionEngine extends ChangeNotifier {
       if (kRetroProiezioneParcheggio != newKr) {
         kRetroProiezioneParcheggio = newKr;
         SharedPreferences.getInstance().then((p) => p.setDouble('k_retro_proiezione_parcheggio', newKr));
+      }
+    }
+    if (snap['vMinRipartenzaKmh'] != null) {
+      final newVm = (snap['vMinRipartenzaKmh'] as num).toDouble();
+      if (vMinRipartenzaKmh != newVm) {
+        vMinRipartenzaKmh = newVm;
+        SharedPreferences.getInstance().then((p) => p.setDouble('v_min_ripartenza_kmh', newVm));
+      }
+    }
+    if (snap['nMisureRipartenza'] != null) {
+      final newNm = (snap['nMisureRipartenza'] as num).toInt();
+      if (nMisureRipartenza != newNm) {
+        nMisureRipartenza = newNm;
+        SharedPreferences.getInstance().then((p) => p.setInt('n_misure_ripartenza', newNm));
+      }
+    }
+    if (snap['dMinRipartenzaM'] != null) {
+      final newDm = (snap['dMinRipartenzaM'] as num).toInt();
+      if (dMinRipartenzaM != newDm) {
+        dMinRipartenzaM = newDm;
+        SharedPreferences.getInstance().then((p) => p.setInt('d_min_ripartenza_m', newDm));
       }
     }
     if (snap['autoReleaseDelaySec'] != null) {
