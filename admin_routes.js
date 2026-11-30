@@ -783,7 +783,7 @@ async function adjustUserCredits(){
     panel.style.cssText = 'margin:18px 0;padding:16px;border:1px solid #93c5fd;border-radius:10px;background:#eff6ff;';
     panel.innerHTML =
       '<h3 style="margin:0 0 6px 0;font-size:16px;color:#1e3a8a;">Prontezza Ripartenza Solo-GPS (Senza BT / Ricarica)</h3>' +
-      '<p style="margin:0 0 12px 0;font-size:12px;color:#334155;">Attivi solo quando mancano Bluetooth Auto e cavo di ricarica: avvia l\'analisi a Vmin e conferma dopo N misurazioni consecutive e Dmin metri.</p>' +
+      '<p style="margin:0 0 12px 0;font-size:12px;color:#334155;">Attivi solo quando mancano Bluetooth Auto e cavo di ricarica: avvia la verifica a Vmin e conferma dopo N misurazioni consecutive e Dmin metri.</p>' +
       '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;">' +
         '<div style="background:#fff;padding:10px;border:1px solid #bfdbfe;border-radius:8px;">' +
           '<label style="display:block;font-size:12px;font-weight:700;color:#1e293b;margin-bottom:4px;">Velocità minima analisi (km/h)</label>' +
