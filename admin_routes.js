@@ -351,11 +351,11 @@ const PARAM_SECTIONS=[
     title:'1. Algoritmo Rilascio, Geofence & Stato In Auto',
     items:[
       {k:'n_passi',title:'Npassi — Soglia passi uscita Casa/Lavoro',meta:'Default: 50 | Range: 5–500',desc:'Numero di passi consecutivi necessari, quando il Wi-Fi Casa/Lavoro è scollegato, per sbloccare lo stato stazionario in "In Movimento" e attivare il Trigger 1 di richiesta rilascio.'},
-      {k:'t0_passi_sec',title:'T0passi — Reset contatore passi ancorati (s)',meta:'Default: 30s | Range: 5–300s',desc:'Tempo di inattività dopo il quale il contatore dei passi ancorati a Casa/Lavoro (Npassi) si azzera automaticamente se l\'utente smette di camminare.'},
+      {k:'t0_passi_sec',title:'T0passi — Reset contatore passi ancorati (s)',meta:'Default: 30s | Range: 5–300s',desc:'Tempo di inattività dopo il quale il contatore dei passi ancorati a Casa/Lavoro (Npassi) si azzera automaticamente se l’utente smette di camminare.'},
       {k:'geofence_radius_m',title:'Rgeofence — Raggio Geofence auto (m)',meta:'Default: 100m | Range: 20–2000m',desc:'Raggio circolare attorno allo stallo parcheggiato entro cui scatta il Trigger 2 di richiesta rilascio (e rete di sicurezza se la 1ª notifica da Casa è stata ignorata).'},
-      {k:'delta_gps_m',title:'DeltaGps — Fascia radar GPS alta precisione (m)',meta:'Default: 150m | Range: 50–500m',desc:'Margine esterno al Geofence (Rgeofence + DeltaGps) entro cui il servizio passa dal GPS a risparmio energetico al GPS ad alta precisione (Mode 2) per rilevare l\'ingresso e aggiornare i minuti live.'},
-      {k:'t_grazia_min',title:'Tgrazia — Tempo di grazia riarmo Geofence (min)',meta:'Default: 5m | Range: 1–60m',desc:'Pausa sul Trigger 2 dopo un nuovo parcheggio o dopo un rifiuto ("Non parto"). Evita notifiche ripetute se resti vicino all\'auto; si riarma in anticipo se esci oltre Rgeofence + 50m o rientri sotto Wi-Fi fisso per 30s.'},
-      {k:'t_countdown_sec',title:'Tcountdown — Countdown ripartenza In Auto (s)',meta:'Default: 30s | Range: 5–120s',desc:'Durata dell\'avviso full-screen "Il sistema ha rilevato la ripartenza" (solo tasto NEGA) quando entra lo stato In Auto (Bluetooth, Ricarica USB/Qi/12V o GPS). A 0 conferma e libera lo stallo in FREE.'}
+      {k:'delta_gps_m',title:'DeltaGps — Fascia radar GPS alta precisione (m)',meta:'Default: 150m | Range: 50–500m',desc:'Margine esterno al Geofence (Rgeofence + DeltaGps) entro cui il servizio passa dal GPS a risparmio energetico al GPS ad alta precisione (Mode 2) per rilevare l’ingresso e aggiornare i minuti live.'},
+      {k:'t_grazia_min',title:'Tgrazia — Tempo di grazia riarmo Geofence (min)',meta:'Default: 5m | Range: 1–60m',desc:'Pausa sul Trigger 2 dopo un nuovo parcheggio o dopo un rifiuto ("Non parto"). Evita notifiche ripetute se resti vicino all’auto; si riarma in anticipo se esci oltre Rgeofence + 50m o rientri sotto Wi-Fi fisso per 30s.'},
+      {k:'t_countdown_sec',title:'Tcountdown — Countdown ripartenza In Auto (s)',meta:'Default: 30s | Range: 5–120s',desc:'Durata dell’avviso full-screen "Il sistema ha rilevato la ripartenza" (solo tasto NEGA) quando entra lo stato In Auto (Bluetooth, Ricarica USB/Qi/12V o GPS). A 0 conferma e libera lo stallo in FREE.'}
     ]
   },
   {
@@ -368,10 +368,10 @@ const PARAM_SECTIONS=[
   {
     title:'3. Ricerca, Prenotazione & Verifiche Server',
     items:[
-      {k:'search_radius_meters',title:'Raggio ricerca parcheggi (m)',meta:'Default: 500m',desc:'Distanza massima predefinita attorno alla posizione dell\'utente usata da "Cerca Parcheggio" per mostrare stalli in rilascio o liberi.'},
+      {k:'search_radius_meters',title:'Raggio ricerca parcheggi (m)',meta:'Default: 500m',desc:'Distanza massima predefinita attorno alla posizione dell’utente usata da "Cerca Parcheggio" per mostrare stalli in rilascio o liberi.'},
       {k:'release_delta_minutes',title:'Preavviso uscita / Verifica rilascio (min)',meta:'Default: 5m',desc:'Finestra massima (verification_deadline) concessa allo stallo in stato LEAVING_SOON prima che il sistema consideri scaduto il mancato rilascio.'},
-      {k:'reservation_hold_minutes',title:'Max attesa prenotazione (min)',meta:'Default: 10m',desc:'Tempo massimo in cui una prenotazione stallo rimane bloccata a favore dell\'utente che ha prenotato prima di decadere automaticamente.'},
-      {k:'arrival_verification_meters',title:'Tolleranza GPS arrivo allo stallo (m)',meta:'Default: 35m',desc:'Distanza GPS entro la quale il sistema considera confermato l\'arrivo dell\'utente prenotante sul posto auto.'},
+      {k:'reservation_hold_minutes',title:'Max attesa prenotazione (min)',meta:'Default: 10m',desc:'Tempo massimo in cui una prenotazione stallo rimane bloccata a favore dell’utente che ha prenotato prima di decadere automaticamente.'},
+      {k:'arrival_verification_meters',title:'Tolleranza GPS arrivo allo stallo (m)',meta:'Default: 35m',desc:'Distanza GPS entro la quale il sistema considera confermato l’arrivo dell’utente prenotante sul posto auto.'},
       {k:'polling_interval_seconds',title:'Intervallo polling stato (s)',meta:'Default: 15s',desc:'Frequenza di aggiornamento periodico dello stato stalli tra app e backend.'},
       {k:'free_spot_ttl_minutes',title:'TTL pulizia stalli liberi backoffice (min)',meta:'Default: 15m',desc:'Soglia di sicurezza usata dalla pulizia periodica del database per rimuovere eventuali record FREE residui.'}
     ]
@@ -380,8 +380,8 @@ const PARAM_SECTIONS=[
     title:'4. Economia, Crediti & Regole Antifrode',
     items:[
       {k:'initial_credits',title:'Crediti iniziali nuovo utente',meta:'Default: 50 cr',desc:'Saldo crediti assegnato automaticamente alla prima creazione del profilo di un nuovo utente.'},
-      {k:'search_fee',title:'Costo prenotazione stallo (crediti)',meta:'Default: 5 cr',desc:'Crediti scalati all\'utente quando conferma la prenotazione di un parcheggio su "Cerca Parcheggio".'},
-      {k:'release_reward',title:'Premio rilascio stallo (crediti)',meta:'Default: 4–10 cr',desc:'Crediti accreditati all\'utente che libera effettivamente lo stallo (passaggio a FREE confermato).'},
+      {k:'search_fee',title:'Costo prenotazione stallo (crediti)',meta:'Default: 5 cr',desc:'Crediti scalati all’utente quando conferma la prenotazione di un parcheggio su "Cerca Parcheggio".'},
+      {k:'release_reward',title:'Premio rilascio stallo (crediti)',meta:'Default: 4–10 cr',desc:'Crediti accreditati all’utente che libera effettivamente lo stallo (passaggio a FREE confermato).'},
       {k:'cancellation_penalty',title:'Penale annullamento / falso rilascio (crediti)',meta:'Default: 15 cr',desc:'Crediti detratti in caso di annullamento tardivo o mancata liberazione dello stallo oltre la scadenza di verifica.'},
       {k:'self_booking_block_enabled',title:'Blocco auto-prenotazione (1 = Sì, 0 = No)',meta:'Default: 1',desc:'Se impostato a 1 impedisce a un utente di prenotare il proprio stesso stallo; impostare a 0 solo durante i test con un singolo dispositivo.'}
     ]
@@ -668,8 +668,8 @@ async function adjustUserCredits(){
 <script id="live-notifs-web-admin-v1">
 (function(){
   var NOTIF_SPECS = [
-    { key: 'home_exit_release', label: '1. Uscita da Casa/Lavoro (dopo Npassi)', hint: 'Avviso prioritario all\'uscita da casa o lavoro.', defTitle: "Stai andando a prendere l'auto?", defBody: "Hai appena lasciato casa o lavoro. Conferma se stai per liberare il tuo parcheggio." },
-    { key: 'geofence_release', label: '2. Avvicinamento Auto (Geofence)', hint: 'Rete di sicurezza quando entri entro Rgeofence dall\'auto.', defTitle: "Stai lasciando il parcheggio?", defBody: "Ti stai avvicinando alla tua auto. Conferma per segnalare lo stallo in rilascio." },
+    { key: 'home_exit_release', label: '1. Uscita da Casa/Lavoro (dopo Npassi)', hint: 'Avviso prioritario all’uscita da casa o lavoro.', defTitle: "Stai andando a prendere l’auto?", defBody: "Hai appena lasciato casa o lavoro. Conferma se stai per liberare il tuo parcheggio." },
+    { key: 'geofence_release', label: '2. Avvicinamento Auto (Geofence)', hint: 'Rete di sicurezza quando entri entro Rgeofence dall’auto.', defTitle: "Stai lasciando il parcheggio?", defBody: "Ti stai avvicinando alla tua auto. Conferma per segnalare lo stallo in rilascio." },
     { key: 'departure_countdown', label: '3. Ripartenza In Auto (Tcountdown + Full-Screen)', hint: 'Supporta il segnaposto {sec} per i secondi residui.', defTitle: "Il sistema ha rilevato la ripartenza", defBody: "Conferma automatica tra {sec}s • Premi NEGA se non sei in auto." },
     { key: 'unknown_wifi', label: '4. Nuova Rete Wi-Fi Sconosciuta', hint: 'Supporta il segnaposto {ssid} per il nome della rete.', defTitle: "Nuova rete Wi-Fi: {ssid}", defBody: "È Casa o Lavoro?" },
     { key: 'departure_released', label: '5. Conferma Parcheggio Liberato (Silenziosa)', hint: 'Notifica silenziosa (senza suono né vibrazione) a rilascio completato.', defTitle: "Parcheggio liberato", defBody: "Segnaposto P attivato sulla mappa: stallo segnalato come libero." }
@@ -684,7 +684,7 @@ async function adjustUserCredits(){
     panel.id = 'live-notifications-panel';
     panel.style.cssText = 'margin:18px 0;padding:16px;border:1px solid #cbd5e1;border-radius:10px;background:#f8fafc;';
     var html = '<h3 style="margin:0 0 6px 0;font-size:16px;color:#0f172a;">Notifiche di Sistema (Modificabili Live)</h3>' +
-      '<p style="margin:0 0 14px 0;font-size:12px;color:#475569;">Le modifiche vengono applicate automaticamente sui telefoni entro 45s senza rigenerare l\'APK.</p>';
+      '<p style="margin:0 0 14px 0;font-size:12px;color:#475569;">Le modifiche vengono applicate automaticamente sui telefoni entro 45s senza rigenerare l’APK.</p>';
     NOTIF_SPECS.forEach(function(s){
       var cached = (window.__liveNotifsCache && window.__liveNotifsCache[s.key]) || {};
       var tVal = (cached.title || s.defTitle).replace(/"/g, '&quot;');
