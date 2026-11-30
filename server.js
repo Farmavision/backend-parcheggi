@@ -291,7 +291,7 @@ app.post('/api/parking/park', async (req, res) => {
 
 app.post('/api/parking/confirm-release', async (req, res) => {
   try {
-    const { userId, availableInMinutes = 2 } = req.body;
+    const { userId, availableInMinutes = 2, triggerSource = 'USER_CONFIRM' } = req.body;
     if (!userId) return res.status(400).json({ error: 'userId richiesto' });
     const settings = await getSystemSettings();
     const deltaMinutes = settings.release_delta_minutes || 5;
@@ -305,10 +305,39 @@ app.post('/api/parking/confirm-release', async (req, res) => {
       if (error) throw error;
       if (!data || data.length === 0) return res.status(404).json({ error: 'Nessuna auto parcheggiata' });
     }
-    await logAuditEvent(userId, 'PROMPT_ACCEPTED', { triggerSource: 'USER_CONFIRM', meta: { availableInMinutes, deltaMinutes } });
+    await logAuditEvent(userId, 'PROMPT_ACCEPTED', { triggerSource, meta: { availableInMinutes, deltaMinutes } });
     res.json({ success: true, status: 'LEAVING_SOON', deltaMinutes, verificationDeadline: deadline });
   } catch (err) {
     res.status(500).json({ error: 'Errore conferma rilascio' });
+  }
+});
+
+app.post('/api/parking/cancel-release', async (req, res) => {
+  try {
+    const { userId, triggerSource = 'BETA_AUTO_REVOKE' } = req.body;
+    if (!userId) return res.status(400).json({ error: 'userId richiesto' });
+    let reverted = false;
+    let spotId = null;
+    if (useSupabase) {
+      const { data, error } = await supabase.from('parking_spots').update({
+        status: 'OCCUPIED',
+        available_in_minutes: null,
+        confirmed_at: null,
+        verification_deadline: null,
+        updated_at: new Date().toISOString()
+      }).eq('user_id', userId).eq('status', 'LEAVING_SOON').select();
+      if (error) throw error;
+      if (data && data.length > 0) {
+        reverted = true;
+        spotId = data[0].id;
+      }
+    }
+    if (reverted) {
+      await logAuditEvent(userId, 'RELEASE_CANCELLED', { triggerSource, spotId, meta: { reverted: true } });
+    }
+    res.json({ success: true, status: 'OCCUPIED', reverted });
+  } catch (err) {
+    res.status(500).json({ error: 'Errore revoca rilascio' });
   }
 });
 

@@ -227,6 +227,23 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     // [LEAVING_ETA_LIVE_V1]
     private var lastLocalReleaseMs: Long = 0L
     private var isLeavingSoonActive: Boolean = false
+    private var isBetaAutoLeavingSoon = false
+    private var betaApproachStreak = 0
+    private var betaApproachStartDist = -1f
+    private var betaPrevDist = -1f
+    private var betaLastApproachFixTime = 0L
+    private var betaRevokeOutsideStreak = 0
+    private var betaLastRevokeFixTime = 0L
+    @Volatile private var lastBetaProfileSyncMs = 0L
+    private fun isBetaTester(): Boolean = prefs.getBoolean("is_beta_tester", false)
+    private fun resetBetaApproachState() {
+        betaApproachStreak = 0
+        betaApproachStartDist = -1f
+        betaPrevDist = -1f
+        betaLastApproachFixTime = 0L
+        betaRevokeOutsideStreak = 0
+        betaLastRevokeFixTime = 0L
+    }
     private var lastSentEtaMinutes: Int = -1
     // [AUDIT_FIXES_V1]
     private var activeRingtone: android.media.Ringtone? = null
@@ -412,6 +429,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         super.onCreate()
         instance = this
         prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        Thread { syncBetaTesterProfileFromServer(force = true) }.start()
         migrateLegacyPrefsIfNeeded()
         userActivityState = prefs.getString("user_state", STATE_STILL) ?: STATE_STILL
         anchoredStationaryState = prefs.getString("anchored_place_state", null)
@@ -437,6 +455,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        Thread { syncBetaTesterProfileFromServer() }.start()
         instance = this
         registerStepSensors()
         if (networkCallback == null) {
@@ -559,6 +578,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     fun onFlutterConfigSynced(args: Map<String, Any?>): HashMap<String, Any?> {
         val ed = prefs.edit()
+        (args["isBetaTester"] as? Boolean)?.let { ed.putBoolean("is_beta_tester", it) }
         (args["homeWifiSsid"] as? String)?.trim()?.let {
             val clean = it.replace("\"", "")
             if (clean.isNotEmpty()) {
@@ -1961,10 +1981,56 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             !isLeavingSoonActive &&
             !inHomeExitAntiOverlap &&
             !awaitingGeofenceExitBeforeTrigger2
+        if (!isLeavingSoonActive && isBetaAutoLeavingSoon) isBetaAutoLeavingSoon = false
         if (!isOnFixedWifi() && canFireGeofenceTrigger && recentMove && dist <= r) {
-            if (userActivityState == STATE_MOVING) applyApproachLocationRequest(2) else stopGeofenceApproachMonitor()
-            triggerReleaseConfirmationPrompt()
-            return
+            if (isBetaTester()) {
+                // [BETA_GEOFENCE_V1] Precision Gate (3 fix consecutivi <= 20m) + convergenza (>= 12m) o prossimita (<= 50m)
+                if (userActivityState == STATE_MOVING) applyApproachLocationRequest(2)
+                if (isLocationFresh(loc, 15L) && loc.accuracy <= 20f && loc.time != betaLastApproachFixTime) {
+                    betaLastApproachFixTime = loc.time
+                    if (betaApproachStartDist < 0f) betaApproachStartDist = dist
+                    if (betaPrevDist >= 0f && dist > betaPrevDist + 2.5f) {
+                        // L'utente si sta allontanando rispetto al fix precedente: ricomincia sequenza
+                        betaApproachStreak = 1
+                        betaApproachStartDist = dist
+                    } else {
+                        betaApproachStreak++
+                    }
+                    betaPrevDist = dist
+                    val converged = (betaApproachStartDist - dist) >= 12f
+                    val closeEnough = dist <= 50f
+                    if (betaApproachStreak >= 3 && (converged || closeEnough)) {
+                        handleBetaAutoConfirmRelease()
+                        return
+                    }
+                } else if (isLocationFresh(loc, 15L) && loc.accuracy > 30f) {
+                    betaApproachStreak = 0
+                    betaPrevDist = -1f
+                }
+            } else {
+                if (userActivityState == STATE_MOVING) applyApproachLocationRequest(2) else stopGeofenceApproachMonitor()
+                triggerReleaseConfirmationPrompt()
+                return
+            }
+        } else if (dist > r + 15f) {
+            betaApproachStreak = 0
+            betaApproachStartDist = -1f
+            betaPrevDist = -1f
+        }
+        // [BETA_GEOFENCE_V1] Auto-revoca LEAVING_SOON -> OCCUPIED se il Beta Tester si allontana a piedi senza salire in auto
+        if (isLeavingSoonActive && isBetaAutoLeavingSoon && !isOnFixedWifi() &&
+            userActivityState != STATE_IN_CAR && !isCarBtConnected) {
+            val speedKmh = if (loc.hasSpeed()) loc.speed * 3.6f else 0f
+            if (isLocationFresh(loc, 20L) && loc.accuracy <= 25f && dist >= r + 40f && speedKmh < 8.0f && loc.time != betaLastRevokeFixTime) {
+                betaLastRevokeFixTime = loc.time
+                betaRevokeOutsideStreak++
+                if (betaRevokeOutsideStreak >= 2) {
+                    revokeBetaAutoLeavingSoon()
+                    return
+                }
+            } else if (dist < r + 20f) {
+                betaRevokeOutsideStreak = 0
+            }
         }
         val accComp = min(loc.accuracy, 45f)
         val dEff = max(0f, dist - accComp)
@@ -1984,7 +2050,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
         if (userActivityState == STATE_MOVING && !isOnFixedWifi()) {
             val delta = getDeltaGpsMeters()
-            val nearParkedCar = dist <= 120f
+            val nearParkedCar = dist <= (if (isBetaTester()) 180f else 120f)
             val needSpatialRearmGps = promptShownForCurrentSession && canSpatialRearmOnExit && !isLeavingSoonActive && dist in (r + 25f)..(r + 130f)
             val allowHighAccForEta = isLeavingSoonActive || nearParkedCar || needSpatialRearmGps || (!promptShownForCurrentSession && !awaitingGeofenceExitBeforeTrigger2)
             val desired = if (!allowHighAccForEta) {
@@ -3074,6 +3140,11 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     private fun triggerReleaseConfirmationPrompt() {
         if (isOnFixedWifi() || isLeavingSoonActive) return
+        if (isBetaTester()) {
+            // [BETA_GEOFENCE_V1] I Beta Tester usano il Precision Gate GPS in evaluateDistanceToParkedCar
+            if (userActivityState == STATE_MOVING) applyApproachLocationRequest(2)
+            return
+        }
         val wasAlreadyPending = prefs.getBoolean("prompt_release", false)
         promptShownForCurrentSession = true
         canSpatialRearmOnExit = true
@@ -3090,11 +3161,46 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         persistAndBroadcastState(forceNotification = true)
     }
 
+    private fun handleBetaAutoConfirmRelease() {
+        prefs.edit().putBoolean("prompt_release", false).apply()
+        cancelPromptNotification()
+        cancelGracePeriodRearm()
+        isLeavingSoonActive = true
+        isBetaAutoLeavingSoon = true
+        resetBetaApproachState()
+        promptShownForCurrentSession = true
+        homeExitPromptShownForSession = true
+        pendingHomeExitFirstFixCheck = false
+        pendingGraceInitialInsideCheck = false
+        awaitingGeofenceExitBeforeTrigger2 = false
+        val initEta = computeEtaMinutes(lastDistanceFromCarMeters)
+        lastSentEtaMinutes = initEta
+        triggerServerRelease(initEta, "BETA_AUTO_GEOFENCE")
+        showBetaAutoLeavingNotification(initEta)
+        updateGeofenceApproachMonitor(triggerImmediateCheck = false)
+        persistAndBroadcastState(forceNotification = true)
+    }
+
+    private fun revokeBetaAutoLeavingSoon() {
+        isLeavingSoonActive = false
+        isBetaAutoLeavingSoon = false
+        lastSentEtaMinutes = -1
+        resetBetaApproachState()
+        promptShownForCurrentSession = false
+        awaitingGeofenceExitBeforeTrigger2 = false
+        prefs.edit().putBoolean("prompt_release", false).apply()
+        cancelPromptNotification()
+        cancelServerRelease("BETA_AUTO_REVOKE_WALKAWAY")
+        persistAndBroadcastState(forceNotification = false)
+    }
+
     private fun handleUserConfirmRelease() {
         prefs.edit().putBoolean("prompt_release", false).apply()
         cancelPromptNotification()
         cancelGracePeriodRearm()
         isLeavingSoonActive = true
+        isBetaAutoLeavingSoon = false
+        resetBetaApproachState()
         promptShownForCurrentSession = true
         homeExitPromptShownForSession = true
         pendingHomeExitFirstFixCheck = false
@@ -3108,9 +3214,16 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun handleUserDenyRelease() {
+        val wasLeavingSoon = isLeavingSoonActive
+        val wasBetaAuto = isBetaAutoLeavingSoon
         prefs.edit().putBoolean("prompt_release", false).apply()
         cancelPromptNotification()
         isLeavingSoonActive = false
+        isBetaAutoLeavingSoon = false
+        resetBetaApproachState()
+        if (wasLeavingSoon) {
+            cancelServerRelease(if (wasBetaAuto) "BETA_USER_CANCEL" else "USER_CANCEL")
+        }
         lastSentEtaMinutes = -1
         passedThroughStall = false
         awaitingGeofenceExitBeforeTrigger2 = false
@@ -3555,6 +3668,59 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         return (if (d <= 3f) 0 else kotlin.math.ceil((d / 75.0)).toInt()) + 1
     }
 
+    private fun syncBetaTesterProfileFromServer(force: Boolean = false) {
+        try {
+            val now = System.currentTimeMillis()
+            if (!force && (now - lastBetaProfileSyncMs) < 30_000L) return
+            val uid = resolveActiveUserId()
+            if (uid.isBlank()) return
+            lastBetaProfileSyncMs = now
+            val url = URL("https://parknow-api.onrender.com/api/user/profile?userId=$uid")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 6000
+                readTimeout = 6000
+            }
+            if (conn.responseCode in 200..299) {
+                val txt = conn.inputStream.bufferedReader().use { it.readText() }
+                val json = JSONObject(txt)
+                if (json.has("is_beta_tester")) {
+                    prefs.edit().putBoolean("is_beta_tester", json.optBoolean("is_beta_tester", false)).apply()
+                }
+            }
+            conn.disconnect()
+        } catch (_: Exception) {}
+    }
+
+    private fun cancelServerRelease(triggerSource: String = "BETA_AUTO_REVOKE") {
+        val uid = resolveActiveUserId()
+        val body = JSONObject().apply {
+            put("userId", uid)
+            put("triggerSource", triggerSource)
+        }.toString()
+        Thread {
+            val delays = longArrayOf(0L, 2_500L)
+            for (d in delays) {
+                if (d > 0L) try { Thread.sleep(d) } catch (_: Exception) {}
+                var ok = false
+                try {
+                    val conn = (URL("https://parknow-api.onrender.com/api/parking/cancel-release").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 8000
+                        readTimeout = 8000
+                        setRequestProperty("Content-Type", "application/json")
+                        doOutput = true
+                    }
+                    conn.outputStream.use { it.write(body.toByteArray()) }
+                    val code = conn.responseCode
+                    conn.disconnect()
+                    if (code in 200..299 || code == 404) ok = true
+                } catch (_: Exception) {}
+                if (ok) break
+            }
+        }.start()
+    }
+
     private fun updateServerLeavingEta(minutes: Int) {
         val uid = resolveActiveUserId()
         Thread {
@@ -3577,7 +3743,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }.start()
     }
 
-    private fun triggerServerRelease(minutes: Int) {
+    private fun triggerServerRelease(minutes: Int, triggerSource: String? = null) {
         val uid = resolveActiveUserId()
         val endpoint = if (minutes <= 0) {
             "https://parknow-api.onrender.com/api/parking/release"
@@ -3593,6 +3759,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             JSONObject().apply {
                 put("userId", uid)
                 put("availableInMinutes", minutes)
+                if (!triggerSource.isNullOrBlank()) put("triggerSource", triggerSource)
             }.toString()
         }
         Thread {
@@ -3823,6 +3990,29 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             .build()
 
         wakeUpScreenAndSoundAlarm()
+        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(PROMPT_NOTIF_ID, notif)
+    }
+
+    private fun showBetaAutoLeavingNotification(etaMin: Int) {
+        val openPi = PendingIntent.getActivity(this, 20, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val cancelPi = PendingIntent.getBroadcast(
+            this, 22,
+            Intent(ACTION_DENY_RELEASE).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val title = "Rilascio automatico Beta attivo"
+        val body = "Avvicinamento confermato (ETA ~$etaMin min). Tocca Annulla se non stai partendo."
+        val notif = NotificationCompat.Builder(this, CHANNEL_FG)
+            .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setSilent(true)
+            .setAutoCancel(true)
+            .setContentIntent(openPi)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Annulla", cancelPi)
+            .build()
         (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(PROMPT_NOTIF_ID, notif)
     }
 
