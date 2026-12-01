@@ -126,7 +126,7 @@ object ScheduledReleaseEngine {
     fun reconcileAndSchedule(ctx: Context, prefs: SharedPreferences = FixedWifiMonitorService.getPrefs(ctx)) {
         val raw = prefs.getString(STORE_KEY, null)
         if (raw.isNullOrBlank()) return
-        val root = try { JSONObject(raw) } catch (_: Exception) { return }
+        val root: JSONObject = try { JSONObject(raw) } catch (_: Exception) { return }
         val nowCal = Calendar.getInstance()
         val nowMs = nowCal.timeInMillis
         val iso = todayIso(nowCal)
@@ -328,7 +328,7 @@ object ScheduledReleaseEngine {
         }
         val occKey = intent.getStringExtra("occ_key") ?: ""
         val raw = prefs.getString(STORE_KEY, null) ?: return
-        val root = try { JSONObject(raw) } catch (_: Exception) { return }
+        val root: JSONObject = try { JSONObject(raw) } catch (_: Exception) { return }
         val arr = root.optJSONArray("dailyOccurrences") ?: return
         val nowMs = System.currentTimeMillis()
         val stepMs = getPostponeStepMin(prefs) * 60_000L

@@ -98,6 +98,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         @Volatile var instance: FixedWifiMonitorService? = null
         @Volatile var uiStateListener: ((HashMap<String, Any?>) -> Unit)? = null
 
+        fun getPrefs(ctx: Context): SharedPreferences = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
         fun buildFallbackSnapshot(ctx: Context): HashMap<String, Any?> {
             val p = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val hasParked = p.contains("parked_lat") && p.contains("parked_lon")
@@ -1073,6 +1075,98 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         awaitingGeofenceExitBeforeTrigger2 = false
         wasOutsideGeofenceAfterHomeExit = false
         pendingHomeExitFirstFixCheck = false
+    }
+
+    fun isEligibleLocationForPreNotify(macroRadiusM: Float): Boolean {
+        if (!hasActiveParking() || isLeavingSoonActive) return false
+        if (isOnFixedWifi() || userActivityState == STATE_AT_HOME || userActivityState == STATE_AT_WORK) return true
+        val d = lastDistanceFromCarMeters ?: return true
+        return d <= macroRadiusM + 100f
+    }
+
+    fun onScheduledStateChanged() {
+        handler.post {
+            if (hasActiveParking() && !isLeavingSoonActive && ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs)) {
+                updateGeofenceApproachMonitor(triggerImmediateCheck = true)
+            }
+            persistAndBroadcastState(forceNotification = false)
+        }
+    }
+
+    private fun startSchedRollbackWatchdog() {
+        schedRollbackWatchdogRunnable?.let { handler.removeCallbacks(it) }
+        val r = object : Runnable {
+            override fun run() {
+                if (!isLeavingSoonActive || !isScheduledLeavingSoon || !hasActiveParking()) {
+                    isScheduledLeavingSoon = false
+                    return
+                }
+                val now = System.currentTimeMillis()
+                if (userActivityState == STATE_IN_CAR || isCarBtConnected) {
+                    schedWifiReturnStartMs = 0L
+                } else if (isOnFixedWifi()) {
+                    if (now - schedLeavingStartedMs >= 45_000L) {
+                        if (schedWifiReturnStartMs == 0L) schedWifiReturnStartMs = now
+                        else if (now - schedWifiReturnStartMs >= 90_000L) {
+                            revokeScheduledAutoLeavingSoon("WIFI_RETURN_HYSTERESIS")
+                            return
+                        }
+                    }
+                } else {
+                    schedWifiReturnStartMs = 0L
+                    if (schedActiveWindowEndMs > 0L && now > schedActiveWindowEndMs + 15 * 60_000L) {
+                        revokeScheduledAutoLeavingSoon("WINDOW_TIMEOUT_NO_DEPARTURE")
+                        return
+                    }
+                }
+                handler.postDelayed(this, 5_000L)
+            }
+        }
+        schedRollbackWatchdogRunnable = r
+        handler.postDelayed(r, 5_000L)
+    }
+
+    private fun handleScheduledAutoConfirmRelease(hit: ScheduledReleaseEngine.ConsumedHit, source: String) {
+        prefs.edit().putBoolean("prompt_release", false).apply()
+        cancelPromptNotification()
+        cancelGracePeriodRearm()
+        isLeavingSoonActive = true
+        isBetaAutoLeavingSoon = false
+        isScheduledLeavingSoon = true
+        schedLeavingStartedMs = System.currentTimeMillis()
+        schedActiveWindowEndMs = hit.effectiveEndEpochMs
+        schedWifiReturnStartMs = 0L
+        schedMacroStreak = 0; schedMacroStartDist = -1f; schedMacroPrevDist = -1f; schedMaxEtaStreak = 0
+        promptShownForCurrentSession = true
+        homeExitPromptShownForSession = true
+        pendingHomeExitFirstFixCheck = false
+        pendingGraceInitialInsideCheck = false
+        awaitingGeofenceExitBeforeTrigger2 = false
+        val initEta = computeEtaMinutes(lastDistanceFromCarMeters)
+        lastSentEtaMinutes = initEta
+        triggerServerRelease(initEta, source, hit.ruleId, hit.ruleType, hit.occurrenceKey)
+        startSchedRollbackWatchdog()
+        applyApproachLocationRequest(2)
+        updateGeofenceApproachMonitor(triggerImmediateCheck = false)
+        persistAndBroadcastState(forceNotification = true)
+    }
+
+    private fun revokeScheduledAutoLeavingSoon(reason: String) {
+        schedRollbackWatchdogRunnable?.let { handler.removeCallbacks(it) }
+        schedRollbackWatchdogRunnable = null
+        isLeavingSoonActive = false
+        isScheduledLeavingSoon = false
+        lastSentEtaMinutes = -1
+        schedWifiReturnStartMs = 0L
+        schedMaxEtaStreak = 0
+        prefs.edit()
+            .putBoolean("prompt_release", false)
+            .remove(ScheduledReleaseEngine.ACTIVE_REL_ID_KEY)
+            .remove(ScheduledReleaseEngine.ACTIVE_RULE_TYPE_KEY)
+            .remove(ScheduledReleaseEngine.ACTIVE_OCC_KEY)
+            .apply()
+        cancelServerRelease(reason)
+        persistAndBroadcastState(forceNotification = false)
     }
 
     private fun triggerHomeExitReleasePrompt() {
