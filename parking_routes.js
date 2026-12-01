@@ -37,6 +37,7 @@ async function reverseGeocode(lat, lon) {
 
 function computeWait(spot) {
   if (!spot || spot.status === 'FREE') return { isFreeNow: true, rem: 0 };
+  if (spot.status === 'LEAVING_SOON' && spot.available_in_minutes == null) return { isFreeNow: false, rem: null };
   const baseMin = Number(spot.available_in_minutes || 0);
   let rem = baseMin;
   if (spot.confirmed_at && baseMin > 0) {

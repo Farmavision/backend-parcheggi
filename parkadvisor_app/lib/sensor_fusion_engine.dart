@@ -21,6 +21,8 @@ enum UserActivityState {
 }
 
 class SensorFusionEngine extends ChangeNotifier {
+  bool _isScheduledWindowPinActive = false;
+  bool get isScheduledWindowPinActive => _isScheduledWindowPinActive;
   static final Completer<void> initialPermissionsCompleter = Completer<void>();
   static const MethodChannel _classicBtChannel = MethodChannel('com.parknow.app/classic_bt');
   static const MethodChannel _bgServiceChannel = MethodChannel('parknow/bg_service');
@@ -407,6 +409,7 @@ class SensorFusionEngine extends ChangeNotifier {
       _inCarPromptDeliveredInUi = false;
     }
 
+    _isScheduledWindowPinActive = snap['isScheduledWindowPinActive'] == true;
     final hasSchedActive = (snap['schedActiveReleaseId']?.toString() ?? '').isNotEmpty;
     final pendingRelease = snap['promptRelease'] == true && !hasSchedActive;
     if (pendingRelease && !_releasePromptDeliveredInUi) {

@@ -216,7 +216,11 @@ async function processExpiredReleaseVerifications() {
     await supabase.from('parking_spots').update({
       status: 'OCCUPIED', available_in_minutes: 0, confirmed_at: null, verification_deadline: null, updated_at: nowIso
     }).eq('id', spot.id);
-    await ensureAndAdjustUserCredits(spot.user_id, -penalty, 'PENALTY_FALSE_RELEASE', spot.id);
+    if (spot.available_in_minutes !== null) {
+      await ensureAndAdjustUserCredits(spot.user_id, -penalty, 'PENALTY_FALSE_RELEASE', spot.id);
+    } else {
+      activeScheduledReleases.delete(spot.user_id);
+    }
   }
 }
 setInterval(() => processExpiredReleaseVerifications().catch(() => {}), 30000);
@@ -272,7 +276,7 @@ app.get('/api/parking/nearby', async (req, res) => {
     const formatted = activeRows.map(r => ({
       id: r.id, userId: r.user_id, latitude: r.latitude, longitude: r.longitude,
       status: r.status,
-      availableInMinutes: r.status === 'LEAVING_SOON' && r.updated_at ? Math.max(1, (r.available_in_minutes || 1) - Math.floor(Math.max(0, nowMs - parseUtcMs(r.updated_at)) / 60000)) : r.available_in_minutes,
+      availableInMinutes: r.status === 'LEAVING_SOON' ? (r.available_in_minutes == null ? null : (r.updated_at ? Math.max(1, r.available_in_minutes - Math.floor(Math.max(0, nowMs - parseUtcMs(r.updated_at)) / 60000)) : r.available_in_minutes)) : r.available_in_minutes,
       elapsedFreeSec: r.status === 'FREE' && r.updated_at ? Math.max(0, Math.floor((nowMs - parseUtcMs(r.updated_at)) / 1000)) : 0,
       updatedAt: r.updated_at,
       distanceMeters: (lat && lon) ? Math.round(getDistanceMeters(parseFloat(lat), parseFloat(lon), r.latitude, r.longitude)) : null
@@ -322,12 +326,15 @@ app.post('/api/parking/park', async (req, res) => {
 
 app.post('/api/parking/confirm-release', async (req, res) => {
   try {
-    const { userId, availableInMinutes = 2, triggerSource = 'USER_CONFIRM', ruleId = null, ruleType = null, occurrenceKey = null, idempotencyKey = null } = req.body;
+    const { userId, triggerSource = 'USER_CONFIRM', ruleId = null, ruleType = null, occurrenceKey = null, idempotencyKey = null, windowRemainingMinutes = null } = req.body;
     if (!userId) return res.status(400).json({ error: 'userId richiesto' });
     const settings = await getSystemSettings();
     const baseDelta = settings.release_delta_minutes || 5;
     const isSched = String(triggerSource || '').startsWith('SCHEDULED_');
-    const deltaMinutes = isSched ? Math.max(baseDelta, (Number(availableInMinutes) || 2) + 5) : baseDelta;
+    const isWindowOpenOnly = (triggerSource === 'SCHEDULED_WINDOW_OPEN' || req.body.availableInMinutes === null);
+    const availableInMinutes = isWindowOpenOnly ? null : (Number(req.body.availableInMinutes) > 0 ? Math.round(Number(req.body.availableInMinutes)) : 2);
+    const winRem = Number(windowRemainingMinutes) > 0 ? Math.ceil(Number(windowRemainingMinutes)) : (settings.fin_rilascio_min || 30);
+    const deltaMinutes = isWindowOpenOnly ? Math.max(5, winRem + 2) : (isSched ? Math.max(baseDelta, availableInMinutes + 5) : baseDelta);
     if (isSched) {
       activeScheduledReleases.set(userId, {
         ruleType: ruleType === 'TODAY' ? 'TODAY' : 'RECURRING',

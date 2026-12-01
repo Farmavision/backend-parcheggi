@@ -255,7 +255,8 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
       final pLon = widget.sensorEngine.parkedLon;
       if (pLat != null && pLon != null && Geolocator.distanceBetween(sLat, sLon, pLat, pLon) < -1.0) continue;
       final bool isLeaving = spot['status'] == 'LEAVING_SOON';
-      final int? etaMin = isLeaving ? ((spot['availableInMinutes'] as num?)?.toInt() ?? 1) : null;
+      final int? rawEta = (spot['availableInMinutes'] as num?)?.toInt();
+      final int? etaMin = (isLeaving && rawEta != null && rawEta > 0) ? rawEta : null;
       Widget spotBadge;
       if (isLeaving) {
         spotBadge = buildMapSpotBadge(Colors.orange.shade600, mins: etaMin);
@@ -718,7 +719,7 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
                         TileLayer(urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', userAgentPackageName: 'com.example.parkadvisor_app'),
                         MarkerLayer(markers: [
                           if (_userPos != null) Marker(point: _userPos!, width: 36, height: 36, child: const Icon(Icons.my_location, color: Colors.blue, size: 26)),
-                          Marker(point: _carPos!, width: 48, height: 48, child: buildMapSpotBadge(showMins ? Colors.orange : Colors.indigo, mins: showMins ? widget.sensorEngine.estimatedMinutesToRelease : null)),
+                          Marker(point: _carPos!, width: 48, height: 48, child: buildMapSpotBadge((showMins || widget.sensorEngine.isScheduledWindowPinActive) ? Colors.orange : Colors.indigo, mins: showMins ? widget.sensorEngine.estimatedMinutesToRelease : null)),
                         ]),
                       ],
                     ),
