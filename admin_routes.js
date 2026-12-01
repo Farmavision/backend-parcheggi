@@ -848,11 +848,11 @@ async function adjustUserCredits(){
 </script>
 <script>
 (function(){
-  if (window.__schedAdminInjected) return;
-  window.__schedAdminInjected = true;
+  if (window.__schedAdminInjectedV2) return;
+  window.__schedAdminInjectedV2 = true;
   var NUM_FIELDS = [
-    ['fin_rilascio_min','Fin_rilascio (min)',5,180,30],
-    ['r_geofence_rilascioprogrammato_m','Macro-geofence (m)',200,3000,1000],
+    ['fin_rilascio_min','Fin_rilascio — Ampiezza finestra (min)',5,180,30],
+    ['r_geofence_rilascioprogrammato_m','Rgeofence_rilascioprogrammato (m)',200,3000,1000],
     ['reward_sched_today','Premio crediti OGGI',0,100,5],
     ['reward_sched_recurring','Premio crediti RICORRENTE',0,100,5],
     ['sched_pre_notify_min','Anticipo pre-notifica (min)',5,60,15],
@@ -861,17 +861,18 @@ async function adjustUserCredits(){
     ['sched_eta_alert_delta_min','Delta avviso ritardo ETA (min)',2,15,4]
   ];
   var STR_FIELDS = [
-    ['label_sched_main','Tasto Pagina Utente','Rilascio programmato',36],
-    ['label_sched_find_car','Tasto Trova la mia auto','Rilascio parcheggio programmato',42],
-    ['label_sched_today','Scheda 1 (Oggi)','Programma rilascio parcheggio oggi',48],
-    ['label_sched_recurring','Scheda 2 (Ricorrente)','Programma rilascio parcheggio ricorrente',48],
-    ['sched_pre_notify_title','Pre-notifica Titolo','Rilascio parcheggio programmato',40],
-    ['sched_pre_notify_body','Pre-notifica Testo ({window_start}, {window_end})','Confermi che stai per liberare il parcheggio nella fascia {window_start}–{window_end}?',180],
+    ['label_sched_main','Etichetta Tasto Pagina Utente','Rilascio programmato',36],
+    ['label_sched_find_car','Etichetta Tasto Trova la mia auto','Rilascio parcheggio programmato',42],
+    ['label_sched_today','Etichetta Scheda 1 (Oggi)','Programma rilascio parcheggio oggi',48],
+    ['label_sched_recurring','Etichetta Scheda 2 (Ricorrente)','Programma rilascio parcheggio ricorrente',48],
+    ['sched_pre_notify_title','Pre-notifica — Titolo','Rilascio parcheggio programmato',40],
+    ['sched_pre_notify_body','Pre-notifica — Testo ({window_start}, {window_end})','Confermi che stai per liberare il parcheggio nella fascia {window_start}–{window_end}?',180],
     ['sched_pre_notify_btn_confirm','Bottone Conferma (max 16)','Conferma',16],
     ['sched_pre_notify_btn_postpone','Bottone Posticipa ({postpone_min})','Posticipa +{postpone_min}m',32],
     ['sched_pre_notify_btn_cancel','Bottone Annulla (max 16)','Annulla',16]
   ];
   var cache = {};
+  var fetchedOnce = false;
   function clampInt(v, lo, hi, def) {
     var n = parseInt(v, 10);
     return isNaN(n) ? def : Math.max(lo, Math.min(hi, n));
@@ -903,44 +904,62 @@ async function adjustUserCredits(){
       if (el && src[f[0]] != null) el.value = String(src[f[0]]);
     });
   }
-  function mountCard() {
-    if (document.getElementById('sched_release_admin_card')) return true;
-    var ref = document.getElementById('param_v_min_ripartenza_kmh');
-    var host = ref ? (ref.closest('div[style*="border"]') || ref.parentElement) : document.querySelector('form, .card, main');
-    if (!host) return false;
+  function buildCard() {
     var box = document.createElement('div');
     box.id = 'sched_release_admin_card';
-    box.style.cssText = 'margin:16px 0;padding:14px;border:1px solid #fdba74;border-radius:10px;background:#fff7ed;';
-    var html = '<h3 style="margin:0 0 10px 0;color:#9a3412;font-size:15px;">Rilascio Programmato &amp; Premi Crediti (Opzione A)</h3>';
-    html += '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;">';
+    box.style.cssText = 'margin:18px 0;padding:16px;border:2px solid #fb923c;border-radius:10px;background:#fff7ed;';
+    var html = '<h3 style="margin:0 0 12px 0;color:#9a3412;font-size:16px;">Rilascio Programmato — Parametri, Premi Crediti, Notifiche &amp; Tasti</h3>';
+    html += '<div style="font-size:12px;font-weight:700;color:#7c2d12;margin-bottom:8px;text-transform:uppercase;">Parametri Operativi &amp; Premi Crediti</div>';
+    html += '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;">';
     NUM_FIELDS.forEach(function(f){
-      html += '<div><label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">' + f[1] + '</label>' +
-              '<input type="number" id="sched_' + f[0] + '" min="' + f[2] + '" max="' + f[3] + '" value="' + f[4] + '" style="width:100%;box-sizing:border-box;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" /></div>';
+      html += '<div><label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;color:#1e293b;">' + f[1] + '</label>' +
+              '<input type="number" id="sched_' + f[0] + '" min="' + f[2] + '" max="' + f[3] + '" value="' + f[4] + '" style="width:100%;box-sizing:border-box;padding:7px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;" /></div>';
     });
-    html += '<div><label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Timeout Pre-notifica</label>' +
-            '<select id="sched_timeout_mode" style="width:100%;box-sizing:border-box;padding:7px;border:1px solid #cbd5e1;border-radius:6px;">' +
+    html += '<div><label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;color:#1e293b;">Timeout Pre-notifica</label>' +
+            '<select id="sched_timeout_mode" style="width:100%;box-sizing:border-box;padding:7px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;">' +
             '<option value="EXIT_ONLY_FALLBACK">EXIT_ONLY_FALLBACK</option><option value="PROCEED_WINDOW">PROCEED_WINDOW</option><option value="SKIP_TODAY">SKIP_TODAY</option></select></div>';
-    html += '</div><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;margin-top:10px;">';
+    html += '</div><div style="font-size:12px;font-weight:700;color:#7c2d12;margin:14px 0 8px 0;text-transform:uppercase;">Etichette Tasti App &amp; Testi Pre-Notifica</div>';
+    html += '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:10px;">';
     STR_FIELDS.forEach(function(f){
-      html += '<div><label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">' + f[1] + '</label>' +
-              '<input type="text" id="sched_' + f[0] + '" maxlength="' + f[3] + '" value="' + f[2].replace(/"/g,'&quot;') + '" style="width:100%;box-sizing:border-box;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" /></div>';
+      html += '<div><label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;color:#1e293b;">' + f[1] + '</label>' +
+              '<input type="text" id="sched_' + f[0] + '" maxlength="' + f[3] + '" value="' + f[2].replace(/"/g,'&quot;') + '" style="width:100%;box-sizing:border-box;padding:7px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;" /></div>';
     });
-    html += '</div><div style="margin-top:12px;display:flex;align-items:center;gap:10px;">' +
-            '<button type="button" id="btn_save_sched_only" style="padding:8px 14px;background:#ea580c;color:#fff;border:none;border-radius:6px;font-weight:600;cursor:pointer;">Salva Rilascio Programmato</button>' +
+    html += '</div><div style="margin-top:14px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;">' +
+            '<button type="button" id="btn_save_sched_only" style="padding:9px 16px;background:#ea580c;color:#fff;border:none;border-radius:6px;font-weight:700;cursor:pointer;">Salva Rilascio Programmato, Notifiche &amp; Tasti</button>' +
             '<span id="sched_save_msg" style="font-size:12px;font-weight:600;color:#166534;"></span></div>';
     box.innerHTML = html;
-    if (ref && host.parentElement) host.insertAdjacentElement('afterend', box);
-    else host.appendChild(box);
-    fillInputs(cache);
-    document.getElementById('btn_save_sched_only').addEventListener('click', function(){
+    box.querySelector('#btn_save_sched_only').addEventListener('click', function(){
       var msg = document.getElementById('sched_save_msg');
-      msg.textContent = 'Salvataggio...';
+      msg.style.color = '#166534';
+      msg.textContent = 'Salvataggio in corso...';
       fetch('/api/admin/settings', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(collectPayload({})) })
         .then(function(r){ return r.json(); })
         .then(function(d){ if (d && d.settings) fillInputs(d.settings); msg.textContent = 'Salvato sul server!'; })
         .catch(function(){ msg.style.color='#b91c1c'; msg.textContent = 'Errore salvataggio'; });
     });
-    return true;
+    return box;
+  }
+  function placeCardInParamsTab() {
+    var tabParams = document.getElementById('tab_params');
+    if (!tabParams) return;
+    var box = document.getElementById('sched_release_admin_card') || buildCard();
+    var ref = document.getElementById('param_v_min_ripartenza_kmh');
+    var refBox = ref ? (ref.closest('div[style*="border"]') || ref.parentElement) : null;
+    var notifPanel = document.getElementById('live-notifications-panel');
+    if (refBox && tabParams.contains(refBox) && refBox.parentElement) {
+      if (box.previousElementSibling !== refBox) refBox.insertAdjacentElement('afterend', box);
+    } else if (notifPanel && tabParams.contains(notifPanel) && notifPanel.parentElement) {
+      if (box.previousElementSibling !== notifPanel) notifPanel.insertAdjacentElement('afterend', box);
+    } else if (!tabParams.contains(box)) {
+      tabParams.appendChild(box);
+    }
+    fillInputs(cache);
+    if (!fetchedOnce) {
+      fetchedOnce = true;
+      fetch('/api/admin/settings').then(function(r){ return r.json(); }).then(function(d){
+        fillInputs(d && d.settings ? d.settings : d);
+      }).catch(function(){});
+    }
   }
   var origFetch = window.fetch;
   window.fetch = function(input, init) {
@@ -954,16 +973,17 @@ async function adjustUserCredits(){
     var p = origFetch.call(this, input, init);
     if (url.indexOf('/api/admin/settings') !== -1 && (!init || String(init.method || 'GET').toUpperCase() === 'GET')) {
       p.then(function(res){
-        try { res.clone().json().then(function(d){ fillInputs(d && d.settings ? d.settings : d); }); } catch (_) {}
+        try { res.clone().json().then(function(d){ fillInputs(d && d.settings ? d.settings : d); placeCardInParamsTab(); }); } catch (_) {}
       });
     }
     return p;
   };
-  var tries = 0;
-  var t = setInterval(function(){
-    tries++;
-    if (mountCard() || tries > 40) clearInterval(t);
-  }, 250);
+  document.addEventListener('DOMContentLoaded', placeCardInParamsTab);
+  document.addEventListener('click', function(){ setTimeout(placeCardInParamsTab, 120); }, true);
+  setTimeout(placeCardInParamsTab, 300);
+  var obs = new MutationObserver(function(){ placeCardInParamsTab(); });
+  var root = document.getElementById('tab_params') || document.body;
+  if (root) obs.observe(root, { childList: true, subtree: true });
 })();
 </script>
 </body></html>`);

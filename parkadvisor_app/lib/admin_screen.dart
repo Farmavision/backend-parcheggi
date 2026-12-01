@@ -78,6 +78,11 @@ class _AdminScreenState extends State<AdminScreen> {
   final _lblSchedRecurringCtrl = TextEditingController(text: 'Programma rilascio parcheggio ricorrente');
   final _schedPreTitleCtrl = TextEditingController(text: 'Rilascio parcheggio programmato');
   final _schedPreBodyCtrl = TextEditingController(text: 'Confermi che stai per liberare il parcheggio nella fascia {window_start}–{window_end}?');
+  final _schedEtaDeltaCtrl = TextEditingController(text: '4');
+  final _schedBtnConfirmCtrl = TextEditingController(text: 'Conferma');
+  final _schedBtnPostponeCtrl = TextEditingController(text: 'Posticipa +{postpone_min}m');
+  final _schedBtnCancelCtrl = TextEditingController(text: 'Annulla');
+  String _schedTimeoutMode = 'EXIT_ONLY_FALLBACK';
 
   void _showSnack(String msg, {bool isError = false}) {
     if (!mounted) return;
@@ -175,6 +180,14 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
           if (data['label_sched_recurring'] != null) _lblSchedRecurringCtrl.text = data['label_sched_recurring'].toString();
           if (data['sched_pre_notify_title'] != null) _schedPreTitleCtrl.text = data['sched_pre_notify_title'].toString();
           if (data['sched_pre_notify_body'] != null) _schedPreBodyCtrl.text = data['sched_pre_notify_body'].toString();
+          _schedEtaDeltaCtrl.text = (data['sched_eta_alert_delta_min'] ?? 4).toString();
+          if (data['sched_pre_notify_btn_confirm'] != null) _schedBtnConfirmCtrl.text = data['sched_pre_notify_btn_confirm'].toString();
+          if (data['sched_pre_notify_btn_postpone'] != null) _schedBtnPostponeCtrl.text = data['sched_pre_notify_btn_postpone'].toString();
+          if (data['sched_pre_notify_btn_cancel'] != null) _schedBtnCancelCtrl.text = data['sched_pre_notify_btn_cancel'].toString();
+          final rawTm = data['sched_pre_notify_timeout_mode']?.toString() ?? 'EXIT_ONLY_FALLBACK';
+          if (['EXIT_ONLY_FALLBACK', 'PROCEED_WINDOW', 'SKIP_TODAY'].contains(rawTm) && mounted) {
+            setState(() => _schedTimeoutMode = rawTm);
+          }
           final notifs = data['notifications'];
           if (notifs is Map) {
             void fillN(String k, TextEditingController tCtrl, TextEditingController bCtrl) {
@@ -289,6 +302,11 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
       'label_sched_recurring': _lblSchedRecurringCtrl.text.trim(),
       'sched_pre_notify_title': _schedPreTitleCtrl.text.trim(),
       'sched_pre_notify_body': _schedPreBodyCtrl.text.trim(),
+      'sched_eta_alert_delta_min': (int.tryParse(_schedEtaDeltaCtrl.text) ?? 4).clamp(2, 15),
+      'sched_pre_notify_timeout_mode': _schedTimeoutMode,
+      'sched_pre_notify_btn_confirm': _schedBtnConfirmCtrl.text.trim(),
+      'sched_pre_notify_btn_postpone': _schedBtnPostponeCtrl.text.trim(),
+      'sched_pre_notify_btn_cancel': _schedBtnCancelCtrl.text.trim(),
       'notifications': {
         'home_exit_release': {'title': _nHomeExitTitleCtrl.text.trim(), 'body': _nHomeExitBodyCtrl.text.trim()},
         'geofence_release': {'title': _nGeofenceTitleCtrl.text.trim(), 'body': _nGeofenceBodyCtrl.text.trim()},
@@ -702,6 +720,29 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
                 TextField(controller: _schedPreTitleCtrl, decoration: const InputDecoration(labelText: 'Pre-notifica — Titolo', border: OutlineInputBorder())),
                 const SizedBox(height: 8),
                 TextField(controller: _schedPreBodyCtrl, maxLines: 2, decoration: const InputDecoration(labelText: 'Pre-notifica — Testo ({window_start}, {window_end})', border: OutlineInputBorder())),
+                const SizedBox(height: 10),
+                Row(children: [
+                  Expanded(child: TextField(controller: _schedEtaDeltaCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Delta avviso ritardo ETA (min)', border: OutlineInputBorder()))),
+                  const SizedBox(width: 10),
+                  Expanded(child: DropdownButtonFormField<String>(
+                    value: _schedTimeoutMode,
+                    decoration: const InputDecoration(labelText: 'Timeout Pre-notifica', border: OutlineInputBorder()),
+                    items: const [
+                      DropdownMenuItem(value: 'EXIT_ONLY_FALLBACK', child: Text('EXIT_ONLY_FALLBACK')),
+                      DropdownMenuItem(value: 'PROCEED_WINDOW', child: Text('PROCEED_WINDOW')),
+                      DropdownMenuItem(value: 'SKIP_TODAY', child: Text('SKIP_TODAY')),
+                    ],
+                    onChanged: (v) { if (v != null) setState(() => _schedTimeoutMode = v); },
+                  )),
+                ]),
+                const SizedBox(height: 10),
+                Row(children: [
+                  Expanded(child: TextField(controller: _schedBtnConfirmCtrl, decoration: const InputDecoration(labelText: 'Bottone Conferma', border: OutlineInputBorder()))),
+                  const SizedBox(width: 8),
+                  Expanded(child: TextField(controller: _schedBtnCancelCtrl, decoration: const InputDecoration(labelText: 'Bottone Annulla', border: OutlineInputBorder()))),
+                ]),
+                const SizedBox(height: 10),
+                TextField(controller: _schedBtnPostponeCtrl, decoration: const InputDecoration(labelText: 'Bottone Posticipa ({postpone_min})', border: OutlineInputBorder())),
                 const SizedBox(height: 20),
                 ElevatedButton.icon(
                   onPressed: _loading ? null : _saveConfig,
