@@ -230,6 +230,17 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private var lastLocalReleaseMs: Long = 0L
     private var isLeavingSoonActive: Boolean = false
     private var isBetaAutoLeavingSoon = false
+    private var isScheduledLeavingSoon = false
+    private var schedLeavingStartedMs = 0L
+    private var schedActiveWindowEndMs = 0L
+    private var schedWifiReturnStartMs = 0L
+    private var schedMacroStreak = 0
+    private var schedMacroStartDist = -1f
+    private var schedMacroPrevDist = -1f
+    private var schedLastMacroFixTime = 0L
+    private var schedMaxEtaStreak = 0
+    private var schedLastEtaFixTime = 0L
+    private var schedRollbackWatchdogRunnable: Runnable? = null
     private var betaApproachStreak = 0
     private var betaApproachStartDist = -1f
     private var betaPrevDist = -1f
@@ -451,6 +462,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         registerReceivers()
         registerWifiNetworkCallback()
         syncRemoteSystemSettingsIfNeeded(force = true)
+        ScheduledReleaseEngine.reconcileAndSchedule(this, prefs)
         startGeofenceSyncWatchdog()
 
         evaluateConnectedWifiState()
@@ -558,6 +570,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             "vMinRipartenzaKmh" to getVMinRipartenzaKmh().toDouble(),
             "nMisureRipartenza" to getNMisureRipartenza(),
             "dMinRipartenzaM" to getDMinRipartenzaM(),
+            "schedStoreJson" to (prefs.getString(ScheduledReleaseEngine.STORE_KEY, "") ?: ""),
+            "schedActiveReleaseId" to (prefs.getString(ScheduledReleaseEngine.ACTIVE_REL_ID_KEY, "") ?: ""),
             "isCharging" to isDeviceCharging,
             "departureCountdownActive" to (departureCountdownRemainingSec > 0),
             "departureCountdownSec" to departureCountdownRemainingSec,
@@ -581,6 +595,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     fun onFlutterConfigSynced(args: Map<String, Any?>): HashMap<String, Any?> {
         val ed = prefs.edit()
         (args["isBetaTester"] as? Boolean)?.let { ed.putBoolean("is_beta_tester", it) }
+        (args["schedStoreJson"] as? String)?.let { if (it.isNotBlank()) ed.putString(ScheduledReleaseEngine.STORE_KEY, it) }
+        (args["schedAdminConfigJson"] as? String)?.let { if (it.isNotBlank()) ed.putString(ScheduledReleaseEngine.CFG_KEY, it) }
         (args["homeWifiSsid"] as? String)?.trim()?.let {
             val clean = it.replace("\"", "")
             if (clean.isNotEmpty()) {
@@ -614,6 +630,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
         (args["dMinRipartenzaM"] as? Number)?.toInt()?.let {
             ed.putInt("d_min_ripartenza_m", it.coerceIn(10, 100))
+        }
+        if (args["rescheduleScheduledRules"] == true) {
+            handler.post { ScheduledReleaseEngine.reconcileAndSchedule(this, prefs) }
         }
         (args["notifications"] as? Map<*, *>)?.let { nMap ->
             for (nKey in listOf("home_exit_release", "geofence_release", "departure_countdown", "unknown_wifi", "departure_released")) {
@@ -669,6 +688,13 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
 
         if (args["clearParking"] == true) {
+            /* SCHED_CLEAR_HOOK */
+        schedRollbackWatchdogRunnable?.let { handler.removeCallbacks(it) }
+        schedRollbackWatchdogRunnable = null
+        isScheduledLeavingSoon = false
+        schedWifiReturnStartMs = 0L
+        schedMacroStreak = 0; schedMacroStartDist = -1f; schedMacroPrevDist = -1f; schedMaxEtaStreak = 0
+        prefs.edit().remove(ScheduledReleaseEngine.ACTIVE_REL_ID_KEY).remove(ScheduledReleaseEngine.ACTIVE_RULE_TYPE_KEY).remove(ScheduledReleaseEngine.ACTIVE_OCC_KEY).apply()
             lastInCarDenyMs = 0L
             pendingHomeExitFirstFixCheck = false
             pendingGraceInitialInsideCheck = false
@@ -1171,6 +1197,11 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     private fun triggerHomeExitReleasePrompt() {
         if (isOnFixedWifi() || !hasActiveParking() || isLeavingSoonActive) return
+        val schedHit = ScheduledReleaseEngine.tryConsumeEligibleOccurrence(this, prefs)
+        if (schedHit != null) {
+            handleScheduledAutoConfirmRelease(schedHit, "SCHEDULED_HOME_EXIT")
+            return
+        }
         homeExitPromptShownForSession = true
         lastHomeExitPromptMs = System.currentTimeMillis()
         val d = lastDistanceFromCarMeters
@@ -1982,6 +2013,50 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         evaluateDistanceToParkedCar(loc)
     }
 
+    private fun evaluateScheduledMacroGeofence(loc: Location) {
+        if (!isLeavingSoonActive && isScheduledLeavingSoon) isScheduledLeavingSoon = false
+        val coords = getParkedLatLon() ?: return
+        val dist = distanceMetersBetween(loc.latitude, loc.longitude, coords.first, coords.second)
+        val schedMacroR = ScheduledReleaseEngine.getMacroRadiusM(prefs)
+        if (!isLeavingSoonActive && !isOnFixedWifi() && hasActiveParking() && userActivityState == STATE_MOVING &&
+            dist <= schedMacroR && ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs)) {
+            applyApproachLocationRequest(2)
+            if (isLocationFresh(loc, 18L) && loc.accuracy <= 35f && loc.time != schedLastMacroFixTime) {
+                schedLastMacroFixTime = loc.time
+                if (schedMacroStartDist < 0f) schedMacroStartDist = dist
+                if (schedMacroPrevDist >= 0f && dist > schedMacroPrevDist + 4f) {
+                    schedMacroStreak = 1
+                    schedMacroStartDist = dist
+                } else {
+                    schedMacroStreak++
+                }
+                schedMacroPrevDist = dist
+                if (schedMacroStreak >= 2 && ((schedMacroStartDist - dist) >= 10f || dist <= 60f)) {
+                    val hit = ScheduledReleaseEngine.tryConsumeEligibleOccurrence(this, prefs)
+                    if (hit != null) {
+                        handleScheduledAutoConfirmRelease(hit, "SCHEDULED_MACRO_GEOFENCE")
+                        return
+                    }
+                }
+            }
+        } else if (dist > schedMacroR + 30f || userActivityState != STATE_MOVING) {
+            schedMacroStreak = 0; schedMacroStartDist = -1f; schedMacroPrevDist = -1f
+        }
+        if (isLeavingSoonActive && isScheduledLeavingSoon && !isCarBtConnected && userActivityState != STATE_IN_CAR) {
+            val effMaxEta = kotlin.math.max(ScheduledReleaseEngine.getMaxEtaCancelMin(prefs), kotlin.math.ceil(schedMacroR / 75.0).toInt() + 5)
+            val curEta = computeEtaMinutes(dist)
+            if (isLocationFresh(loc, 20L) && curEta > effMaxEta && loc.time != schedLastEtaFixTime) {
+                schedLastEtaFixTime = loc.time
+                schedMaxEtaStreak++
+                if (schedMaxEtaStreak >= 2) {
+                    revokeScheduledAutoLeavingSoon("MAX_ETA_EXCEEDED")
+                }
+            } else if (curEta <= effMaxEta) {
+                schedMaxEtaStreak = 0
+            }
+        }
+    }
+
     private fun handleApproachLocation(loc: Location) {
         lastKnownUserLocation = loc
         if (approachMonitorMode == 2) {
@@ -2015,6 +2090,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             }
         }
         evaluateDistanceToParkedCar(loc)
+        evaluateScheduledMacroGeofence(loc)
         persistAndBroadcastState(forceNotification = false)
     }
 
@@ -2144,7 +2220,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
         if (userActivityState == STATE_MOVING && !isOnFixedWifi()) {
             val delta = getDeltaGpsMeters()
-            val nearParkedCar = dist <= (if (isBetaTester()) 180f else 120f)
+            val nearParkedCar = dist <= (if (isBetaTester()) 180f else 120f) || (!isLeavingSoonActive && dist <= ScheduledReleaseEngine.getMacroRadiusM(prefs) && ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs))
             val needSpatialRearmGps = promptShownForCurrentSession && canSpatialRearmOnExit && !isLeavingSoonActive && dist in (r + 25f)..(r + 130f)
             val allowHighAccForEta = isLeavingSoonActive || nearParkedCar || needSpatialRearmGps || (!promptShownForCurrentSession && !awaitingGeofenceExitBeforeTrigger2)
             val desired = if (!allowHighAccForEta) {
@@ -3091,6 +3167,21 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                         syncInt("auto_release_delay_s", 5, 600, 60)
                         syncInt("n_misure_ripartenza", 2, 8, 3)
                         syncInt("d_min_ripartenza_m", 10, 100, 25)
+                        syncInt("fin_rilascio_min", 5, 180, 30)
+                        syncInt("r_geofence_rilascioprogrammato_m", 200, 3000, 1000)
+                        syncInt("sched_pre_notify_min", 5, 60, 15)
+                        syncInt("sched_postpone_step_min", 5, 60, 15)
+                        syncInt("sched_max_eta_cancel_min", 5, 60, 20)
+                        syncInt("sched_eta_alert_delta_min", 2, 15, 4)
+                        syncInt("reward_sched_today", 0, 100, 5)
+                        syncInt("reward_sched_recurring", 0, 100, 5)
+                        cfg.optJSONObject("sched_texts")?.let { st ->
+                            val merged = ScheduledReleaseEngine.loadCfg(prefs)
+                            val keys = st.keys()
+                            while (keys.hasNext()) { val k = keys.next(); merged.put(k, st.opt(k)) }
+                            ed.putString(ScheduledReleaseEngine.CFG_KEY, merged.toString())
+                            changed = true
+                        }
                         if (!cfg.isNull("v_min_ripartenza_kmh")) {
                             val vv = cfg.optDouble("v_min_ripartenza_kmh", Double.NaN)
                             if (!vv.isNaN()) {
@@ -3837,7 +3928,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }.start()
     }
 
-    private fun triggerServerRelease(minutes: Int, triggerSource: String? = null) {
+    private fun triggerServerRelease(minutes: Int, triggerSource: String? = null, ruleId: String? = null, ruleType: String? = null, occurrenceKey: String? = null) {
         val uid = resolveActiveUserId()
         val endpoint = if (minutes <= 0) {
             "https://parknow-api.onrender.com/api/parking/release"
@@ -3845,15 +3936,34 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             "https://parknow-api.onrender.com/api/parking/confirm-release"
         }
         val body = if (minutes <= 0) {
+            val actId = prefs.getString(ScheduledReleaseEngine.ACTIVE_REL_ID_KEY, null)
+            val actType = prefs.getString(ScheduledReleaseEngine.ACTIVE_RULE_TYPE_KEY, null)
+            val actOcc = prefs.getString(ScheduledReleaseEngine.ACTIVE_OCC_KEY, null)
+            if (!actId.isNullOrBlank()) {
+                isScheduledLeavingSoon = false
+                prefs.edit().remove(ScheduledReleaseEngine.ACTIVE_REL_ID_KEY).remove(ScheduledReleaseEngine.ACTIVE_RULE_TYPE_KEY).remove(ScheduledReleaseEngine.ACTIVE_OCC_KEY).apply()
+            }
             JSONObject().apply {
                 put("userId", uid)
-                put("triggerSource", "NATIVE_AUTO_DEPARTURE")
+                if (!actId.isNullOrBlank()) {
+                    put("triggerSource", "SCHEDULED_RELEASE_COMPLETE")
+                    if (!actType.isNullOrBlank()) put("ruleType", actType)
+                    if (!actOcc.isNullOrBlank()) put("occurrenceKey", actOcc)
+                } else {
+                    put("triggerSource", "NATIVE_AUTO_DEPARTURE")
+                }
             }.toString()
         } else {
             JSONObject().apply {
                 put("userId", uid)
                 put("availableInMinutes", minutes)
                 if (!triggerSource.isNullOrBlank()) put("triggerSource", triggerSource)
+                if (!ruleId.isNullOrBlank()) put("ruleId", ruleId)
+                if (!ruleType.isNullOrBlank()) put("ruleType", ruleType)
+                if (!occurrenceKey.isNullOrBlank()) {
+                    put("occurrenceKey", occurrenceKey)
+                    put("idempotencyKey", "${uid}_$occurrenceKey")
+                }
             }.toString()
         }
         Thread {

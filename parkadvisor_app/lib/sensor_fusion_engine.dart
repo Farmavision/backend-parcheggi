@@ -407,7 +407,8 @@ class SensorFusionEngine extends ChangeNotifier {
       _inCarPromptDeliveredInUi = false;
     }
 
-    final pendingRelease = snap['promptRelease'] == true;
+    final hasSchedActive = (snap['schedActiveReleaseId']?.toString() ?? '').isNotEmpty;
+    final pendingRelease = snap['promptRelease'] == true && !hasSchedActive;
     if (pendingRelease && !_releasePromptDeliveredInUi) {
       _releasePromptDeliveredInUi = true;
       _bgServiceChannel.invokeMethod('syncConfigToNative', {'clearPromptRelease': true});

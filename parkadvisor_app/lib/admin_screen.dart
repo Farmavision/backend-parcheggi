@@ -65,6 +65,19 @@ class _AdminScreenState extends State<AdminScreen> {
   final _tStalloForseLiberoSecCtrl = TextEditingController(text: '120');
   final _deltaCtrl = TextEditingController(text: '5');
   final _autoReleaseDelayCtrl = TextEditingController(text: '60');
+  final _finRilascioMinCtrl = TextEditingController(text: '30');
+  final _rGeofenceSchedMCtrl = TextEditingController(text: '1000');
+  final _schedPreNotifyMinCtrl = TextEditingController(text: '15');
+  final _schedPostponeMinCtrl = TextEditingController(text: '15');
+  final _schedMaxEtaCancelCtrl = TextEditingController(text: '20');
+  final _rewardSchedTodayCtrl = TextEditingController(text: '5');
+  final _rewardSchedRecurringCtrl = TextEditingController(text: '5');
+  final _lblSchedMainCtrl = TextEditingController(text: 'Rilascio programmato');
+  final _lblSchedFindCarCtrl = TextEditingController(text: 'Rilascio parcheggio programmato');
+  final _lblSchedTodayCtrl = TextEditingController(text: 'Programma rilascio parcheggio oggi');
+  final _lblSchedRecurringCtrl = TextEditingController(text: 'Programma rilascio parcheggio ricorrente');
+  final _schedPreTitleCtrl = TextEditingController(text: 'Rilascio parcheggio programmato');
+  final _schedPreBodyCtrl = TextEditingController(text: 'Confermi che stai per liberare il parcheggio nella fascia {window_start}–{window_end}?');
 
   void _showSnack(String msg, {bool isError = false}) {
     if (!mounted) return;
@@ -149,6 +162,19 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
           spLoad.setInt('d_min_ripartenza_m', parsedDMin);
           _tStalloLiberoSecCtrl.text = (data['t_stallo_libero_sec'] ?? spLoad.getInt('t_stallo_libero_sec') ?? 60).toString();
           _tStalloForseLiberoSecCtrl.text = (data['t_stallo_forselibero_sec'] ?? spLoad.getInt('t_stallo_forselibero_sec') ?? 120).toString();
+          _finRilascioMinCtrl.text = (data['fin_rilascio_min'] ?? 30).toString();
+          _rGeofenceSchedMCtrl.text = (data['r_geofence_rilascioprogrammato_m'] ?? 1000).toString();
+          _schedPreNotifyMinCtrl.text = (data['sched_pre_notify_min'] ?? 15).toString();
+          _schedPostponeMinCtrl.text = (data['sched_postpone_step_min'] ?? 15).toString();
+          _schedMaxEtaCancelCtrl.text = (data['sched_max_eta_cancel_min'] ?? 20).toString();
+          _rewardSchedTodayCtrl.text = (data['reward_sched_today'] ?? 5).toString();
+          _rewardSchedRecurringCtrl.text = (data['reward_sched_recurring'] ?? 5).toString();
+          if (data['label_sched_main'] != null) _lblSchedMainCtrl.text = data['label_sched_main'].toString();
+          if (data['label_sched_find_car'] != null) _lblSchedFindCarCtrl.text = data['label_sched_find_car'].toString();
+          if (data['label_sched_today'] != null) _lblSchedTodayCtrl.text = data['label_sched_today'].toString();
+          if (data['label_sched_recurring'] != null) _lblSchedRecurringCtrl.text = data['label_sched_recurring'].toString();
+          if (data['sched_pre_notify_title'] != null) _schedPreTitleCtrl.text = data['sched_pre_notify_title'].toString();
+          if (data['sched_pre_notify_body'] != null) _schedPreBodyCtrl.text = data['sched_pre_notify_body'].toString();
           final notifs = data['notifications'];
           if (notifs is Map) {
             void fillN(String k, TextEditingController tCtrl, TextEditingController bCtrl) {
@@ -250,6 +276,19 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
       'v_min_ripartenza_kmh': vMinRipVal,
       'n_misure_ripartenza': nMisureRipVal,
       'd_min_ripartenza_m': dMinRipVal,
+      'fin_rilascio_min': (int.tryParse(_finRilascioMinCtrl.text) ?? 30).clamp(5, 180),
+      'r_geofence_rilascioprogrammato_m': (int.tryParse(_rGeofenceSchedMCtrl.text) ?? 1000).clamp(200, 3000),
+      'sched_pre_notify_min': (int.tryParse(_schedPreNotifyMinCtrl.text) ?? 15).clamp(5, 60),
+      'sched_postpone_step_min': (int.tryParse(_schedPostponeMinCtrl.text) ?? 15).clamp(5, 60),
+      'sched_max_eta_cancel_min': (int.tryParse(_schedMaxEtaCancelCtrl.text) ?? 20).clamp(5, 60),
+      'reward_sched_today': (int.tryParse(_rewardSchedTodayCtrl.text) ?? 5).clamp(0, 100),
+      'reward_sched_recurring': (int.tryParse(_rewardSchedRecurringCtrl.text) ?? 5).clamp(0, 100),
+      'label_sched_main': _lblSchedMainCtrl.text.trim(),
+      'label_sched_find_car': _lblSchedFindCarCtrl.text.trim(),
+      'label_sched_today': _lblSchedTodayCtrl.text.trim(),
+      'label_sched_recurring': _lblSchedRecurringCtrl.text.trim(),
+      'sched_pre_notify_title': _schedPreTitleCtrl.text.trim(),
+      'sched_pre_notify_body': _schedPreBodyCtrl.text.trim(),
       'notifications': {
         'home_exit_release': {'title': _nHomeExitTitleCtrl.text.trim(), 'body': _nHomeExitBodyCtrl.text.trim()},
         'geofence_release': {'title': _nGeofenceTitleCtrl.text.trim(), 'body': _nGeofenceBodyCtrl.text.trim()},
@@ -629,6 +668,40 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
                 TextField(controller: _nReleasedTitleCtrl, decoration: const InputDecoration(labelText: '5. Parcheggio Liberato (Silenziosa) — Titolo', border: OutlineInputBorder())),
                 const SizedBox(height: 8),
                 TextField(controller: _nReleasedBodyCtrl, maxLines: 2, decoration: const InputDecoration(labelText: '5. Parcheggio Liberato (Silenziosa) — Testo', border: OutlineInputBorder())),
+                const SizedBox(height: 24),
+                const Divider(),
+                const SizedBox(height: 8),
+                const Text('Rilascio Programmato & Premi Crediti', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+                const SizedBox(height: 12),
+                TextField(controller: _finRilascioMinCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Fin_rilascio — Ampiezza finestra (min, default 30)', border: OutlineInputBorder())),
+                const SizedBox(height: 10),
+                TextField(controller: _rGeofenceSchedMCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Rgeofence_rilascioprogrammato (m, default 1000)', border: OutlineInputBorder())),
+                const SizedBox(height: 10),
+                Row(children: [
+                  Expanded(child: TextField(controller: _rewardSchedTodayCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Premio Crediti OGGI', border: OutlineInputBorder()))),
+                  const SizedBox(width: 10),
+                  Expanded(child: TextField(controller: _rewardSchedRecurringCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Premio Crediti RICORRENTE', border: OutlineInputBorder()))),
+                ]),
+                const SizedBox(height: 10),
+                Row(children: [
+                  Expanded(child: TextField(controller: _schedPreNotifyMinCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Anticipo Pre-notifica (min)', border: OutlineInputBorder()))),
+                  const SizedBox(width: 10),
+                  Expanded(child: TextField(controller: _schedPostponeMinCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Step Posticipa (min)', border: OutlineInputBorder()))),
+                ]),
+                const SizedBox(height: 10),
+                TextField(controller: _schedMaxEtaCancelCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Soglia Max ETA Rollback (min, default 20)', border: OutlineInputBorder())),
+                const SizedBox(height: 10),
+                TextField(controller: _lblSchedMainCtrl, decoration: const InputDecoration(labelText: 'Etichetta Tasto Pagina Utente', border: OutlineInputBorder())),
+                const SizedBox(height: 10),
+                TextField(controller: _lblSchedFindCarCtrl, decoration: const InputDecoration(labelText: 'Etichetta Tasto Trova la mia auto', border: OutlineInputBorder())),
+                const SizedBox(height: 10),
+                TextField(controller: _lblSchedTodayCtrl, decoration: const InputDecoration(labelText: 'Etichetta Scheda 1 (Oggi)', border: OutlineInputBorder())),
+                const SizedBox(height: 10),
+                TextField(controller: _lblSchedRecurringCtrl, decoration: const InputDecoration(labelText: 'Etichetta Scheda 2 (Ricorrente)', border: OutlineInputBorder())),
+                const SizedBox(height: 10),
+                TextField(controller: _schedPreTitleCtrl, decoration: const InputDecoration(labelText: 'Pre-notifica — Titolo', border: OutlineInputBorder())),
+                const SizedBox(height: 8),
+                TextField(controller: _schedPreBodyCtrl, maxLines: 2, decoration: const InputDecoration(labelText: 'Pre-notifica — Testo ({window_start}, {window_end})', border: OutlineInputBorder())),
                 const SizedBox(height: 20),
                 ElevatedButton.icon(
                   onPressed: _loading ? null : _saveConfig,
