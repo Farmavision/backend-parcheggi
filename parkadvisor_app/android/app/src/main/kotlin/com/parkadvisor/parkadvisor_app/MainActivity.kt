@@ -150,6 +150,8 @@ class MainActivity : FlutterActivity() {
                 ed.remove("parked_lon")
             }
         }
+        (args["schedStoreJson"] as? String)?.let { if (it.isNotBlank()) ed.putString("parknow_sched_store_v1", it) }
+        (args["schedAdminConfigJson"] as? String)?.let { if (it.isNotBlank()) ed.putString("parknow_sched_admin_cfg_v1", it) }
         if (args["clearPromptInCar"] == true) ed.putBoolean("prompt_in_car", false)
         if (args["clearPromptRelease"] == true || args["dismissReleaseNotif"] == true) ed.putBoolean("prompt_release", false)
         (args["forceUserState"] as? String)?.trim()?.let {

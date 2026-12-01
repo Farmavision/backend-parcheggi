@@ -22,6 +22,7 @@
         <uses-permission android:name="android.permission.VIBRATE" />
         <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
         <uses-permission android:name="android.permission.WAKE_LOCK" />
+        <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <application
         android:label="ParkNow!"
         android:name="${applicationName}"
@@ -60,6 +61,10 @@
             android:enabled="true"
             android:exported="false"
             android:foregroundServiceType="location" />
+        <receiver
+            android:name=".ScheduledReleaseReceiver"
+            android:enabled="true"
+            android:exported="false" />
         <receiver
             android:name=".GeofenceBroadcastReceiver"
             android:enabled="true"

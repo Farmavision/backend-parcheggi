@@ -1,3 +1,4 @@
+import 'scheduled_release_screen.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
@@ -736,6 +737,8 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
                                 const SizedBox(width: 8),
                                 Expanded(child: ElevatedButton.icon(style: ElevatedButton.styleFrom(backgroundColor: Colors.orange.shade800, foregroundColor: Colors.white), icon: const Icon(Icons.timer, size: 18), label: Text(showMins ? 'In rilascio' : 'Libera stallo'), onPressed: showMins ? null : () async => await widget.sensorEngine.confirmManualReleaseIntent())),
                               ]),
+                              const SizedBox(height: 8),
+                              const ScheduledReleaseFindCarButton(),
                             ],
                           ),
                         ),

@@ -1,0 +1,430 @@
+package com.parkadvisor.parkadvisor_app
+
+import android.app.AlarmManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Calendar
+
+object ScheduledReleaseEngine {
+    const val STORE_KEY = "parknow_sched_store_v1"
+    const val CFG_KEY = "parknow_sched_admin_cfg_v1"
+    const val ACTIVE_REL_ID_KEY = "sched_active_release_id"
+    const val ACTIVE_RULE_TYPE_KEY = "sched_active_rule_type"
+    const val ACTIVE_OCC_KEY = "sched_active_occ_key"
+    const val CHANNEL_SCHED = "parknow_sched_pre_v1"
+    const val NOTIF_ID_SCHED_PRE = 4409
+
+    const val ACTION_ALARM = "com.parkadvisor.ACTION_SCHED_ALARM"
+    const val ACTION_CONFIRM = "com.parkadvisor.ACTION_SCHED_CONFIRM"
+    const val ACTION_POSTPONE = "com.parkadvisor.ACTION_SCHED_POSTPONE"
+    const val ACTION_CANCEL = "com.parkadvisor.ACTION_SCHED_CANCEL"
+
+    data class ConsumedHit(
+        val occurrenceKey: String,
+        val ruleId: String,
+        val ruleType: String,
+        val effectiveEndEpochMs: Long
+    )
+
+    private val FIXED_HOLIDAYS = setOf(
+        "01-01", "01-06", "04-25", "05-01", "06-02",
+        "08-15", "10-04", "11-01", "12-08", "12-25", "12-26"
+    )
+
+    fun loadCfg(prefs: SharedPreferences): JSONObject {
+        val raw = prefs.getString(CFG_KEY, null)
+        return try { if (!raw.isNullOrBlank()) JSONObject(raw) else JSONObject() } catch (_: Exception) { JSONObject() }
+    }
+
+    fun getFinRilascioMin(prefs: SharedPreferences): Int =
+        prefs.getInt("fin_rilascio_min", loadCfg(prefs).optInt("fin_rilascio_min", 30)).coerceIn(5, 180)
+
+    fun getMacroRadiusM(prefs: SharedPreferences): Float =
+        prefs.getInt("r_geofence_rilascioprogrammato_m", loadCfg(prefs).optInt("r_geofence_rilascioprogrammato_m", 1000)).coerceIn(200, 3000).toFloat()
+
+    fun getPreNotifyMin(prefs: SharedPreferences): Int =
+        prefs.getInt("sched_pre_notify_min", loadCfg(prefs).optInt("sched_pre_notify_min", 15)).coerceIn(5, 60)
+
+    fun getPostponeStepMin(prefs: SharedPreferences): Int =
+        prefs.getInt("sched_postpone_step_min", loadCfg(prefs).optInt("sched_postpone_step_min", 15)).coerceIn(5, 60)
+
+    fun getMaxEtaCancelMin(prefs: SharedPreferences): Int =
+        prefs.getInt("sched_max_eta_cancel_min", loadCfg(prefs).optInt("sched_max_eta_cancel_min", 20)).coerceIn(5, 60)
+
+    fun getTimeoutMode(prefs: SharedPreferences): String {
+        val m = loadCfg(prefs).optString("sched_pre_notify_timeout_mode", "EXIT_ONLY_FALLBACK").trim().uppercase()
+        return if (m == "PROCEED_WINDOW" || m == "SKIP_TODAY") m else "EXIT_ONLY_FALLBACK"
+    }
+
+    private fun easterMonthDay(year: Int): Pair<Int, Int> {
+        val a = year % 19; val b = year / 100; val c = year % 100
+        val d = b / 4; val e = b % 4; val f = (b + 8) / 25
+        val g = (b - f + 1) / 3; val h = (19 * a + b - d - g + 15) % 30
+        val i = c / 4; val k = c % 4; val l = (32 + 2 * e + 2 * i - h - k) % 7
+        val m = (a + 11 * h + 22 * l) / 451
+        return Pair((h + l - 7 * m + 114) / 31, ((h + l - 7 * m + 114) % 31) + 1)
+    }
+
+    private fun isNationalHoliday(cal: Calendar): Boolean {
+        val y = cal.get(Calendar.YEAR)
+        val mo = cal.get(Calendar.MONTH) + 1
+        val d = cal.get(Calendar.DAY_OF_MONTH)
+        val mmDd = "%02d-%02d".format(mo, d)
+        if (FIXED_HOLIDAYS.contains(mmDd)) return true
+        val (em, ed) = easterMonthDay(y)
+        if (mo == em && d == ed) return true
+        val eCal = Calendar.getInstance().apply { set(y, em - 1, ed, 12, 0, 0); add(Calendar.DAY_OF_MONTH, 1) }
+        return mo == (eCal.get(Calendar.MONTH) + 1) && d == eCal.get(Calendar.DAY_OF_MONTH)
+    }
+
+    private fun todayIso(cal: Calendar): String =
+        "%04d-%02d-%02d".format(cal.get(Calendar.YEAR), cal.get(Calendar.MONTH) + 1, cal.get(Calendar.DAY_OF_MONTH))
+
+    private fun computeStartMs(dateIso: String, hhMm: String): Long {
+        val dp = dateIso.split("-"); val tp = hhMm.split(":")
+        val c = Calendar.getInstance()
+        c.set(
+            dp.getOrNull(0)?.toIntOrNull() ?: 2026,
+            (dp.getOrNull(1)?.toIntOrNull() ?: 1) - 1,
+            dp.getOrNull(2)?.toIntOrNull() ?: 1,
+            tp.getOrNull(0)?.toIntOrNull() ?: 8,
+            tp.getOrNull(1)?.toIntOrNull() ?: 0,
+            0
+        )
+        c.set(Calendar.MILLISECOND, 0)
+        return c.timeInMillis
+    }
+
+    private fun fmtHhMm(epochMs: Long): String {
+        val c = Calendar.getInstance().apply { timeInMillis = epochMs }
+        return "%02d:%02d".format(c.get(Calendar.HOUR_OF_DAY), c.get(Calendar.MINUTE))
+    }
+
+    private fun findRuleLabel(root: JSONObject, ruleId: String): String {
+        for (arrName in listOf("todayRules", "recurringRules")) {
+            val arr = root.optJSONArray(arrName) ?: continue
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.optString("id") == ruleId) {
+                    val raw = obj.optString("label", "").trim()
+                    return if (raw.length <= 18) raw else raw.take(18) + "…"
+                }
+            }
+        }
+        return ""
+    }
+
+    @Synchronized
+    fun reconcileAndSchedule(ctx: Context, prefs: SharedPreferences = FixedWifiMonitorService.getPrefs(ctx)) {
+        val raw = prefs.getString(STORE_KEY, null)
+        if (raw.isNullOrBlank()) return
+        val root = try { JSONObject(raw) } catch (_: Exception) { return }
+        val nowCal = Calendar.getInstance()
+        val nowMs = nowCal.timeInMillis
+        val iso = todayIso(nowCal)
+        val dow = nowCal.get(Calendar.DAY_OF_WEEK)
+        val isoDow = if (dow == Calendar.SUNDAY) 7 else dow - 1
+        val isHolOrSun = isNationalHoliday(nowCal) || isoDow == 7
+        val finMin = getFinRilascioMin(prefs)
+        val preMin = getPreNotifyMin(prefs)
+        val keepMs = 60 * 60_000L
+
+        val occMap = linkedMapOf<String, JSONObject>()
+        val oldOccs = root.optJSONArray("dailyOccurrences") ?: JSONArray()
+        for (i in 0 until oldOccs.length()) {
+            val o = oldOccs.optJSONObject(i) ?: continue
+            val k = o.optString("occurrenceKey")
+            if (k.isNotEmpty() && ((nowMs - o.optLong("effectiveEndEpochMs", 0L)) <= keepMs || o.optString("occurrenceDate") == iso)) {
+                occMap[k] = o
+            }
+        }
+
+        val tArr = root.optJSONArray("todayRules") ?: JSONArray()
+        for (i in 0 until tArr.length()) {
+            val r = tArr.optJSONObject(i) ?: continue
+            if (r.optString("validForDate") != iso || !r.optBoolean("enabled", false)) continue
+            val id = r.optString("id"); val k = "${iso}_$id"
+            if (!occMap.containsKey(k)) {
+                val stMs = computeStartMs(iso, r.optString("startTime", "08:00"))
+                val fast = (stMs - nowMs) < (preMin + 5) * 60_000L
+                occMap[k] = JSONObject().apply {
+                    put("occurrenceKey", k); put("ruleId", id); put("ruleType", "TODAY")
+                    put("occurrenceDate", iso); put("baseStartTime", r.optString("startTime", "08:00"))
+                    put("effectiveStartEpochMs", stMs); put("effectiveEndEpochMs", stMs + finMin * 60_000L)
+                    put("lockedDurationMin", finMin); put("postponeCount", 0)
+                    put("state", if (fast) "CONFIRMED" else "PENDING")
+                    if (fast) put("confirmedAtEpochMs", nowMs)
+                }
+            }
+        }
+
+        val rArr = root.optJSONArray("recurringRules") ?: JSONArray()
+        for (i in 0 until rArr.length()) {
+            val r = rArr.optJSONObject(i) ?: continue
+            if (!r.optBoolean("enabled", false)) continue
+            val days = r.optJSONArray("daysOfWeek") ?: JSONArray()
+            var dayMatch = false
+            for (j in 0 until days.length()) if (days.optInt(j) == isoDow) dayMatch = true
+            val pol = r.optString("dayTypePolicy", "SELECTED_DAYS_ALL")
+            val polOk = when (pol) {
+                "WORKDAYS_NON_HOLIDAY" -> !isHolOrSun
+                "HOLIDAYS_ONLY" -> isHolOrSun
+                else -> true
+            }
+            if (!dayMatch || !polOk) continue
+            val id = r.optString("id"); val k = "${iso}_$id"
+            if (!occMap.containsKey(k)) {
+                val stMs = computeStartMs(iso, r.optString("startTime", "08:00"))
+                if (stMs + finMin * 60_000L > nowMs) {
+                    occMap[k] = JSONObject().apply {
+                        put("occurrenceKey", k); put("ruleId", id); put("ruleType", "RECURRING")
+                        put("occurrenceDate", iso); put("baseStartTime", r.optString("startTime", "08:00"))
+                        put("effectiveStartEpochMs", stMs); put("effectiveEndEpochMs", stMs + finMin * 60_000L)
+                        put("lockedDurationMin", finMin); put("postponeCount", 0); put("state", "PENDING")
+                    }
+                }
+            }
+        }
+
+        var nextAlarmMs = Long.MAX_VALUE
+        val timeoutMode = getTimeoutMode(prefs)
+        val outOccs = JSONArray()
+        for (o in occMap.values.sortedBy { it.optLong("effectiveStartEpochMs") }) {
+            var st = o.optString("state", "PENDING")
+            val sMs = o.optLong("effectiveStartEpochMs")
+            val eMs = o.optLong("effectiveEndEpochMs")
+            val preMs = sMs - preMin * 60_000L
+
+            if (nowMs >= eMs && st != "CONSUMED" && st != "SKIPPED_TODAY" && st != "EXPIRED") {
+                st = "EXPIRED"; o.put("state", st)
+                cancelPreNotification(ctx)
+            } else if ((st == "PENDING" || st == "POSTPONED") && nowMs in preMs until sMs) {
+                val canNotify = FixedWifiMonitorService.instance?.isEligibleLocationForPreNotify(getMacroRadiusM(prefs))
+                    ?: (prefs.getString("parked_lat", null) != null)
+                if (canNotify) {
+                    st = "PRE_NOTIFIED"
+                    o.put("state", st); o.put("lockedDurationMin", finMin)
+                    o.put("effectiveEndEpochMs", sMs + finMin * 60_000L)
+                    showPreNotification(ctx, prefs, root, o)
+                }
+            } else if (nowMs in sMs until eMs && (st == "PENDING" || st == "POSTPONED" || st == "PRE_NOTIFIED")) {
+                if (timeoutMode == "SKIP_TODAY") {
+                    st = "SKIPPED_TODAY"; o.put("state", st); cancelPreNotification(ctx)
+                } else {
+                    st = "WINDOW_ACTIVE"; o.put("state", st)
+                }
+            }
+
+            if (st == "PENDING" || st == "POSTPONED") {
+                if (preMs > nowMs && preMs < nextAlarmMs) nextAlarmMs = preMs
+                if (sMs > nowMs && sMs < nextAlarmMs) nextAlarmMs = sMs
+            } else if (st == "PRE_NOTIFIED" || st == "CONFIRMED" || st == "WINDOW_ACTIVE") {
+                if (sMs > nowMs && sMs < nextAlarmMs) nextAlarmMs = sMs
+                if (eMs > nowMs && eMs < nextAlarmMs) nextAlarmMs = eMs
+            }
+            outOccs.put(o)
+        }
+
+        // Pianifica risveglio per la mezzanotte successiva se ci sono regole ricorrenti
+        if (nextAlarmMs == Long.MAX_VALUE && rArr.length() > 0) {
+            val mid = Calendar.getInstance().apply { add(Calendar.DAY_OF_MONTH, 1); set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 5); set(Calendar.SECOND, 0) }
+            nextAlarmMs = mid.timeInMillis
+        }
+
+        root.put("dailyOccurrences", outOccs)
+        root.put("updatedAtEpochMs", nowMs)
+        prefs.edit().putString(STORE_KEY, root.toString()).apply()
+        scheduleNextAlarm(ctx, nextAlarmMs)
+    }
+
+    private fun scheduleNextAlarm(ctx: Context, triggerAtMs: Long) {
+        val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val pi = PendingIntent.getBroadcast(
+            ctx, 4410,
+            Intent(ctx, ScheduledReleaseReceiver::class.java).setAction(ACTION_ALARM),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        if (triggerAtMs == Long.MAX_VALUE) { am.cancel(pi); return }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !am.canScheduleExactAlarms()) {
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
+            } else {
+                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
+            }
+        } catch (_: SecurityException) {
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
+        }
+    }
+
+    private fun ensureChannel(ctx: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (nm.getNotificationChannel(CHANNEL_SCHED) == null) {
+                nm.createNotificationChannel(NotificationChannel(CHANNEL_SCHED, "Rilascio Programmato", NotificationManager.IMPORTANCE_HIGH))
+            }
+        }
+    }
+
+    private fun showPreNotification(ctx: Context, prefs: SharedPreferences, root: JSONObject, occ: JSONObject) {
+        ensureChannel(ctx)
+        val cfg = loadCfg(prefs)
+        val occKey = occ.optString("occurrenceKey")
+        val ruleLbl = findRuleLabel(root, occ.optString("ruleId"))
+        val wStart = fmtHhMm(occ.optLong("effectiveStartEpochMs"))
+        val wEnd = fmtHhMm(occ.optLong("effectiveEndEpochMs"))
+        val pMin = getPostponeStepMin(prefs)
+
+        val title = cfg.optString("sched_pre_notify_title", "Rilascio parcheggio programmato")
+            .replace("{rule_label}", ruleLbl).trim().ifEmpty { "Rilascio parcheggio programmato" }
+        val body = cfg.optString("sched_pre_notify_body", "Confermi che stai per liberare il parcheggio nella fascia {window_start}–{window_end}?")
+            .replace("{window_start}", wStart).replace("{window_end}", wEnd).replace("{rule_label}", ruleLbl)
+        val bConfirm = cfg.optString("sched_pre_notify_btn_confirm", "Conferma").take(16).ifEmpty { "Conferma" }
+        val bPostRaw = cfg.optString("sched_pre_notify_btn_postpone", "Posticipa +{postpone_min}m").replace("{postpone_min}", pMin.toString())
+        val bPost = if (bPostRaw.length <= 16) bPostRaw else "+${pMin}m"
+        val bCancel = cfg.optString("sched_pre_notify_btn_cancel", "Annulla").take(16).ifEmpty { "Annulla" }
+
+        fun actionPi(act: String, code: Int) = PendingIntent.getBroadcast(
+            ctx, code,
+            Intent(ctx, ScheduledReleaseReceiver::class.java).setAction(act).putExtra("occ_key", occKey),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val openPi = PendingIntent.getActivity(ctx, 4414, Intent(ctx, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+
+        val notif = NotificationCompat.Builder(ctx, CHANNEL_SCHED)
+            .setSmallIcon(android.R.drawable.ic_menu_recent_history)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(false)
+            .setContentIntent(openPi)
+            .addAction(0, bConfirm, actionPi(ACTION_CONFIRM, 4411))
+            .addAction(0, bPost, actionPi(ACTION_POSTPONE, 4412))
+            .addAction(0, bCancel, actionPi(ACTION_CANCEL, 4413))
+            .build()
+        (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(NOTIF_ID_SCHED_PRE, notif)
+    }
+
+    fun cancelPreNotification(ctx: Context) {
+        try { (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(NOTIF_ID_SCHED_PRE) } catch (_: Exception) {}
+    }
+
+    @Synchronized
+    fun handleReceiverIntent(ctx: Context, intent: Intent) {
+        val prefs = FixedWifiMonitorService.getPrefs(ctx)
+        val act = intent.action ?: return
+        if (act == ACTION_ALARM) {
+            reconcileAndSchedule(ctx, prefs)
+            FixedWifiMonitorService.instance?.onScheduledStateChanged()
+            return
+        }
+        val occKey = intent.getStringExtra("occ_key") ?: ""
+        val raw = prefs.getString(STORE_KEY, null) ?: return
+        val root = try { JSONObject(raw) } catch (_: Exception) { return }
+        val arr = root.optJSONArray("dailyOccurrences") ?: return
+        val nowMs = System.currentTimeMillis()
+        val stepMs = getPostponeStepMin(prefs) * 60_000L
+
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if (o.optString("occurrenceKey") != occKey) continue
+            when (act) {
+                ACTION_CONFIRM -> {
+                    o.put("state", "CONFIRMED")
+                    o.put("confirmedAtEpochMs", nowMs)
+                    cancelPreNotification(ctx)
+                }
+                ACTION_POSTPONE -> {
+                    val ns = o.optLong("effectiveStartEpochMs") + stepMs
+                    val dur = o.optInt("lockedDurationMin", getFinRilascioMin(prefs))
+                    o.put("effectiveStartEpochMs", ns)
+                    o.put("effectiveEndEpochMs", ns + dur * 60_000L)
+                    o.put("postponeCount", o.optInt("postponeCount", 0) + 1)
+                    o.put("state", "POSTPONED")
+                    cancelPreNotification(ctx)
+                }
+                ACTION_CANCEL -> {
+                    o.put("state", "SKIPPED_TODAY")
+                    cancelPreNotification(ctx)
+                }
+            }
+            break
+        }
+        root.put("updatedAtEpochMs", nowMs)
+        prefs.edit().putString(STORE_KEY, root.toString()).apply()
+        reconcileAndSchedule(ctx, prefs)
+        FixedWifiMonitorService.instance?.onScheduledStateChanged()
+    }
+
+    private fun isOccurrenceUnlockableAt(o: JSONObject, nowMs: Long, preMin: Int, timeoutMode: String): Boolean {
+        val st = o.optString("state")
+        if (st == "CONSUMED" || st == "SKIPPED_TODAY" || st == "EXPIRED") return false
+        val sMs = o.optLong("effectiveStartEpochMs")
+        val eMs = o.optLong("effectiveEndEpochMs")
+        if (nowMs > eMs) return false
+        if (st == "CONFIRMED") return nowMs >= (sMs - (preMin + 5) * 60_000L)
+        if (timeoutMode == "SKIP_TODAY") return false
+        return nowMs >= (sMs - 5 * 60_000L)
+    }
+
+    @Synchronized
+    fun hasEligibleOccurrence(ctx: Context, prefs: SharedPreferences): Boolean {
+        val raw = prefs.getString(STORE_KEY, null) ?: return false
+        val root = try { JSONObject(raw) } catch (_: Exception) { return false }
+        val arr = root.optJSONArray("dailyOccurrences") ?: return false
+        val nowMs = System.currentTimeMillis()
+        val preMin = getPreNotifyMin(prefs); val tMode = getTimeoutMode(prefs)
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if (isOccurrenceUnlockableAt(o, nowMs, preMin, tMode)) return true
+        }
+        return false
+    }
+
+    @Synchronized
+    fun tryConsumeEligibleOccurrence(ctx: Context, prefs: SharedPreferences): ConsumedHit? {
+        reconcileAndSchedule(ctx, prefs)
+        val raw = prefs.getString(STORE_KEY, null) ?: return null
+        val root = try { JSONObject(raw) } catch (_: Exception) { return null }
+        val arr = root.optJSONArray("dailyOccurrences") ?: return null
+        val nowMs = System.currentTimeMillis()
+        val preMin = getPreNotifyMin(prefs); val tMode = getTimeoutMode(prefs)
+
+        var bestIdx = -1
+        var bestIsToday = false
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if (!isOccurrenceUnlockableAt(o, nowMs, preMin, tMode)) continue
+            val isT = o.optString("ruleType") == "TODAY"
+            if (bestIdx == -1 || (isT && !bestIsToday)) {
+                bestIdx = i; bestIsToday = isT
+            }
+        }
+        if (bestIdx == -1) return null
+        val chosen = arr.getJSONObject(bestIdx)
+        chosen.put("state", "CONSUMED")
+        chosen.put("consumedAtEpochMs", nowMs)
+        root.put("updatedAtEpochMs", nowMs)
+        val occKey = chosen.optString("occurrenceKey")
+        val ruleId = chosen.optString("ruleId")
+        val ruleType = chosen.optString("ruleType", "RECURRING")
+        val endMs = chosen.optLong("effectiveEndEpochMs", nowMs + 30 * 60_000L)
+
+        prefs.edit()
+            .putString(STORE_KEY, root.toString())
+            .putString(ACTIVE_REL_ID_KEY, ruleId)
+            .putString(ACTIVE_RULE_TYPE_KEY, ruleType)
+            .putString(ACTIVE_OCC_KEY, occKey)
+            .apply()
+        cancelPreNotification(ctx)
+        return ConsumedHit(occKey, ruleId, ruleType, endMs)
+    }
+}

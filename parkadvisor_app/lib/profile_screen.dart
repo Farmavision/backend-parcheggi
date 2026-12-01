@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'admin_screen.dart';
 import 'admin_hub_screen.dart';
+import 'scheduled_release_screen.dart';
 
 class ProfileScreen extends StatefulWidget {
   const ProfileScreen({super.key});
@@ -731,6 +732,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
               onChanged: _isBetaTester ? null : (v) => setState(() => _autoShare = v),
             ),
           ),
+          const SizedBox(height: 12),
+          const ScheduledReleaseEntryCard(),
           const SizedBox(height: 12),
           Card(
             child: Padding(

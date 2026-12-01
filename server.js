@@ -57,6 +57,21 @@ const DEFAULT_NOTIFICATION_TEMPLATES = {
   }
 };
 
+const DEFAULT_SCHED_TEXTS = {
+  sched_pre_notify_timeout_mode: "EXIT_ONLY_FALLBACK",
+  label_sched_main: "Rilascio programmato",
+  label_sched_find_car: "Rilascio parcheggio programmato",
+  label_sched_today: "Programma rilascio parcheggio oggi",
+  label_sched_recurring: "Programma rilascio parcheggio ricorrente",
+  sched_pre_notify_title: "Rilascio parcheggio programmato",
+  sched_pre_notify_body: "Confermi che stai per liberare il parcheggio nella fascia {window_start}–{window_end}?",
+  sched_pre_notify_btn_confirm: "Conferma",
+  sched_pre_notify_btn_postpone: "Posticipa +{postpone_min}m",
+  sched_pre_notify_btn_cancel: "Annulla"
+};
+const activeScheduledReleases = new Map();
+const rewardedScheduledOccurrences = new Set();
+
 let memoryNotificationTemplates = JSON.parse(JSON.stringify(DEFAULT_NOTIFICATION_TEMPLATES));
 
 function sanitizeNotificationTemplates(raw) {
@@ -71,6 +86,16 @@ function sanitizeNotificationTemplates(raw) {
       if (b) out[key].body = b;
     }
   }
+  const rawSched = (raw && typeof raw._sched_texts === 'object' && raw._sched_texts) ? raw._sched_texts : {};
+  const cleanSched = { ...DEFAULT_SCHED_TEXTS };
+  const maxLens = { sched_pre_notify_timeout_mode: 24, label_sched_main: 36, label_sched_find_car: 42, label_sched_today: 48, label_sched_recurring: 48, sched_pre_notify_title: 40, sched_pre_notify_body: 180, sched_pre_notify_btn_confirm: 16, sched_pre_notify_btn_postpone: 32, sched_pre_notify_btn_cancel: 16 };
+  for (const [k, maxL] of Object.entries(maxLens)) {
+    if (typeof rawSched[k] === 'string' && rawSched[k].trim()) cleanSched[k] = rawSched[k].trim().slice(0, maxL);
+  }
+  if (!['PROCEED_WINDOW', 'EXIT_ONLY_FALLBACK', 'SKIP_TODAY'].includes(cleanSched.sched_pre_notify_timeout_mode)) {
+    cleanSched.sched_pre_notify_timeout_mode = 'EXIT_ONLY_FALLBACK';
+  }
+  out._sched_texts = cleanSched;
   return out;
 }
 
@@ -110,7 +135,17 @@ async function getSystemSettings() {
     const { data } = await supabase.from('system_settings').select('setting_key, setting_value');
     if (data) data.forEach(r => { defaults[r.setting_key] = Number(r.setting_value); });
   }
-  defaults.notifications = await getNotificationTemplates();
+  Object.assign(defaults, { fin_rilascio_min: 30, r_geofence_rilascioprogrammato_m: 1000, sched_pre_notify_min: 15, sched_postpone_step_min: 15, sched_max_eta_cancel_min: 20, sched_eta_alert_delta_min: 4, reward_sched_today: 5, reward_sched_recurring: 5 });
+  if (useSupabase) {
+    const { data: sRows } = await supabase.from('system_settings').select('setting_key, setting_value');
+    if (sRows) sRows.forEach(r => { defaults[r.setting_key] = Number(r.setting_value); });
+  }
+  const notifAll = await getNotificationTemplates();
+  const schedTexts = { ...DEFAULT_SCHED_TEXTS, ...(notifAll._sched_texts || {}) };
+  delete notifAll._sched_texts;
+  defaults.notifications = notifAll;
+  defaults.sched_texts = schedTexts;
+  Object.assign(defaults, schedTexts);
   return defaults;
 }
 
@@ -291,10 +326,20 @@ app.post('/api/parking/park', async (req, res) => {
 
 app.post('/api/parking/confirm-release', async (req, res) => {
   try {
-    const { userId, availableInMinutes = 2, triggerSource = 'USER_CONFIRM' } = req.body;
+    const { userId, availableInMinutes = 2, triggerSource = 'USER_CONFIRM', ruleId = null, ruleType = null, occurrenceKey = null, idempotencyKey = null } = req.body;
     if (!userId) return res.status(400).json({ error: 'userId richiesto' });
     const settings = await getSystemSettings();
-    const deltaMinutes = settings.release_delta_minutes || 5;
+    const baseDelta = settings.release_delta_minutes || 5;
+    const isSched = String(triggerSource || '').startsWith('SCHEDULED_');
+    const deltaMinutes = isSched ? Math.max(baseDelta, (Number(availableInMinutes) || 2) + 5) : baseDelta;
+    if (isSched) {
+      activeScheduledReleases.set(userId, {
+        ruleType: ruleType === 'TODAY' ? 'TODAY' : 'RECURRING',
+        ruleId,
+        occurrenceKey: occurrenceKey || idempotencyKey || `${new Date().toISOString().slice(0, 10)}_${ruleId || 'sched'}`,
+        triggerSource
+      });
+    }
     const now = new Date();
     const deadline = new Date(now.getTime() + deltaMinutes * 60 * 1000).toISOString();
     if (useSupabase) {
@@ -305,7 +350,7 @@ app.post('/api/parking/confirm-release', async (req, res) => {
       if (error) throw error;
       if (!data || data.length === 0) return res.status(404).json({ error: 'Nessuna auto parcheggiata' });
     }
-    await logAuditEvent(userId, 'PROMPT_ACCEPTED', { triggerSource, meta: { availableInMinutes, deltaMinutes } });
+    await logAuditEvent(userId, 'PROMPT_ACCEPTED', { triggerSource, meta: { availableInMinutes, deltaMinutes, ruleId, ruleType, occurrenceKey } });
     res.json({ success: true, status: 'LEAVING_SOON', deltaMinutes, verificationDeadline: deadline });
   } catch (err) {
     res.status(500).json({ error: 'Errore conferma rilascio' });
@@ -314,7 +359,9 @@ app.post('/api/parking/confirm-release', async (req, res) => {
 
 app.post('/api/parking/cancel-release', async (req, res) => {
   try {
-    const { userId, triggerSource = 'BETA_AUTO_REVOKE' } = req.body;
+    const { userId, cancelReason } = req.body;
+    const triggerSource = cancelReason || req.body.triggerSource || 'BETA_AUTO_REVOKE';
+    if (userId) activeScheduledReleases.delete(userId);
     if (!userId) return res.status(400).json({ error: 'userId richiesto' });
     let reverted = false;
     let spotId = null;
@@ -374,9 +421,26 @@ app.post('/api/parking/release', async (req, res) => {
       }
       spotId = data[0].id;
     }
-    const newBalance = await ensureAndAdjustUserCredits(userId, reward, 'RELEASE_REWARD', spotId);
-    await logAuditEvent(userId, 'SPOT_RELEASED', { triggerSource: req.body?.triggerSource || 'APP_RELEASE', spotId, meta: { reward, newBalance } });
-    res.json({ success: true, status: 'FREE', creditsAwarded: reward, newBalance });
+    let newBalance = await ensureAndAdjustUserCredits(userId, reward, 'RELEASE_REWARD', spotId);
+    let schedBonus = 0;
+    let schedRuleType = null;
+    const schedInfo = activeScheduledReleases.get(userId) || (String(req.body?.triggerSource || '').startsWith('SCHEDULED_') ? { ruleType: req.body?.ruleType === 'TODAY' ? 'TODAY' : 'RECURRING', occurrenceKey: req.body?.occurrenceKey || spotId } : null);
+    activeScheduledReleases.delete(userId);
+    if (schedInfo) {
+      const dedupK = `${userId}_${schedInfo.occurrenceKey || spotId}`;
+      if (!rewardedScheduledOccurrences.has(dedupK)) {
+        rewardedScheduledOccurrences.add(dedupK);
+        schedRuleType = schedInfo.ruleType === 'TODAY' ? 'TODAY' : 'RECURRING';
+        schedBonus = Math.max(0, Math.trunc(Number(schedRuleType === 'TODAY' ? (settings.reward_sched_today ?? 5) : (settings.reward_sched_recurring ?? 5)) || 0));
+        if (schedBonus > 0) {
+          const reasonCode = schedRuleType === 'TODAY' ? 'REWARD_SCHED_TODAY' : 'REWARD_SCHED_RECURRING';
+          newBalance = await ensureAndAdjustUserCredits(userId, schedBonus, reasonCode, spotId);
+          await logCreditLedger(userId, schedBonus, newBalance, reasonCode, { spotId, note: schedRuleType === 'TODAY' ? 'Premio Rilascio Programmato Oggi' : 'Premio Rilascio Programmato Ricorrente' });
+        }
+      }
+    }
+    await logAuditEvent(userId, 'SPOT_RELEASED', { triggerSource: req.body?.triggerSource || 'APP_RELEASE', spotId, meta: { reward, schedBonus, schedRuleType, newBalance } });
+    res.json({ success: true, status: 'FREE', creditsAwarded: reward + schedBonus, schedBonusAwarded: schedBonus, schedRuleType, newBalance });
   } catch (err) {
     res.status(500).json({ error: 'Errore rilascio stallo' });
   }
@@ -438,8 +502,20 @@ app.post('/api/user/profile', async (req, res) => {
 app.get('/api/admin/settings', async (req, res) => res.json(await getSystemSettings()));
 app.post('/api/admin/settings', async (req, res) => {
   try {
-    if (req.body && req.body.notifications && typeof req.body.notifications === 'object') {
-      await saveNotificationTemplates(req.body.notifications);
+    const bodyIn = req.body || {};
+    const schedKeys = Object.keys(DEFAULT_SCHED_TEXTS);
+    const hasSchedText = schedKeys.some(k => typeof bodyIn[k] === 'string') || (bodyIn.sched_texts && typeof bodyIn.sched_texts === 'object');
+    if ((bodyIn.notifications && typeof bodyIn.notifications === 'object') || hasSchedText) {
+      const currentRaw = await getNotificationTemplates();
+      const mergedNotifs = { ...currentRaw, ...(bodyIn.notifications || {}) };
+      const mergedSched = { ...(currentRaw._sched_texts || DEFAULT_SCHED_TEXTS), ...(bodyIn.sched_texts || {}) };
+      for (const sk of schedKeys) { if (typeof bodyIn[sk] === 'string') mergedSched[sk] = bodyIn[sk]; }
+      const pStep = Number(bodyIn.sched_postpone_step_min ?? 15) || 15;
+      if (String(mergedSched.sched_pre_notify_btn_postpone || '').replace('{postpone_min}', String(pStep)).length > 16) {
+        mergedSched.sched_pre_notify_btn_postpone = `+${pStep}m`;
+      }
+      mergedNotifs._sched_texts = mergedSched;
+      await saveNotificationTemplates(mergedNotifs);
     }
     if (useSupabase) {
       for (const [k, v] of Object.entries(req.body || {})) {
@@ -451,6 +527,11 @@ app.post('/api/admin/settings', async (req, res) => {
         else if (k === 'v_min_ripartenza_kmh') cleanVal = Math.round(Math.max(6, Math.min(25, rawNum)) * 10) / 10;
         else if (k === 'n_misure_ripartenza') cleanVal = Math.round(Math.max(2, Math.min(8, rawNum)));
         else if (k === 'd_min_ripartenza_m') cleanVal = Math.round(Math.max(10, Math.min(100, rawNum)));
+        else if (k === 'fin_rilascio_min') cleanVal = Math.round(Math.max(5, Math.min(180, rawNum)));
+        else if (k === 'r_geofence_rilascioprogrammato_m') cleanVal = Math.round(Math.max(200, Math.min(3000, rawNum)));
+        else if (k === 'sched_pre_notify_min' || k === 'sched_postpone_step_min' || k === 'sched_max_eta_cancel_min') cleanVal = Math.round(Math.max(5, Math.min(60, rawNum)));
+        else if (k === 'sched_eta_alert_delta_min') cleanVal = Math.round(Math.max(2, Math.min(15, rawNum)));
+        else if (k === 'reward_sched_today' || k === 'reward_sched_recurring') cleanVal = Math.round(Math.max(0, Math.min(100, rawNum)));
         await supabase.from('system_settings').upsert({ setting_key: k, setting_value: cleanVal }, { onConflict: 'setting_key' });
       }
     }

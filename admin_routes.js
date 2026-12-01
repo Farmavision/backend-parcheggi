@@ -846,6 +846,126 @@ async function adjustUserCredits(){
   setInterval(ensureGpsDepPanel, 2500);
 })();
 </script>
+<script>
+(function(){
+  if (window.__schedAdminInjected) return;
+  window.__schedAdminInjected = true;
+  var NUM_FIELDS = [
+    ['fin_rilascio_min','Fin_rilascio (min)',5,180,30],
+    ['r_geofence_rilascioprogrammato_m','Macro-geofence (m)',200,3000,1000],
+    ['reward_sched_today','Premio crediti OGGI',0,100,5],
+    ['reward_sched_recurring','Premio crediti RICORRENTE',0,100,5],
+    ['sched_pre_notify_min','Anticipo pre-notifica (min)',5,60,15],
+    ['sched_postpone_step_min','Step Posticipa (min)',5,60,15],
+    ['sched_max_eta_cancel_min','Soglia Max ETA rollback (min)',5,60,20],
+    ['sched_eta_alert_delta_min','Delta avviso ritardo ETA (min)',2,15,4]
+  ];
+  var STR_FIELDS = [
+    ['label_sched_main','Tasto Pagina Utente','Rilascio programmato',36],
+    ['label_sched_find_car','Tasto Trova la mia auto','Rilascio parcheggio programmato',42],
+    ['label_sched_today','Scheda 1 (Oggi)','Programma rilascio parcheggio oggi',48],
+    ['label_sched_recurring','Scheda 2 (Ricorrente)','Programma rilascio parcheggio ricorrente',48],
+    ['sched_pre_notify_title','Pre-notifica Titolo','Rilascio parcheggio programmato',40],
+    ['sched_pre_notify_body','Pre-notifica Testo ({window_start}, {window_end})','Confermi che stai per liberare il parcheggio nella fascia {window_start}–{window_end}?',180],
+    ['sched_pre_notify_btn_confirm','Bottone Conferma (max 16)','Conferma',16],
+    ['sched_pre_notify_btn_postpone','Bottone Posticipa ({postpone_min})','Posticipa +{postpone_min}m',32],
+    ['sched_pre_notify_btn_cancel','Bottone Annulla (max 16)','Annulla',16]
+  ];
+  var cache = {};
+  function clampInt(v, lo, hi, def) {
+    var n = parseInt(v, 10);
+    return isNaN(n) ? def : Math.max(lo, Math.min(hi, n));
+  }
+  function collectPayload(obj) {
+    NUM_FIELDS.forEach(function(f){
+      var el = document.getElementById('sched_' + f[0]);
+      if (el) obj[f[0]] = clampInt(el.value, f[2], f[3], f[4]);
+    });
+    var sel = document.getElementById('sched_timeout_mode');
+    if (sel) obj.sched_pre_notify_timeout_mode = sel.value;
+    STR_FIELDS.forEach(function(f){
+      var el = document.getElementById('sched_' + f[0]);
+      if (el && el.value.trim()) obj[f[0]] = el.value.trim().slice(0, f[3]);
+    });
+    return obj;
+  }
+  function fillInputs(src) {
+    if (!src || typeof src !== 'object') return;
+    cache = Object.assign({}, cache, src);
+    NUM_FIELDS.forEach(function(f){
+      var el = document.getElementById('sched_' + f[0]);
+      if (el && src[f[0]] != null) el.value = String(src[f[0]]);
+    });
+    var sel = document.getElementById('sched_timeout_mode');
+    if (sel && src.sched_pre_notify_timeout_mode) sel.value = String(src.sched_pre_notify_timeout_mode);
+    STR_FIELDS.forEach(function(f){
+      var el = document.getElementById('sched_' + f[0]);
+      if (el && src[f[0]] != null) el.value = String(src[f[0]]);
+    });
+  }
+  function mountCard() {
+    if (document.getElementById('sched_release_admin_card')) return true;
+    var ref = document.getElementById('param_v_min_ripartenza_kmh');
+    var host = ref ? (ref.closest('div[style*="border"]') || ref.parentElement) : document.querySelector('form, .card, main');
+    if (!host) return false;
+    var box = document.createElement('div');
+    box.id = 'sched_release_admin_card';
+    box.style.cssText = 'margin:16px 0;padding:14px;border:1px solid #fdba74;border-radius:10px;background:#fff7ed;';
+    var html = '<h3 style="margin:0 0 10px 0;color:#9a3412;font-size:15px;">Rilascio Programmato &amp; Premi Crediti (Opzione A)</h3>';
+    html += '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;">';
+    NUM_FIELDS.forEach(function(f){
+      html += '<div><label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">' + f[1] + '</label>' +
+              '<input type="number" id="sched_' + f[0] + '" min="' + f[2] + '" max="' + f[3] + '" value="' + f[4] + '" style="width:100%;box-sizing:border-box;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" /></div>';
+    });
+    html += '<div><label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Timeout Pre-notifica</label>' +
+            '<select id="sched_timeout_mode" style="width:100%;box-sizing:border-box;padding:7px;border:1px solid #cbd5e1;border-radius:6px;">' +
+            '<option value="EXIT_ONLY_FALLBACK">EXIT_ONLY_FALLBACK</option><option value="PROCEED_WINDOW">PROCEED_WINDOW</option><option value="SKIP_TODAY">SKIP_TODAY</option></select></div>';
+    html += '</div><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;margin-top:10px;">';
+    STR_FIELDS.forEach(function(f){
+      html += '<div><label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">' + f[1] + '</label>' +
+              '<input type="text" id="sched_' + f[0] + '" maxlength="' + f[3] + '" value="' + f[2].replace(/"/g,'&quot;') + '" style="width:100%;box-sizing:border-box;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" /></div>';
+    });
+    html += '</div><div style="margin-top:12px;display:flex;align-items:center;gap:10px;">' +
+            '<button type="button" id="btn_save_sched_only" style="padding:8px 14px;background:#ea580c;color:#fff;border:none;border-radius:6px;font-weight:600;cursor:pointer;">Salva Rilascio Programmato</button>' +
+            '<span id="sched_save_msg" style="font-size:12px;font-weight:600;color:#166534;"></span></div>';
+    box.innerHTML = html;
+    if (ref && host.parentElement) host.insertAdjacentElement('afterend', box);
+    else host.appendChild(box);
+    fillInputs(cache);
+    document.getElementById('btn_save_sched_only').addEventListener('click', function(){
+      var msg = document.getElementById('sched_save_msg');
+      msg.textContent = 'Salvataggio...';
+      fetch('/api/admin/settings', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(collectPayload({})) })
+        .then(function(r){ return r.json(); })
+        .then(function(d){ if (d && d.settings) fillInputs(d.settings); msg.textContent = 'Salvato sul server!'; })
+        .catch(function(){ msg.style.color='#b91c1c'; msg.textContent = 'Errore salvataggio'; });
+    });
+    return true;
+  }
+  var origFetch = window.fetch;
+  window.fetch = function(input, init) {
+    var url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+    if (url.indexOf('/api/admin/settings') !== -1 && init && String(init.method || 'GET').toUpperCase() === 'POST' && typeof init.body === 'string') {
+      try {
+        var bodyObj = JSON.parse(init.body);
+        init = Object.assign({}, init, { body: JSON.stringify(collectPayload(bodyObj)) });
+      } catch (_) {}
+    }
+    var p = origFetch.call(this, input, init);
+    if (url.indexOf('/api/admin/settings') !== -1 && (!init || String(init.method || 'GET').toUpperCase() === 'GET')) {
+      p.then(function(res){
+        try { res.clone().json().then(function(d){ fillInputs(d && d.settings ? d.settings : d); }); } catch (_) {}
+      });
+    }
+    return p;
+  };
+  var tries = 0;
+  var t = setInterval(function(){
+    tries++;
+    if (mountCard() || tries > 40) clearInterval(t);
+  }, 250);
+})();
+</script>
 </body></html>`);
   });
 };
