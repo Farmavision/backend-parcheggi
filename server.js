@@ -131,10 +131,6 @@ async function saveNotificationTemplates(raw) {
 async function getSystemSettings() {
   // [K_RETRO_PARKING_V1]
   const defaults = { reward_release: 10, fee_search: 5, penalty_false_release: 15, wifi_exit_timeout_sec: 35, gps_idle_timeout_min: 12, release_delta_minutes: 5, auto_release_delay_s: 60, t_grazia_min: 5, t_countdown_sec: 30, t_stallo_libero_sec: 60, t_stallo_forselibero_sec: 120, k_retro_proiezione_parcheggio: 1.0, v_min_ripartenza_kmh: 10.0, n_misure_ripartenza: 3, d_min_ripartenza_m: 25 }; // [GPS_SOLO_DEPARTURE_V9]
-  if (useSupabase) {
-    const { data } = await supabase.from('system_settings').select('setting_key, setting_value');
-    if (data) data.forEach(r => { defaults[r.setting_key] = Number(r.setting_value); });
-  }
   Object.assign(defaults, { fin_rilascio_min: 30, r_geofence_rilascioprogrammato_m: 1000, sched_pre_notify_min: 15, sched_postpone_step_min: 15, sched_max_eta_cancel_min: 20, sched_eta_alert_delta_min: 4, reward_sched_today: 5, reward_sched_recurring: 5 });
   if (useSupabase) {
     const { data: sRows } = await supabase.from('system_settings').select('setting_key, setting_value');
@@ -519,7 +515,7 @@ app.post('/api/admin/settings', async (req, res) => {
     }
     if (useSupabase) {
       for (const [k, v] of Object.entries(req.body || {})) {
-        if (k === 'notifications') continue;
+        if (k === 'notifications' || k === 'sched_texts' || k === 'custom_holidays' || schedKeys.includes(k) || typeof v === 'object' || (typeof v === 'string' && v.trim() === '')) continue;
         const rawNum = typeof v === 'string' ? Number(v.replace(',', '.')) : Number(v);
         if (!Number.isFinite(rawNum)) continue;
         let cleanVal = rawNum;
