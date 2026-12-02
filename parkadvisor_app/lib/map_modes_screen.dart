@@ -28,7 +28,7 @@ Widget buildMapSpotBadge(Color color, {int? mins, bool showP = false, String? cu
             ],
           )
         : emptyBadge
-            ? const SizedBox.shrink()
+            ? const Icon(Icons.schedule_rounded, color: Colors.white, size: 22)
             : customSymbol != null
                 ? Text(customSymbol, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w900, fontSize: 22, height: 1.0))
                 : showP
