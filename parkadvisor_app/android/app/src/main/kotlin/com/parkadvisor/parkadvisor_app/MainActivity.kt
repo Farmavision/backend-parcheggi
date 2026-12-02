@@ -154,6 +154,7 @@ class MainActivity : FlutterActivity() {
         (args["schedAdminConfigJson"] as? String)?.let { if (it.isNotBlank()) ed.putString("parknow_sched_admin_cfg_v1", it) }
         if (args["clearPromptInCar"] == true) ed.putBoolean("prompt_in_car", false)
         if (args["clearPromptRelease"] == true || args["dismissReleaseNotif"] == true) ed.putBoolean("prompt_release", false)
+        if (args["manualReleaseConfirmed"] == true) ScheduledReleaseEngine.consumeActiveWindowForManualRelease(this, p)
         (args["forceUserState"] as? String)?.trim()?.let {
             if (it.isNotEmpty()) ed.putString("user_state", it)
         }
@@ -175,6 +176,48 @@ class MainActivity : FlutterActivity() {
 
         channel.setMethodCallHandler { call, result ->
             when (call.method) {
+                "openExternalNavigation" -> {
+                    val lat = (call.argument<Number>("lat"))?.toDouble()
+                    val lon = (call.argument<Number>("lon"))?.toDouble()
+                    val app = call.argument<String>("app") ?: "chooser"
+                    if (lat == null || lon == null) {
+                        result.error("INVALID_ARGS", "Coordinate mancanti", null)
+                    } else {
+                        try {
+                            val launched = when (app) {
+                                "gmaps" -> {
+                                    val i = Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=$lat,$lon&mode=w")).apply {
+                                        setPackage("com.google.android.apps.maps")
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                    try { startActivity(i); true } catch (_: Exception) { false }
+                                }
+                                "waze" -> {
+                                    val i = Intent(Intent.ACTION_VIEW, Uri.parse("https://waze.com/ul?ll=$lat,$lon&navigate=yes")).apply {
+                                        setPackage("com.waze")
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                    try { startActivity(i); true } catch (_: Exception) { false }
+                                }
+                                else -> false
+                            }
+                            if (!launched) {
+                                val geoIntent = Intent(Intent.ACTION_VIEW, Uri.parse("geo:$lat,$lon?q=$lat,$lon(La+mia+auto)")).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                try {
+                                    startActivity(Intent.createChooser(geoIntent, "Apri navigatore"))
+                                } catch (_: Exception) {
+                                    val webUri = Uri.parse("https://www.google.com/maps/dir/?api=1&destination=$lat,$lon&travelmode=walking")
+                                    startActivity(Intent(Intent.ACTION_VIEW, webUri).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
+                                }
+                            }
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.error("NAV_ERROR", e.message, null)
+                        }
+                    }
+                }
                 "requestFullScreenIntentPermission" -> {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager

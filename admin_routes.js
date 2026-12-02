@@ -869,7 +869,9 @@ async function adjustUserCredits(){
     ['sched_pre_notify_body','Pre-notifica — Testo ({window_start}, {window_end})','Confermi che stai per liberare il parcheggio nella fascia {window_start}–{window_end}?',180],
     ['sched_pre_notify_btn_confirm','Bottone Conferma (max 16)','Conferma',16],
     ['sched_pre_notify_btn_postpone','Bottone Posticipa ({postpone_min})','Posticipa +{postpone_min}m',32],
-    ['sched_pre_notify_btn_cancel','Bottone Annulla (max 16)','Annulla',16]
+    ['sched_pre_notify_btn_cancel','Bottone Annulla (max 16)','Annulla',16],
+    ['sched_pin_unconfirmed_msg','Banner PIN "?" (rilascio non confermato)','Aggiornamento: rilascio parcheggio non confermato',140],
+    ['sched_pin_soon_msg','Banner PIN arancione vuoto (liberato a breve)','Il parcheggio sarà liberato a breve',140]
   ];
   var cache = {};
   var fetchedOnce = false;

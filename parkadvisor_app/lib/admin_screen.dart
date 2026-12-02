@@ -82,6 +82,8 @@ class _AdminScreenState extends State<AdminScreen> {
   final _schedBtnConfirmCtrl = TextEditingController(text: 'Conferma');
   final _schedBtnPostponeCtrl = TextEditingController(text: 'Posticipa +{postpone_min}m');
   final _schedBtnCancelCtrl = TextEditingController(text: 'Annulla');
+  final TextEditingController _schedPinUnconfirmedMsgCtrl = TextEditingController(text: 'Aggiornamento: rilascio parcheggio non confermato');
+  final TextEditingController _schedPinSoonMsgCtrl = TextEditingController(text: 'Il parcheggio sarà liberato a breve');
   String _schedTimeoutMode = 'EXIT_ONLY_FALLBACK';
 
   void _showSnack(String msg, {bool isError = false}) {
@@ -184,6 +186,8 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
           if (data['sched_pre_notify_btn_confirm'] != null) _schedBtnConfirmCtrl.text = data['sched_pre_notify_btn_confirm'].toString();
           if (data['sched_pre_notify_btn_postpone'] != null) _schedBtnPostponeCtrl.text = data['sched_pre_notify_btn_postpone'].toString();
           if (data['sched_pre_notify_btn_cancel'] != null) _schedBtnCancelCtrl.text = data['sched_pre_notify_btn_cancel'].toString();
+          if (data['sched_pin_unconfirmed_msg'] != null) _schedPinUnconfirmedMsgCtrl.text = data['sched_pin_unconfirmed_msg'].toString();
+          if (data['sched_pin_soon_msg'] != null) _schedPinSoonMsgCtrl.text = data['sched_pin_soon_msg'].toString();
           final rawTm = data['sched_pre_notify_timeout_mode']?.toString() ?? 'EXIT_ONLY_FALLBACK';
           if (['EXIT_ONLY_FALLBACK', 'PROCEED_WINDOW', 'SKIP_TODAY'].contains(rawTm) && mounted) {
             setState(() => _schedTimeoutMode = rawTm);
@@ -307,6 +311,8 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
       'sched_pre_notify_btn_confirm': _schedBtnConfirmCtrl.text.trim(),
       'sched_pre_notify_btn_postpone': _schedBtnPostponeCtrl.text.trim(),
       'sched_pre_notify_btn_cancel': _schedBtnCancelCtrl.text.trim(),
+      'sched_pin_unconfirmed_msg': _schedPinUnconfirmedMsgCtrl.text.trim(),
+      'sched_pin_soon_msg': _schedPinSoonMsgCtrl.text.trim(),
       'notifications': {
         'home_exit_release': {'title': _nHomeExitTitleCtrl.text.trim(), 'body': _nHomeExitBodyCtrl.text.trim()},
         'geofence_release': {'title': _nGeofenceTitleCtrl.text.trim(), 'body': _nGeofenceBodyCtrl.text.trim()},
@@ -720,6 +726,10 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
                 TextField(controller: _schedPreTitleCtrl, decoration: const InputDecoration(labelText: 'Pre-notifica — Titolo', border: OutlineInputBorder())),
                 const SizedBox(height: 8),
                 TextField(controller: _schedPreBodyCtrl, maxLines: 2, decoration: const InputDecoration(labelText: 'Pre-notifica — Testo ({window_start}, {window_end})', border: OutlineInputBorder())),
+                const SizedBox(height: 10),
+                TextField(controller: _schedPinUnconfirmedMsgCtrl, decoration: const InputDecoration(labelText: 'Banner PIN "?" (rilascio non confermato)', border: OutlineInputBorder(), isDense: true)),
+                const SizedBox(height: 10),
+                TextField(controller: _schedPinSoonMsgCtrl, decoration: const InputDecoration(labelText: 'Banner PIN arancione vuoto (liberato a breve)', border: OutlineInputBorder(), isDense: true)),
                 const SizedBox(height: 10),
                 Row(children: [
                   Expanded(child: TextField(controller: _schedEtaDeltaCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Delta avviso ritardo ETA (min)', border: OutlineInputBorder()))),

@@ -231,6 +231,11 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private var isLeavingSoonActive: Boolean = false
     private var isBetaAutoLeavingSoon = false
     private var isScheduledLeavingSoon = false
+    private var isScheduledWindowPinActive = false
+    private var isScheduledWindowPinConfirmed = true
+    private var schedWindowActiveOccKey = ""
+    private var schedWindowExpiryRunnable: Runnable? = null
+    private var schedHomeExitReadyForMacro = false
     private var schedLeavingStartedMs = 0L
     private var schedActiveWindowEndMs = 0L
     private var schedWifiReturnStartMs = 0L
@@ -593,6 +598,17 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     fun onFlutterConfigSynced(args: Map<String, Any?>): HashMap<String, Any?> {
+        if (args["manualReleaseConfirmed"] == true) {
+            handler.post {
+                schedWindowExpiryRunnable?.let { handler.removeCallbacks(it) }
+                schedWindowExpiryRunnable = null
+                isScheduledWindowPinActive = false
+                isScheduledWindowPinConfirmed = true
+                schedWindowActiveOccKey = ""
+                schedHomeExitReadyForMacro = false
+                ScheduledReleaseEngine.consumeActiveWindowForManualRelease(this, prefs)
+            }
+        }
         val ed = prefs.edit()
         (args["isBetaTester"] as? Boolean)?.let { ed.putBoolean("is_beta_tester", it) }
         (args["schedStoreJson"] as? String)?.let { if (it.isNotBlank()) ed.putString(ScheduledReleaseEngine.STORE_KEY, it) }
@@ -1112,11 +1128,119 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     fun onScheduledStateChanged() {
         handler.post {
+            syncScheduledWindowEmptyPin()
             if (hasActiveParking() && !isLeavingSoonActive && ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs)) {
                 updateGeofenceApproachMonitor(triggerImmediateCheck = true)
             }
             persistAndBroadcastState(forceNotification = false)
         }
+    }
+
+    private fun getFreshDistanceFromCarMeters(maxAgeSec: Long = 25L): Double? {
+        val loc = lastApproachLocation ?: return null
+        if (!isLocationFresh(loc, maxAgeSec) || loc.accuracy > 65f) return null
+        val coords = getParkedLatLon() ?: return null
+        return distanceMetersBetween(loc.latitude, loc.longitude, coords.first, coords.second)
+    }
+
+    private fun syncScheduledWindowEmptyPin() {
+        if (!hasActiveParking()) {
+            isScheduledWindowPinActive = false
+            isScheduledWindowPinConfirmed = true
+            schedWindowActiveOccKey = ""
+            schedHomeExitReadyForMacro = false
+            return
+        }
+        if (isLeavingSoonActive) return
+        val winHit = ScheduledReleaseEngine.getActiveWindowOccurrence(this, prefs)
+        if (winHit != null) {
+            if (schedHomeExitReadyForMacro && !isOnFixedWifi() && userActivityState == STATE_MOVING) {
+                val freshD = getFreshDistanceFromCarMeters(25L)
+                if (freshD != null && freshD <= ScheduledReleaseEngine.getMacroRadiusM(prefs)) {
+                    val consumed = ScheduledReleaseEngine.tryConsumeEligibleOccurrence(this, prefs)
+                    if (consumed != null) {
+                        handleScheduledAutoConfirmRelease(consumed, "SCHEDULED_HOME_EXIT")
+                        return
+                    }
+                }
+                applyApproachLocationRequest(2)
+            }
+            val stateChanged = !isScheduledWindowPinActive ||
+                schedWindowActiveOccKey != winHit.occurrenceKey ||
+                isScheduledWindowPinConfirmed != winHit.isConfirmed
+            if (stateChanged) {
+                isScheduledWindowPinActive = true
+                isScheduledWindowPinConfirmed = winHit.isConfirmed
+                schedWindowActiveOccKey = winHit.occurrenceKey
+                schedActiveWindowEndMs = winHit.effectiveEndEpochMs
+                promptShownForCurrentSession = true
+                prefs.edit()
+                    .putBoolean("prompt_release", false)
+                    .putString(ScheduledReleaseEngine.ACTIVE_REL_ID_KEY, winHit.ruleId)
+                    .putString(ScheduledReleaseEngine.ACTIVE_RULE_TYPE_KEY, winHit.ruleType)
+                    .putString(ScheduledReleaseEngine.ACTIVE_OCC_KEY, winHit.occurrenceKey)
+                    .apply()
+                cancelPromptNotification()
+                val remMin = kotlin.math.max(1, kotlin.math.ceil((winHit.effectiveEndEpochMs - System.currentTimeMillis()) / 60_000.0).toInt())
+                triggerScheduledWindowOpenServer(winHit, remMin)
+                schedWindowExpiryRunnable?.let { handler.removeCallbacks(it) }
+                val expRun = Runnable { syncScheduledWindowEmptyPin(); persistAndBroadcastState(forceNotification = false) }
+                schedWindowExpiryRunnable = expRun
+                val delayMs = (winHit.effectiveEndEpochMs - System.currentTimeMillis()).coerceAtLeast(1_000L) + 1_500L
+                handler.postDelayed(expRun, delayMs)
+            }
+        } else if (isScheduledWindowPinActive) {
+            schedWindowExpiryRunnable?.let { handler.removeCallbacks(it) }
+            schedWindowExpiryRunnable = null
+            isScheduledWindowPinActive = false
+            isScheduledWindowPinConfirmed = true
+            schedWindowActiveOccKey = ""
+            schedHomeExitReadyForMacro = false
+            promptShownForCurrentSession = false
+            prefs.edit()
+                .remove(ScheduledReleaseEngine.ACTIVE_REL_ID_KEY)
+                .remove(ScheduledReleaseEngine.ACTIVE_RULE_TYPE_KEY)
+                .remove(ScheduledReleaseEngine.ACTIVE_OCC_KEY)
+                .apply()
+            cancelServerRelease("SCHEDULED_WINDOW_EXPIRED_NO_MOVEMENT")
+        }
+    }
+
+    private fun triggerScheduledWindowOpenServer(hit: ScheduledReleaseEngine.ConsumedHit, windowRemMin: Int) {
+        val uid = resolveActiveUserId()
+        val src = if (hit.isConfirmed) "SCHEDULED_WINDOW_OPEN" else "SCHEDULED_WINDOW_UNCONFIRMED"
+        val suffix = if (hit.isConfirmed) "open_conf" else "open_unconf"
+        val body = JSONObject().apply {
+            put("userId", uid)
+            put("availableInMinutes", JSONObject.NULL)
+            put("windowRemainingMinutes", windowRemMin)
+            put("triggerSource", src)
+            put("ruleId", hit.ruleId)
+            put("ruleType", hit.ruleType)
+            put("occurrenceKey", hit.occurrenceKey)
+            put("idempotencyKey", "${uid}_${hit.occurrenceKey}_$suffix")
+        }.toString()
+        Thread {
+            val delays = longArrayOf(0L, 2_500L, 4_500L)
+            for (d in delays) {
+                if (d > 0L) try { Thread.sleep(d) } catch (_: Exception) {}
+                if (!isScheduledWindowPinActive || isLeavingSoonActive) break
+                var ok = false
+                try {
+                    val conn = (java.net.URL("https://parknow-api.onrender.com/api/parking/confirm-release").openConnection() as java.net.HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 8000
+                        readTimeout = 8000
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json")
+                    }
+                    conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                    ok = conn.responseCode in 200..299
+                    conn.disconnect()
+                } catch (_: Exception) {}
+                if (ok) break
+            }
+        }.start()
     }
 
     private fun startSchedRollbackWatchdog() {

@@ -23,6 +23,8 @@ enum UserActivityState {
 class SensorFusionEngine extends ChangeNotifier {
   bool _isScheduledWindowPinActive = false;
   bool get isScheduledWindowPinActive => _isScheduledWindowPinActive;
+  bool _isScheduledWindowPinConfirmed = true;
+  bool get isScheduledWindowPinConfirmed => _isScheduledWindowPinConfirmed;
   static final Completer<void> initialPermissionsCompleter = Completer<void>();
   static const MethodChannel _classicBtChannel = MethodChannel('com.parknow.app/classic_bt');
   static const MethodChannel _bgServiceChannel = MethodChannel('parknow/bg_service');
@@ -403,13 +405,15 @@ class SensorFusionEngine extends ChangeNotifier {
     final pendingInCar = snap['promptInCar'] == true;
     if (pendingInCar && !_inCarPromptDeliveredInUi) {
       _inCarPromptDeliveredInUi = true;
-      _bgServiceChannel.invokeMethod('syncConfigToNative', {'clearPromptInCar': true});
+      _bgServiceChannel.invokeMethod('syncConfigToNative', {
+      'manualReleaseConfirmed': true,'clearPromptInCar': true});
       onPromptAreYouInCar?.call();
     } else if (!pendingInCar) {
       _inCarPromptDeliveredInUi = false;
     }
 
     _isScheduledWindowPinActive = snap['isScheduledWindowPinActive'] == true;
+    _isScheduledWindowPinConfirmed = snap['isScheduledWindowPinConfirmed'] != false;
     final hasSchedActive = (snap['schedActiveReleaseId']?.toString() ?? '').isNotEmpty;
     final pendingRelease = snap['promptRelease'] == true && !hasSchedActive;
     if (pendingRelease && !_releasePromptDeliveredInUi) {
@@ -582,6 +586,8 @@ class SensorFusionEngine extends ChangeNotifier {
 
   Future<void> confirmManualRelease([int? customMinutes]) async {
     _manualReleaseConfirmed = true;
+    _isScheduledWindowPinActive = false;
+    _isScheduledWindowPinConfirmed = true;
     currentState = VehicleState.leavingSoon;
     final eta = customMinutes ?? estimatedMinutesToRelease;
     _bgServiceChannel.invokeMethod('syncConfigToNative', {

@@ -37,14 +37,17 @@ async function reverseGeocode(lat, lon) {
 
 function computeWait(spot) {
   if (!spot || spot.status === 'FREE') return { isFreeNow: true, rem: 0 };
-  if (spot.status === 'LEAVING_SOON' && spot.available_in_minutes == null) return { isFreeNow: false, rem: null };
-  const baseMin = Number(spot.available_in_minutes || 0);
-  let rem = baseMin;
-  if (spot.confirmed_at && baseMin > 0) {
-    const elapsed = Math.floor((Date.now() - new Date(spot.confirmed_at).getTime()) / 60000);
-    rem = Math.max(0, baseMin - elapsed);
+  if (spot.status === 'LEAVING_SOON' && (spot.available_in_minutes == null || Number(spot.available_in_minutes) <= 0)) {
+    return { isFreeNow: false, rem: null };
   }
-  return { isFreeNow: rem <= 0, rem: Math.max(0, rem) };
+  const baseMin = Math.max(1, Number(spot.available_in_minutes || 1));
+  let rem = baseMin;
+  const refTs = spot.updated_at || spot.confirmed_at;
+  if (refTs && baseMin > 0) {
+    const elapsed = Math.floor(Math.max(0, Date.now() - new Date(refTs).getTime()) / 60000);
+    rem = Math.max(1, baseMin - elapsed);
+  }
+  return { isFreeNow: false, rem };
 }
 
 module.exports = function registerParkingRoutes(app, { useSupabase, supabase, db, getSystemSettings }) {
@@ -88,6 +91,12 @@ module.exports = function registerParkingRoutes(app, { useSupabase, supabase, db
       }
 
       const settings = await getSystemSettings();
+      if (spot.status === 'LEAVING_SOON' && (spot.available_in_minutes == null || Number(spot.available_in_minutes) <= 0)) {
+        const msg = spot.confirmed_at
+          ? (settings.sched_pin_soon_msg || 'Il parcheggio sarà liberato a breve')
+          : (settings.sched_pin_unconfirmed_msg || 'Aggiornamento: rilascio parcheggio non confermato');
+        return res.status(409).json({ error: msg, notBookableYet: true });
+      }
       const fee = Number(settings.fee_search ?? settings.search_fee ?? 5);
       const foundUser = await findUser(userId);
       const user = foundUser ? foundUser.row : null;

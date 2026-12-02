@@ -67,7 +67,9 @@ const DEFAULT_SCHED_TEXTS = {
   sched_pre_notify_body: "Confermi che stai per liberare il parcheggio nella fascia {window_start}–{window_end}?",
   sched_pre_notify_btn_confirm: "Conferma",
   sched_pre_notify_btn_postpone: "Posticipa +{postpone_min}m",
-  sched_pre_notify_btn_cancel: "Annulla"
+  sched_pre_notify_btn_cancel: "Annulla",
+  sched_pin_unconfirmed_msg: "Aggiornamento: rilascio parcheggio non confermato",
+  sched_pin_soon_msg: "Il parcheggio sarà liberato a breve"
 };
 const activeScheduledReleases = new Map();
 const rewardedScheduledOccurrences = new Set();
@@ -88,7 +90,7 @@ function sanitizeNotificationTemplates(raw) {
   }
   const rawSched = (raw && typeof raw._sched_texts === 'object' && raw._sched_texts) ? raw._sched_texts : {};
   const cleanSched = { ...DEFAULT_SCHED_TEXTS };
-  const maxLens = { sched_pre_notify_timeout_mode: 24, label_sched_main: 36, label_sched_find_car: 42, label_sched_today: 48, label_sched_recurring: 48, sched_pre_notify_title: 40, sched_pre_notify_body: 180, sched_pre_notify_btn_confirm: 16, sched_pre_notify_btn_postpone: 32, sched_pre_notify_btn_cancel: 16 };
+  const maxLens = { sched_pre_notify_timeout_mode: 24, label_sched_main: 36, label_sched_find_car: 42, label_sched_today: 48, label_sched_recurring: 48, sched_pre_notify_title: 40, sched_pre_notify_body: 180, sched_pre_notify_btn_confirm: 16, sched_pre_notify_btn_postpone: 32, sched_pre_notify_btn_cancel: 16, sched_pin_unconfirmed_msg: 140, sched_pin_soon_msg: 140 };
   for (const [k, maxL] of Object.entries(maxLens)) {
     if (typeof rawSched[k] === 'string' && rawSched[k].trim()) cleanSched[k] = rawSched[k].trim().slice(0, maxL);
   }
@@ -273,9 +275,13 @@ app.get('/api/parking/nearby', async (req, res) => {
       if (r.status !== 'FREE' || !r.updated_at) return true;
       return Math.max(0, nowMs - parseUtcMs(r.updated_at)) < totalFreeWindowMs;
     });
+    const _spotTpl = await getNotificationTemplates();
+    const _schedTxt = (_spotTpl && _spotTpl._sched_texts) ? _spotTpl._sched_texts : DEFAULT_SCHED_TEXTS;
     const formatted = activeRows.map(r => ({
       id: r.id, userId: r.user_id, latitude: r.latitude, longitude: r.longitude,
       status: r.status,
+      windowConfirmed: r.status === 'LEAVING_SOON' ? (r.available_in_minutes != null || r.confirmed_at != null) : true,
+      pinBannerMsg: (r.status === 'LEAVING_SOON' && r.available_in_minutes == null) ? (r.confirmed_at != null ? _schedTxt.sched_pin_soon_msg : _schedTxt.sched_pin_unconfirmed_msg) : null,
       availableInMinutes: r.status === 'LEAVING_SOON' ? (r.available_in_minutes == null ? null : (r.updated_at ? Math.max(1, r.available_in_minutes - Math.floor(Math.max(0, nowMs - parseUtcMs(r.updated_at)) / 60000)) : r.available_in_minutes)) : r.available_in_minutes,
       elapsedFreeSec: r.status === 'FREE' && r.updated_at ? Math.max(0, Math.floor((nowMs - parseUtcMs(r.updated_at)) / 1000)) : 0,
       updatedAt: r.updated_at,
@@ -331,7 +337,8 @@ app.post('/api/parking/confirm-release', async (req, res) => {
     const settings = await getSystemSettings();
     const baseDelta = settings.release_delta_minutes || 5;
     const isSched = String(triggerSource || '').startsWith('SCHEDULED_');
-    const isWindowOpenOnly = (triggerSource === 'SCHEDULED_WINDOW_OPEN' || req.body.availableInMinutes === null);
+    const isUnconfirmedWindow = (triggerSource === 'SCHEDULED_WINDOW_UNCONFIRMED');
+    const isWindowOpenOnly = (triggerSource === 'SCHEDULED_WINDOW_OPEN' || isUnconfirmedWindow || req.body.availableInMinutes === null);
     const availableInMinutes = isWindowOpenOnly ? null : (Number(req.body.availableInMinutes) > 0 ? Math.round(Number(req.body.availableInMinutes)) : 2);
     const winRem = Number(windowRemainingMinutes) > 0 ? Math.ceil(Number(windowRemainingMinutes)) : (settings.fin_rilascio_min || 30);
     const deltaMinutes = isWindowOpenOnly ? Math.max(5, winRem + 2) : (isSched ? Math.max(baseDelta, availableInMinutes + 5) : baseDelta);
@@ -346,9 +353,21 @@ app.post('/api/parking/confirm-release', async (req, res) => {
     const now = new Date();
     const deadline = new Date(now.getTime() + deltaMinutes * 60 * 1000).toISOString();
     if (useSupabase) {
+      if (isWindowOpenOnly) {
+        const { data: curSpot } = await supabase.from('parking_spots')
+          .select('id, status, available_in_minutes, confirmed_at')
+          .eq('user_id', userId).in('status', ['OCCUPIED', 'LEAVING_SOON']).maybeSingle();
+        if (!curSpot) return res.status(404).json({ error: 'Nessuna auto parcheggiata' });
+        if (curSpot.status === 'LEAVING_SOON' && curSpot.available_in_minutes != null) {
+          return res.json({ success: true, status: 'LEAVING_SOON', keptDynamicEta: true });
+        }
+        if (isUnconfirmedWindow && curSpot.status === 'LEAVING_SOON' && curSpot.confirmed_at != null) {
+          return res.json({ success: true, status: 'LEAVING_SOON', keptConfirmedWindow: true });
+        }
+      }
       const { data, error } = await supabase.from('parking_spots').update({
         status: 'LEAVING_SOON', available_in_minutes: availableInMinutes,
-        confirmed_at: now.toISOString(), verification_deadline: deadline, updated_at: now.toISOString()
+        confirmed_at: isUnconfirmedWindow ? null : now.toISOString(), verification_deadline: deadline, updated_at: now.toISOString()
       }).eq('user_id', userId).in('status', ['OCCUPIED', 'LEAVING_SOON']).select();
       if (error) throw error;
       if (!data || data.length === 0) return res.status(404).json({ error: 'Nessuna auto parcheggiata' });

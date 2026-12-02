@@ -102,7 +102,8 @@ class _ScheduledReleaseFindCarButtonState extends State<ScheduledReleaseFindCarB
 
 class ScheduledReleaseScreen extends StatefulWidget {
   final ScheduledReleaseAdminConfig? initialConfig;
-  const ScheduledReleaseScreen({super.key, this.initialConfig});
+  final int initialTabIndex;
+  const ScheduledReleaseScreen({super.key, this.initialConfig, this.initialTabIndex = 0});
   @override
   State<ScheduledReleaseScreen> createState() => _ScheduledReleaseScreenState();
 }
@@ -117,7 +118,7 @@ class _ScheduledReleaseScreenState extends State<ScheduledReleaseScreen> with Si
   void initState() {
     super.initState();
     _cfg = widget.initialConfig ?? const ScheduledReleaseAdminConfig();
-    _tabCtrl = TabController(length: 2, vsync: this)..addListener(() { if (mounted) setState(() {}); });
+    _tabCtrl = TabController(length: 2, vsync: this, initialIndex: widget.initialTabIndex.clamp(0, 1))..addListener(() { if (mounted) setState(() {}); });
     _load();
   }
   @override

@@ -10,7 +10,7 @@ import 'package:latlong2/latlong.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'sensor_fusion_engine.dart';
 
-Widget buildMapSpotBadge(Color color, {int? mins, bool showP = false, String? customSymbol}) {
+Widget buildMapSpotBadge(Color color, {int? mins, bool showP = false, String? customSymbol, bool emptyBadge = false}) {
   return Container(
     decoration: BoxDecoration(
       color: color,
@@ -27,11 +27,13 @@ Widget buildMapSpotBadge(Color color, {int? mins, bool showP = false, String? cu
               const Text('min', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600, fontSize: 9, height: 1.0)),
             ],
           )
-        : customSymbol != null
-            ? Text(customSymbol, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w900, fontSize: 22, height: 1.0))
-            : showP
-                ? const Text('P', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w900, fontSize: 20, height: 1.0))
-                : const Icon(Icons.directions_car, color: Colors.white, size: 22),
+        : emptyBadge
+            ? const SizedBox.shrink()
+            : customSymbol != null
+                ? Text(customSymbol, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w900, fontSize: 22, height: 1.0))
+                : showP
+                    ? const Text('P', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w900, fontSize: 20, height: 1.0))
+                    : const Icon(Icons.directions_car, color: Colors.white, size: 22),
   );
 }
 
@@ -168,7 +170,50 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
     }
   }
 
+  void _showScheduledPinBanner(bool isConfirmedWindow, String? serverMsg) {
+    final String fallback = isConfirmedWindow
+        ? 'Il parcheggio sarà liberato a breve'
+        : 'Aggiornamento: rilascio parcheggio non confermato';
+    final String msg = (serverMsg != null && serverMsg.trim().isNotEmpty) ? serverMsg.trim() : fallback;
+    final IconData ic = isConfirmedWindow ? Icons.schedule_rounded : Icons.help_outline_rounded;
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        margin: const EdgeInsets.fromLTRB(16, 0, 16, 20),
+        backgroundColor: const Color(0xFF1E293B),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        duration: const Duration(seconds: 4),
+        content: Row(
+          children: [
+            Container(
+              width: 36,
+              height: 36,
+              decoration: BoxDecoration(color: Colors.orange.shade600, shape: BoxShape.circle),
+              alignment: Alignment.center,
+              child: Icon(ic, color: Colors.white, size: 20),
+            ),
+            const SizedBox(width: 12),
+            Expanded(child: Text(msg, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600, fontSize: 14))),
+          ],
+        ),
+      ),
+    );
+  }
+
   void _showConfirmDialog(String spotId) {
+    for (final raw in _spots) {
+      if (raw is Map<String, dynamic> && raw['id']?.toString() == spotId) {
+        if (raw['status'] == 'LEAVING_SOON') {
+          final int? rEta = (raw['availableInMinutes'] as num?)?.toInt();
+          if (rEta == null || rEta <= 0) {
+            _showScheduledPinBanner(raw['windowConfirmed'] != false, raw['pinBannerMsg']?.toString());
+            return;
+          }
+        }
+        break;
+      }
+    }
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -258,8 +303,15 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
       final int? rawEta = (spot['availableInMinutes'] as num?)?.toInt();
       final int? etaMin = (isLeaving && rawEta != null && rawEta > 0) ? rawEta : null;
       Widget spotBadge;
+      final bool winConfirmed = spot['windowConfirmed'] != false;
       if (isLeaving) {
-        spotBadge = buildMapSpotBadge(Colors.orange.shade600, mins: etaMin);
+        if (etaMin != null) {
+          spotBadge = buildMapSpotBadge(Colors.orange.shade600, mins: etaMin);
+        } else if (!winConfirmed) {
+          spotBadge = buildMapSpotBadge(Colors.orange.shade600, customSymbol: '?');
+        } else {
+          spotBadge = buildMapSpotBadge(Colors.orange.shade600, emptyBadge: true);
+        }
       } else {
         int elapsedSec = 0;
         final localDeltaSec = DateTime.now().difference(_spotsFetchedAt).inSeconds;
@@ -691,6 +743,152 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
     }
   }
 
+  bool _navMode = false;
+  static const MethodChannel _navChannel = MethodChannel('parknow/bg_service');
+
+  void _fitRouteOnMap() {
+    if (_carPos == null) return;
+    if (_userPos == null) { _mapController.move(_carPos!, 18.0); return; }
+    final dist = Geolocator.distanceBetween(_userPos!.latitude, _userPos!.longitude, _carPos!.latitude, _carPos!.longitude);
+    final mid = LatLng((_userPos!.latitude + _carPos!.latitude) / 2.0, (_userPos!.longitude + _carPos!.longitude) / 2.0);
+    final double zoom = dist < 120 ? 18.0 : (dist < 300 ? 17.0 : (dist < 700 ? 16.0 : (dist < 1500 ? 15.0 : 14.0)));
+    _mapController.move(mid, zoom);
+  }
+
+  Future<void> _launchExternalNav(String app) async {
+    if (_carPos == null) return;
+    try {
+      await _navChannel.invokeMethod('openExternalNavigation', {
+        'lat': _carPos!.latitude, 'lon': _carPos!.longitude, 'app': app,
+      });
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Impossibile aprire il navigatore esterno')));
+      }
+    }
+  }
+
+  void _openNavigationSheet(BuildContext context) {
+    if (_carPos == null) return;
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(child: Container(width: 40, height: 4, margin: const EdgeInsets.only(bottom: 16), decoration: BoxDecoration(color: Colors.grey.shade300, borderRadius: BorderRadius.circular(2)))),
+              const Text('Naviga al posto auto', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Color(0xFF0F172A))),
+              const SizedBox(height: 4),
+              Text('Scegli se seguire il percorso in mappa o aprire un navigatore', style: TextStyle(fontSize: 13, color: Colors.grey.shade600)),
+              const SizedBox(height: 16),
+              _buildMeterActionTile(
+                icon: Icons.route_rounded, iconColor: Colors.blue.shade700, bgColor: Colors.blue.shade50,
+                title: _navMode ? 'Disattiva percorso in-app' : 'Percorso in-app',
+                subtitle: _navMode ? 'Chiudi la linea blu sulla mappa ParkNow!' : 'Mostra linea blu, distanza e minuti a piedi qui',
+                onTap: () { Navigator.pop(ctx); setState(() => _navMode = !_navMode); if (_navMode) { _fitRouteOnMap(); } else { _mapController.move(_carPos!, 17.5); } },
+              ),
+              const SizedBox(height: 10),
+              _buildMeterActionTile(
+                icon: Icons.map_rounded, iconColor: Colors.green.shade700, bgColor: Colors.green.shade50,
+                title: 'Google Maps (a piedi)', subtitle: 'Avvia la guida pedonale verso la tua auto',
+                onTap: () { Navigator.pop(ctx); _launchExternalNav('gmaps'); },
+              ),
+              const SizedBox(height: 10),
+              _buildMeterActionTile(
+                icon: Icons.near_me_rounded, iconColor: Colors.cyan.shade800, bgColor: Colors.cyan.shade50,
+                title: 'Waze / Altro navigatore', subtitle: 'Apri su Waze o scegli un navigatore installato',
+                onTap: () { Navigator.pop(ctx); _launchExternalNav('waze'); },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _openParkingMeterSheet(BuildContext context, bool showMins, bool isWindowPin, bool isWindowConfirmed) {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(child: Container(width: 40, height: 4, margin: const EdgeInsets.only(bottom: 16), decoration: BoxDecoration(color: Colors.grey.shade300, borderRadius: BorderRadius.circular(2)))),
+              const Text('Gestione parcheggio', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Color(0xFF0F172A))),
+              const SizedBox(height: 4),
+              Text(
+                showMins ? 'Rilascio in corso con ETA dinamico attivo' : (isWindowPin ? (isWindowConfirmed ? 'Finestra di rilascio confermata attiva' : 'Finestra programmata attiva (in attesa di conferma/uscita)') : 'Scegli come gestire il rilascio del tuo stallo'),
+                style: TextStyle(fontSize: 13, color: Colors.grey.shade600),
+              ),
+              const SizedBox(height: 16),
+              _buildMeterActionTile(
+                icon: Icons.directions_car_filled_rounded, iconColor: showMins ? Colors.orange.shade800 : Colors.deepOrange.shade600, bgColor: Colors.orange.shade50,
+                title: showMins ? 'Rilascio già attivo' : 'Libera parcheggio ora',
+                subtitle: showMins ? 'Lo stallo è già segnalato con ETA dinamico sulla mappa' : 'Segnala subito che stai per lasciare lo stallo',
+                enabled: !showMins,
+                onTap: () async { Navigator.pop(ctx); await widget.sensorEngine.confirmManualReleaseIntent(); },
+              ),
+              const SizedBox(height: 10),
+              _buildMeterActionTile(
+                icon: Icons.schedule_rounded, iconColor: Colors.indigo.shade700, bgColor: Colors.indigo.shade50,
+                title: 'Programma rilascio oggi', subtitle: 'Imposta un orario di partenza valido per oggi',
+                onTap: () { Navigator.pop(ctx); Navigator.push(context, MaterialPageRoute(builder: (_) => const ScheduledReleaseScreen(initialTabIndex: 0))); },
+              ),
+              const SizedBox(height: 10),
+              _buildMeterActionTile(
+                icon: Icons.event_repeat_rounded, iconColor: Colors.teal.shade700, bgColor: Colors.teal.shade50,
+                title: 'Programmazione rilascio ricorrente', subtitle: 'Configura giorni e orari abituali della settimana',
+                onTap: () { Navigator.pop(ctx); Navigator.push(context, MaterialPageRoute(builder: (_) => const ScheduledReleaseScreen(initialTabIndex: 1))); },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMeterActionTile({required IconData icon, required Color iconColor, required Color bgColor, required String title, required String subtitle, bool enabled = true, required VoidCallback onTap}) {
+    return Material(
+      color: enabled ? const Color(0xFFF8FAFC) : Colors.grey.shade100,
+      borderRadius: BorderRadius.circular(14),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: enabled ? onTap : null,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          decoration: BoxDecoration(borderRadius: BorderRadius.circular(14), border: Border.all(color: Colors.grey.shade200)),
+          child: Row(
+            children: [
+              Container(width: 44, height: 44, decoration: BoxDecoration(color: bgColor, borderRadius: BorderRadius.circular(12)), child: Icon(icon, color: iconColor, size: 24)),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(title, style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: enabled ? const Color(0xFF0F172A) : Colors.grey.shade600)),
+                    const SizedBox(height: 2),
+                    Text(subtitle, style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
+                  ],
+                ),
+              ),
+              Icon(Icons.chevron_right_rounded, color: enabled ? Colors.grey.shade500 : Colors.grey.shade300),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   void dispose() {
     _findCarPosSub?.cancel();
@@ -704,6 +902,21 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
         ? Geolocator.distanceBetween(_userPos!.latitude, _userPos!.longitude, _carPos!.latitude, _carPos!.longitude)
         : widget.sensorEngine.distanceFromCarMeters;
     final bool showMins = widget.sensorEngine.isManualReleaseConfirmed;
+    final bool isWindowPin = widget.sensorEngine.isScheduledWindowPinActive;
+    final bool isWindowConfirmed = widget.sensorEngine.isScheduledWindowPinConfirmed;
+    final int? walkMin = distMeters != null ? (distMeters / 75.0).ceil().clamp(1, 99) : null;
+
+    Widget carPinBadge;
+    if (showMins) {
+      carPinBadge = buildMapSpotBadge(Colors.orange.shade600, mins: widget.sensorEngine.estimatedMinutesToRelease);
+    } else if (isWindowPin && !isWindowConfirmed) {
+      carPinBadge = buildMapSpotBadge(Colors.orange.shade600, customSymbol: '?');
+    } else if (isWindowPin) {
+      carPinBadge = buildMapSpotBadge(Colors.orange.shade600, emptyBadge: true);
+    } else {
+      carPinBadge = buildMapSpotBadge(Colors.indigo);
+    }
+
     return Scaffold(
       appBar: AppBar(title: const Text('Trova la mia auto'), backgroundColor: Colors.indigo.shade800, foregroundColor: Colors.white),
       body: _loadingRemote
@@ -717,30 +930,125 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
                       options: MapOptions(initialCenter: _carPos!, initialZoom: 17.5),
                       children: [
                         TileLayer(urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', userAgentPackageName: 'com.example.parkadvisor_app'),
+                        if (_navMode && _userPos != null)
+                          PolylineLayer(polylines: [Polyline(points: [_userPos!, _carPos!], color: Colors.blue.shade600, strokeWidth: 4.5)]),
                         MarkerLayer(markers: [
                           if (_userPos != null) Marker(point: _userPos!, width: 36, height: 36, child: const Icon(Icons.my_location, color: Colors.blue, size: 26)),
-                          Marker(point: _carPos!, width: 48, height: 48, child: buildMapSpotBadge((showMins || widget.sensorEngine.isScheduledWindowPinActive) ? Colors.orange : Colors.indigo, mins: showMins ? widget.sensorEngine.estimatedMinutesToRelease : null)),
+                          Marker(point: _carPos!, width: 48, height: 48, child: carPinBadge),
                         ]),
                       ],
                     ),
                     Positioned(
-                      left: 14, right: 14, bottom: MediaQuery.of(context).padding.bottom + 14,
-                      child: Card(
-                        child: Padding(
-                          padding: const EdgeInsets.all(14),
-                          child: Column(
+                      top: 12, left: 14, right: 14,
+                      child: Center(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                          decoration: BoxDecoration(color: _navMode ? Colors.blue.shade700 : Colors.white.withOpacity(0.95), borderRadius: BorderRadius.circular(24), boxShadow: const [BoxShadow(color: Colors.black12, blurRadius: 8, offset: Offset(0, 2))]),
+                          child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              Text(distMeters != null ? 'Distanza dall\'auto: ${distMeters.round()} metri' : 'Posizione auto registrata', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
-                              const SizedBox(height: 10),
-                              Row(children: [
-                                Expanded(child: OutlinedButton.icon(icon: const Icon(Icons.center_focus_strong, size: 18), label: const Text('Centra auto'), onPressed: () => _mapController.move(_carPos!, 18.0))),
+                              Icon(_navMode ? Icons.directions_walk_rounded : Icons.directions_car_rounded, size: 18, color: _navMode ? Colors.white : Colors.indigo.shade700),
+                              const SizedBox(width: 8),
+                              Text(
+                                distMeters != null ? (_navMode ? "Verso l'auto: ${distMeters.round()} m (~$walkMin min)" : "Distanza dall'auto: ${distMeters.round()} m") : 'Posizione auto registrata',
+                                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5, color: _navMode ? Colors.white : const Color(0xFF0F172A)),
+                              ),
+                              if (_navMode) ...[
+                                const SizedBox(width: 10),
+                                GestureDetector(onTap: () => _launchExternalNav('gmaps'), child: const Icon(Icons.open_in_new_rounded, size: 18, color: Colors.white)),
                                 const SizedBox(width: 8),
-                                Expanded(child: ElevatedButton.icon(style: ElevatedButton.styleFrom(backgroundColor: Colors.orange.shade800, foregroundColor: Colors.white), icon: const Icon(Icons.timer, size: 18), label: Text(showMins ? 'In rilascio' : 'Libera stallo'), onPressed: showMins ? null : () async => await widget.sensorEngine.confirmManualReleaseIntent())),
-                              ]),
-                              const SizedBox(height: 8),
-                              const ScheduledReleaseFindCarButton(),
+                                GestureDetector(onTap: () => setState(() => _navMode = false), child: const Icon(Icons.close_rounded, size: 18, color: Colors.white)),
+                              ],
                             ],
+                          ),
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      left: 16, right: 16, bottom: MediaQuery.of(context).padding.bottom + 16,
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 320),
+                          child: Container(
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(color: Colors.white.withOpacity(0.97), borderRadius: BorderRadius.circular(22), border: Border.all(color: Colors.grey.shade200), boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 14, offset: Offset(0, 4))]),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      SizedBox(
+                                        width: double.infinity, height: 46,
+                                        child: Tooltip(
+                                          message: 'Naviga al posto auto',
+                                          child: Material(
+                                            color: _navMode ? Colors.blue.shade600 : const Color(0xFFE0ECFF),
+                                            borderRadius: BorderRadius.circular(12),
+                                            child: InkWell(
+                                              borderRadius: BorderRadius.circular(12),
+                                              onTap: () => _openNavigationSheet(context),
+                                              child: Container(
+                                                decoration: BoxDecoration(borderRadius: BorderRadius.circular(12), border: Border.all(color: _navMode ? Colors.blue.shade700 : Colors.blue.shade200)),
+                                                child: Icon(Icons.navigation_rounded, color: _navMode ? Colors.white : Colors.blue.shade700, size: 26),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(height: 10),
+                                      SizedBox(
+                                        width: double.infinity, height: 46,
+                                        child: Tooltip(
+                                          message: 'Centra auto',
+                                          child: Material(
+                                            color: const Color(0xFFE8EEF7),
+                                            borderRadius: BorderRadius.circular(12),
+                                            child: InkWell(
+                                              borderRadius: BorderRadius.circular(12),
+                                              onTap: () { if (_navMode) setState(() => _navMode = false); _mapController.move(_carPos!, 18.0); },
+                                              child: Container(
+                                                decoration: BoxDecoration(borderRadius: BorderRadius.circular(12), border: Border.all(color: Colors.blueGrey.shade200)),
+                                                child: const Icon(Icons.my_location_rounded, color: Color(0xFF0F172A), size: 24),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 14),
+                                SizedBox(
+                                  width: 102, height: 102,
+                                  child: Tooltip(
+                                    message: 'Gestione rilascio parcheggio',
+                                    child: Material(
+                                      color: (showMins || isWindowPin) ? Colors.orange.shade50 : Colors.white,
+                                      borderRadius: BorderRadius.circular(18),
+                                      child: InkWell(
+                                        borderRadius: BorderRadius.circular(18),
+                                        onTap: () => _openParkingMeterSheet(context, showMins, isWindowPin, isWindowConfirmed),
+                                        child: Stack(
+                                          children: [
+                                            Container(
+                                              decoration: BoxDecoration(borderRadius: BorderRadius.circular(18), border: Border.all(color: (showMins || isWindowPin) ? Colors.orange.shade600 : const Color(0xFF1E293B), width: 2)),
+                                              alignment: Alignment.center,
+                                              child: _ParkingMeterIcon(size: 68, color: (showMins || isWindowPin) ? Colors.orange.shade800 : const Color(0xFF0F172A)),
+                                            ),
+                                            if (showMins || isWindowPin)
+                                              Positioned(
+                                                top: 8, right: 8,
+                                                child: Container(width: 11, height: 11, decoration: BoxDecoration(color: Colors.orange.shade700, shape: BoxShape.circle, border: Border.all(color: Colors.white, width: 1.5))),
+                                              ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -749,4 +1057,41 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
                 ),
     );
   }
+}
+
+class _ParkingMeterIcon extends StatelessWidget {
+  final double size;
+  final Color color;
+  const _ParkingMeterIcon({this.size = 64, this.color = const Color(0xFF0F172A)});
+  @override
+  Widget build(BuildContext context) => CustomPaint(size: Size.square(size), painter: _ParkingMeterPainter(color));
+}
+
+class _ParkingMeterPainter extends CustomPainter {
+  final Color color;
+  const _ParkingMeterPainter(this.color);
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width, h = size.height;
+    final fill = Paint()..color = color..style = PaintingStyle.fill;
+    final body = Path()
+      ..moveTo(w * 0.22, h * 0.14)..quadraticBezierTo(w * 0.50, h * 0.06, w * 0.78, h * 0.14)
+      ..quadraticBezierTo(w * 0.86, h * 0.17, w * 0.85, h * 0.28)..lineTo(w * 0.76, h * 0.68)
+      ..quadraticBezierTo(w * 0.74, h * 0.76, w * 0.64, h * 0.76)..lineTo(w * 0.36, h * 0.76)
+      ..quadraticBezierTo(w * 0.26, h * 0.76, w * 0.24, h * 0.68)..lineTo(w * 0.15, h * 0.28)
+      ..quadraticBezierTo(w * 0.14, h * 0.17, w * 0.22, h * 0.14)..close();
+    canvas.drawPath(body, fill);
+    canvas.drawRRect(RRect.fromRectAndRadius(Rect.fromLTWH(w * 0.43, h * 0.78, w * 0.14, h * 0.16), Radius.circular(w * 0.04)), fill);
+    final dial = Path()
+      ..moveTo(w * 0.25, h * 0.34)..quadraticBezierTo(w * 0.50, h * 0.20, w * 0.75, h * 0.34)
+      ..lineTo(w * 0.70, h * 0.47)..quadraticBezierTo(w * 0.50, h * 0.37, w * 0.30, h * 0.47)..close();
+    canvas.drawPath(dial, Paint()..color = Colors.white..style = PaintingStyle.fill);
+    final tick = Paint()..color = color..strokeWidth = w * 0.032..strokeCap = StrokeCap.round;
+    canvas.drawLine(Offset(w * 0.36, h * 0.34), Offset(w * 0.38, h * 0.40), tick);
+    canvas.drawLine(Offset(w * 0.64, h * 0.34), Offset(w * 0.62, h * 0.40), tick);
+    canvas.drawLine(Offset(w * 0.50, h * 0.30), Offset(w * 0.50, h * 0.40), tick);
+    canvas.drawLine(Offset(w * 0.56, h * 0.60), Offset(w * 0.68, h * 0.60), Paint()..color = Colors.white..strokeWidth = w * 0.042..strokeCap = StrokeCap.round);
+  }
+  @override
+  bool shouldRepaint(covariant _ParkingMeterPainter oldDelegate) => oldDelegate.color != color;
 }

@@ -31,7 +31,8 @@ object ScheduledReleaseEngine {
         val occurrenceKey: String,
         val ruleId: String,
         val ruleType: String,
-        val effectiveEndEpochMs: Long
+        val effectiveEndEpochMs: Long,
+        val isConfirmed: Boolean = true
     )
 
     private val FIXED_HOLIDAYS = setOf(
@@ -219,14 +220,19 @@ object ScheduledReleaseEngine {
                 if (timeoutMode == "SKIP_TODAY") {
                     st = "SKIPPED_TODAY"; o.put("state", st); cancelPreNotification(ctx)
                 } else {
-                    st = "WINDOW_ACTIVE"; o.put("state", st)
+                    st = "WINDOW_UNCONFIRMED"; o.put("state", st)
                 }
             }
 
             if (st == "PENDING" || st == "POSTPONED") {
                 if (preMs > nowMs && preMs < nextAlarmMs) nextAlarmMs = preMs
                 if (sMs > nowMs && sMs < nextAlarmMs) nextAlarmMs = sMs
-            } else if (st == "PRE_NOTIFIED" || st == "CONFIRMED" || st == "WINDOW_ACTIVE") {
+            } else if (st == "PRE_NOTIFIED" || st == "CONFIRMED" || st == "WINDOW_ACTIVE" || st == "WINDOW_UNCONFIRMED") {
+                if (st == "CONFIRMED" && nowMs in sMs..eMs) {
+                    st = "WINDOW_ACTIVE"; o.put("state", st); cancelPreNotification(ctx)
+                } else if (nowMs > eMs) {
+                    st = "EXPIRED_NO_DEPARTURE"; o.put("state", st); cancelPreNotification(ctx)
+                }
                 if (sMs > nowMs && sMs < nextAlarmMs) nextAlarmMs = sMs
                 if (eMs > nowMs && eMs < nextAlarmMs) nextAlarmMs = eMs
             }
@@ -318,6 +324,65 @@ object ScheduledReleaseEngine {
     }
 
     @Synchronized
+    @Synchronized
+    fun getActiveWindowOccurrence(ctx: Context, prefs: SharedPreferences): ConsumedHit? {
+        val raw = prefs.getString(STORE_KEY, null) ?: return null
+        val root = try { JSONObject(raw) } catch (_: Exception) { return null }
+        val arr = root.optJSONArray("dailyOccurrences") ?: return null
+        val nowMs = System.currentTimeMillis()
+        var mutated = false
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val st = o.optString("state")
+            val sMs = o.optLong("effectiveStartEpochMs")
+            val eMs = o.optLong("effectiveEndEpochMs")
+            if ((st == "WINDOW_ACTIVE" || st == "CONFIRMED" || st == "WINDOW_UNCONFIRMED") && nowMs in sMs..eMs) {
+                val confirmed = (st == "WINDOW_ACTIVE" || st == "CONFIRMED" || o.optLong("confirmedAtEpochMs", 0L) > 0L)
+                if (st == "CONFIRMED") {
+                    o.put("state", "WINDOW_ACTIVE")
+                    mutated = true
+                }
+                if (mutated) {
+                    root.put("updatedAtEpochMs", nowMs)
+                    prefs.edit().putString(STORE_KEY, root.toString()).apply()
+                }
+                return ConsumedHit(
+                    occurrenceKey = o.optString("occurrenceKey"),
+                    ruleId = o.optString("ruleId"),
+                    ruleType = o.optString("ruleType", "RECURRING"),
+                    effectiveEndEpochMs = eMs,
+                    isConfirmed = confirmed
+                )
+            }
+        }
+        return null
+    }
+
+    @Synchronized
+    fun consumeActiveWindowForManualRelease(ctx: Context, prefs: SharedPreferences) {
+        val raw = prefs.getString(STORE_KEY, null) ?: return
+        val root = try { JSONObject(raw) } catch (_: Exception) { return }
+        val arr = root.optJSONArray("dailyOccurrences") ?: return
+        val nowMs = System.currentTimeMillis()
+        var changed = false
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val st = o.optString("state")
+            val sMs = o.optLong("effectiveStartEpochMs")
+            val eMs = o.optLong("effectiveEndEpochMs")
+            if ((st == "WINDOW_ACTIVE" || st == "WINDOW_UNCONFIRMED" || st == "CONFIRMED" || st == "PRE_NOTIFIED") && nowMs in (sMs - 15 * 60_000L)..eMs) {
+                o.put("state", "CONSUMED")
+                o.put("consumedAtEpochMs", nowMs)
+                changed = true
+            }
+        }
+        if (changed) {
+            root.put("updatedAtEpochMs", nowMs)
+            prefs.edit().putString(STORE_KEY, root.toString()).apply()
+            cancelPreNotification(ctx)
+        }
+    }
+
     fun handleReceiverIntent(ctx: Context, intent: Intent) {
         val prefs = FixedWifiMonitorService.getPrefs(ctx)
         val act = intent.action ?: return
@@ -338,7 +403,9 @@ object ScheduledReleaseEngine {
             if (o.optString("occurrenceKey") != occKey) continue
             when (act) {
                 ACTION_CONFIRM -> {
-                    o.put("state", "CONFIRMED")
+                    val sMs = o.optLong("effectiveStartEpochMs")
+                    val eMs = o.optLong("effectiveEndEpochMs")
+                    o.put("state", if (nowMs in sMs..eMs) "WINDOW_ACTIVE" else "CONFIRMED")
                     o.put("confirmedAtEpochMs", nowMs)
                     cancelPreNotification(ctx)
                 }
