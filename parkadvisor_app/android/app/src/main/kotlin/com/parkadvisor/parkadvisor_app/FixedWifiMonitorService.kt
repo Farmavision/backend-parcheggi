@@ -1220,6 +1220,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun triggerScheduledWindowOpenServer(hit: ScheduledReleaseEngine.ConsumedHit, windowRemMin: Int) {
+        val uid = resolveActiveUserId()
         val src = if (hit.isConfirmed) "SCHEDULED_WINDOW_OPEN" else "SCHEDULED_WINDOW_UNCONFIRMED"
         val suffix = if (hit.isConfirmed) "open_conf" else "open_unconf"
         val body = JSONObject().apply {

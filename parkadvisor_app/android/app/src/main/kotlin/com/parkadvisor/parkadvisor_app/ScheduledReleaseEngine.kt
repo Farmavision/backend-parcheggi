@@ -324,7 +324,6 @@ object ScheduledReleaseEngine {
     }
 
     @Synchronized
-    @Synchronized
     fun getActiveWindowOccurrence(ctx: Context, prefs: SharedPreferences): ConsumedHit? {
         reconcileAndSchedule(ctx, prefs)
         val raw = prefs.getString(STORE_KEY, null) ?: return null
@@ -398,6 +397,7 @@ object ScheduledReleaseEngine {
         }
     }
 
+    @Synchronized
     fun handleReceiverIntent(ctx: Context, intent: Intent) {
         val prefs = FixedWifiMonitorService.getPrefs(ctx)
         val act = intent.action ?: return
