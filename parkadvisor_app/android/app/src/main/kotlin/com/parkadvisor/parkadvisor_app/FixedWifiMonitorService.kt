@@ -482,6 +482,13 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
         syncNativeGeofenceWithActiveParking()
         evaluateConnectedWifiState()
+        handler.post {
+            ScheduledReleaseEngine.reconcileAndSchedule(this, prefs)
+            syncScheduledWindowEmptyPin()
+            if (hasActiveParking() && !isLeavingSoonActive && ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs)) {
+                updateGeofenceApproachMonitor(triggerImmediateCheck = true)
+            }
+        }
         if (intent?.action == ACTION_GEOFENCE_TRANSITION) {
             handler.post { handleGeofenceEnterEvent(intent) }
         }
@@ -501,6 +508,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         stepStoppedRunnable?.let { handler.removeCallbacks(it) }
         anchoredStepResetRunnable?.let { handler.removeCallbacks(it) }
         geofenceWatchdogRunnable?.let { handler.removeCallbacks(it) }
+        schedWindowExpiryRunnable?.let { handler.removeCallbacks(it) }
+        schedRollbackWatchdogRunnable?.let { handler.removeCallbacks(it) }
         homeRearmRunnable?.let { handler.removeCallbacks(it) }
         stopDepartureCountdown(clearNotif = false)
         stopAlarmRingtone()
@@ -1136,30 +1145,39 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
     }
 
-    private fun getFreshDistanceFromCarMeters(maxAgeSec: Long = 25L): Double? {
-        val loc = lastApproachLocation ?: return null
+    private fun getFreshDistanceFromCarMeters(maxAgeSec: Long = 30L): Float? {
+        val loc = lastKnownUserLocation ?: return null
         if (!isLocationFresh(loc, maxAgeSec) || loc.accuracy > 65f) return null
         val coords = getParkedLatLon() ?: return null
         return distanceMetersBetween(loc.latitude, loc.longitude, coords.first, coords.second)
     }
 
+    private fun clearScheduledStageOneState() {
+        schedWindowExpiryRunnable?.let { handler.removeCallbacks(it) }
+        schedWindowExpiryRunnable = null
+        isScheduledWindowPinActive = false
+        isScheduledWindowPinConfirmed = true
+        schedWindowActiveOccKey = ""
+        schedHomeExitReadyForMacro = false
+    }
+
     private fun syncScheduledWindowEmptyPin() {
         if (!hasActiveParking()) {
-            isScheduledWindowPinActive = false
-            isScheduledWindowPinConfirmed = true
-            schedWindowActiveOccKey = ""
-            schedHomeExitReadyForMacro = false
+            if (isScheduledWindowPinActive) {
+                ScheduledReleaseEngine.consumeActiveWindowForManualRelease(this, prefs)
+            }
+            clearScheduledStageOneState()
             return
         }
         if (isLeavingSoonActive) return
         val winHit = ScheduledReleaseEngine.getActiveWindowOccurrence(this, prefs)
         if (winHit != null) {
-            if (schedHomeExitReadyForMacro && !isOnFixedWifi() && userActivityState == STATE_MOVING) {
-                val freshD = getFreshDistanceFromCarMeters(25L)
+            if (schedHomeExitReadyForMacro && !isOnFixedWifi()) {
+                val freshD = getFreshDistanceFromCarMeters(30L)
                 if (freshD != null && freshD <= ScheduledReleaseEngine.getMacroRadiusM(prefs)) {
                     val consumed = ScheduledReleaseEngine.tryConsumeEligibleOccurrence(this, prefs)
                     if (consumed != null) {
-                        handleScheduledAutoConfirmRelease(consumed, "SCHEDULED_HOME_EXIT")
+                        handleScheduledAutoConfirmRelease(consumed, "SCHEDULED_HOME_EXIT", freshD)
                         return
                     }
                 }
@@ -1190,12 +1208,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 handler.postDelayed(expRun, delayMs)
             }
         } else if (isScheduledWindowPinActive) {
-            schedWindowExpiryRunnable?.let { handler.removeCallbacks(it) }
-            schedWindowExpiryRunnable = null
-            isScheduledWindowPinActive = false
-            isScheduledWindowPinConfirmed = true
-            schedWindowActiveOccKey = ""
-            schedHomeExitReadyForMacro = false
+            clearScheduledStageOneState()
             promptShownForCurrentSession = false
             prefs.edit()
                 .remove(ScheduledReleaseEngine.ACTIVE_REL_ID_KEY)
@@ -1207,7 +1220,6 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun triggerScheduledWindowOpenServer(hit: ScheduledReleaseEngine.ConsumedHit, windowRemMin: Int) {
-        val uid = resolveActiveUserId()
         val src = if (hit.isConfirmed) "SCHEDULED_WINDOW_OPEN" else "SCHEDULED_WINDOW_UNCONFIRMED"
         val suffix = if (hit.isConfirmed) "open_conf" else "open_unconf"
         val body = JSONObject().apply {
@@ -1218,7 +1230,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             put("ruleId", hit.ruleId)
             put("ruleType", hit.ruleType)
             put("occurrenceKey", hit.occurrenceKey)
-            put("idempotencyKey", "${uid}_${hit.occurrenceKey}_$suffix")
+            put("idempotencyKey", "${hit.occurrenceKey}_$suffix")
         }.toString()
         Thread {
             val delays = longArrayOf(0L, 2_500L, 4_500L)
@@ -1276,7 +1288,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         handler.postDelayed(r, 5_000L)
     }
 
-    private fun handleScheduledAutoConfirmRelease(hit: ScheduledReleaseEngine.ConsumedHit, source: String) {
+    private fun handleScheduledAutoConfirmRelease(hit: ScheduledReleaseEngine.ConsumedHit, source: String, verifiedDistMeters: Float? = null) {
+        clearScheduledStageOneState()
+        resetBetaApproachState()
         prefs.edit().putBoolean("prompt_release", false).apply()
         cancelPromptNotification()
         cancelGracePeriodRearm()
@@ -1292,7 +1306,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         pendingHomeExitFirstFixCheck = false
         pendingGraceInitialInsideCheck = false
         awaitingGeofenceExitBeforeTrigger2 = false
-        val initEta = computeEtaMinutes(lastDistanceFromCarMeters)
+        val distForEta = verifiedDistMeters ?: getFreshDistanceFromCarMeters(30L) ?: lastDistanceFromCarMeters
+        val initEta = computeEtaMinutes(distForEta)
         lastSentEtaMinutes = initEta
         triggerServerRelease(initEta, source, hit.ruleId, hit.ruleType, hit.occurrenceKey)
         startSchedRollbackWatchdog()
@@ -1321,11 +1336,28 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     private fun triggerHomeExitReleasePrompt() {
         if (isOnFixedWifi() || !hasActiveParking() || isLeavingSoonActive) return
-        val schedHit = ScheduledReleaseEngine.tryConsumeEligibleOccurrence(this, prefs)
-        if (schedHit != null) {
-            handleScheduledAutoConfirmRelease(schedHit, "SCHEDULED_HOME_EXIT")
-            return
+        if (ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs)) {
+            val macroR = ScheduledReleaseEngine.getMacroRadiusM(prefs)
+            val freshDist = getFreshDistanceFromCarMeters(30L)
+            if (freshDist != null) {
+                if (freshDist <= macroR) {
+                    val schedHit = ScheduledReleaseEngine.tryConsumeEligibleOccurrence(this, prefs)
+                    if (schedHit != null) {
+                        handleScheduledAutoConfirmRelease(schedHit, "SCHEDULED_HOME_EXIT", freshDist)
+                        return
+                    }
+                } else if (isScheduledWindowPinActive) {
+                    return
+                }
+            } else {
+                schedHomeExitReadyForMacro = true
+                homeExitPromptShownForSession = true
+                applyApproachLocationRequest(2)
+                updateGeofenceApproachMonitor(triggerImmediateCheck = true)
+                return
+            }
         }
+        if (isScheduledWindowPinActive) return
         homeExitPromptShownForSession = true
         lastHomeExitPromptMs = System.currentTimeMillis()
         val d = lastDistanceFromCarMeters
@@ -2139,9 +2171,24 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     private fun evaluateScheduledMacroGeofence(loc: Location) {
         if (!isLeavingSoonActive && isScheduledLeavingSoon) isScheduledLeavingSoon = false
+        if (isOnFixedWifi()) schedHomeExitReadyForMacro = false
         val coords = getParkedLatLon() ?: return
         val dist = distanceMetersBetween(loc.latitude, loc.longitude, coords.first, coords.second)
         val schedMacroR = ScheduledReleaseEngine.getMacroRadiusM(prefs)
+        if (!isLeavingSoonActive && !isOnFixedWifi() && hasActiveParking() && schedHomeExitReadyForMacro) {
+            if (isLocationFresh(loc, 25L) && loc.accuracy <= 65f) {
+                if (dist <= schedMacroR) {
+                    schedHomeExitReadyForMacro = false
+                    val hit = ScheduledReleaseEngine.tryConsumeEligibleOccurrence(this, prefs)
+                    if (hit != null) {
+                        handleScheduledAutoConfirmRelease(hit, "SCHEDULED_HOME_EXIT", dist)
+                        return
+                    }
+                } else if (dist > schedMacroR + 80f) {
+                    schedHomeExitReadyForMacro = false
+                }
+            }
+        }
         if (!isLeavingSoonActive && !isOnFixedWifi() && hasActiveParking() && userActivityState == STATE_MOVING &&
             dist <= schedMacroR && ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs)) {
             applyApproachLocationRequest(2)
@@ -2158,7 +2205,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 if (schedMacroStreak >= 2 && ((schedMacroStartDist - dist) >= 10f || dist <= 60f)) {
                     val hit = ScheduledReleaseEngine.tryConsumeEligibleOccurrence(this, prefs)
                     if (hit != null) {
-                        handleScheduledAutoConfirmRelease(hit, "SCHEDULED_MACRO_GEOFENCE")
+                        handleScheduledAutoConfirmRelease(hit, "SCHEDULED_MACRO_GEOFENCE", dist)
                         return
                     }
                 }
@@ -2276,7 +2323,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             !inHomeExitAntiOverlap &&
             !awaitingGeofenceExitBeforeTrigger2
         if (!isLeavingSoonActive && isBetaAutoLeavingSoon) isBetaAutoLeavingSoon = false
-        if (!isOnFixedWifi() && canFireGeofenceTrigger && recentMove && dist <= r) {
+        val schedPriorityActive = isScheduledWindowPinActive || ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs)
+        if (!isOnFixedWifi() && !schedPriorityActive && canFireGeofenceTrigger && recentMove && dist <= r) {
             if (isBetaTester()) {
                 // [BETA_GEOFENCE_V1] Precision Gate (3 fix consecutivi <= 20m) + convergenza (>= 12m) o prossimita (<= 50m)
                 if (userActivityState == STATE_MOVING) applyApproachLocationRequest(2)
@@ -3448,7 +3496,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun triggerReleaseConfirmationPrompt() {
-        if (isOnFixedWifi() || isLeavingSoonActive) return
+        if (isOnFixedWifi() || isLeavingSoonActive || isScheduledWindowPinActive || ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs)) return
         if (isBetaTester()) {
             // [BETA_GEOFENCE_V1] I Beta Tester usano il Precision Gate GPS in evaluateDistanceToParkedCar
             if (userActivityState == STATE_MOVING) applyApproachLocationRequest(2)

@@ -326,6 +326,7 @@ object ScheduledReleaseEngine {
     @Synchronized
     @Synchronized
     fun getActiveWindowOccurrence(ctx: Context, prefs: SharedPreferences): ConsumedHit? {
+        reconcileAndSchedule(ctx, prefs)
         val raw = prefs.getString(STORE_KEY, null) ?: return null
         val root = try { JSONObject(raw) } catch (_: Exception) { return null }
         val arr = root.optJSONArray("dailyOccurrences") ?: return null
@@ -383,12 +384,26 @@ object ScheduledReleaseEngine {
         }
     }
 
+    private fun notifyServiceStateChanged(ctx: Context, prefs: SharedPreferences) {
+        val svc = FixedWifiMonitorService.instance
+        if (svc != null) {
+            svc.onScheduledStateChanged()
+        } else if (prefs.contains("parked_lat") && prefs.contains("parked_lon")) {
+            try {
+                androidx.core.content.ContextCompat.startForegroundService(
+                    ctx,
+                    Intent(ctx, FixedWifiMonitorService::class.java).apply { action = "com.parkadvisor.ACTION_SCHED_SYNC" }
+                )
+            } catch (_: Exception) {}
+        }
+    }
+
     fun handleReceiverIntent(ctx: Context, intent: Intent) {
         val prefs = FixedWifiMonitorService.getPrefs(ctx)
         val act = intent.action ?: return
         if (act == ACTION_ALARM) {
             reconcileAndSchedule(ctx, prefs)
-            FixedWifiMonitorService.instance?.onScheduledStateChanged()
+            notifyServiceStateChanged(ctx, prefs)
             return
         }
         val occKey = intent.getStringExtra("occ_key") ?: ""
@@ -428,18 +443,19 @@ object ScheduledReleaseEngine {
         root.put("updatedAtEpochMs", nowMs)
         prefs.edit().putString(STORE_KEY, root.toString()).apply()
         reconcileAndSchedule(ctx, prefs)
-        FixedWifiMonitorService.instance?.onScheduledStateChanged()
+        notifyServiceStateChanged(ctx, prefs)
     }
 
     private fun isOccurrenceUnlockableAt(o: JSONObject, nowMs: Long, preMin: Int, timeoutMode: String): Boolean {
         val st = o.optString("state")
-        if (st == "CONSUMED" || st == "SKIPPED_TODAY" || st == "EXPIRED") return false
+        if (st == "CONSUMED" || st == "SKIPPED_TODAY" || st == "EXPIRED" || st == "EXPIRED_NO_DEPARTURE") return false
         val sMs = o.optLong("effectiveStartEpochMs")
         val eMs = o.optLong("effectiveEndEpochMs")
         if (nowMs > eMs) return false
-        if (st == "CONFIRMED") return nowMs >= (sMs - (preMin + 5) * 60_000L)
+        if (st == "WINDOW_ACTIVE") return nowMs >= sMs
+        if (st == "CONFIRMED") return nowMs >= (sMs - (preMin + 2) * 60_000L)
         if (timeoutMode == "SKIP_TODAY") return false
-        return nowMs >= (sMs - 5 * 60_000L)
+        return nowMs >= sMs
     }
 
     @Synchronized

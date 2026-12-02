@@ -901,7 +901,7 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
     final double? distMeters = (_carPos != null && _userPos != null)
         ? Geolocator.distanceBetween(_userPos!.latitude, _userPos!.longitude, _carPos!.latitude, _carPos!.longitude)
         : widget.sensorEngine.distanceFromCarMeters;
-    final bool showMins = widget.sensorEngine.isManualReleaseConfirmed;
+    final bool showMins = widget.sensorEngine.isManualReleaseConfirmed || widget.sensorEngine.currentState == VehicleState.leavingSoon;
     final bool isWindowPin = widget.sensorEngine.isScheduledWindowPinActive;
     final bool isWindowConfirmed = widget.sensorEngine.isScheduledWindowPinConfirmed;
     final int? walkMin = distMeters != null ? (distMeters / 75.0).ceil().clamp(1, 99) : null;

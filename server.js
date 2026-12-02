@@ -277,7 +277,14 @@ app.get('/api/parking/nearby', async (req, res) => {
     });
     const _spotTpl = await getNotificationTemplates();
     const _schedTxt = (_spotTpl && _spotTpl._sched_texts) ? _spotTpl._sched_texts : DEFAULT_SCHED_TEXTS;
-    const formatted = activeRows.map(r => ({
+    const _ghostCfg = await getSystemSettings();
+    const _maxWinGhostMs = ((_ghostCfg.fin_rilascio_min || 30) + 5) * 60000;
+    const _staleWinIds = activeRows.filter(r => r.status === 'LEAVING_SOON' && r.available_in_minutes == null && r.updated_at && (nowMs - parseUtcMs(r.updated_at)) > _maxWinGhostMs).map(r => r.id);
+    if (_staleWinIds.length > 0 && useSupabase) {
+      supabase.from('parking_spots').update({ status: 'OCCUPIED', confirmed_at: null, verification_deadline: null, updated_at: new Date().toISOString() }).in('id', _staleWinIds).then(() => {}).catch(() => {});
+    }
+    const cleanRows = _staleWinIds.length > 0 ? activeRows.filter(r => !_staleWinIds.includes(r.id)) : activeRows;
+    const formatted = cleanRows.map(r => ({
       id: r.id, userId: r.user_id, latitude: r.latitude, longitude: r.longitude,
       status: r.status,
       windowConfirmed: r.status === 'LEAVING_SOON' ? (r.available_in_minutes != null || r.confirmed_at != null) : true,
@@ -351,12 +358,14 @@ app.post('/api/parking/confirm-release', async (req, res) => {
       });
     }
     const now = new Date();
-    const deadline = new Date(now.getTime() + deltaMinutes * 60 * 1000).toISOString();
+    const deadline = isWindowOpenOnly ? null : new Date(now.getTime() + deltaMinutes * 60 * 1000).toISOString();
     if (useSupabase) {
       if (isWindowOpenOnly) {
-        const { data: curSpot } = await supabase.from('parking_spots')
+        const { data: curSpots } = await supabase.from('parking_spots')
           .select('id, status, available_in_minutes, confirmed_at')
-          .eq('user_id', userId).in('status', ['OCCUPIED', 'LEAVING_SOON']).maybeSingle();
+          .eq('user_id', userId).in('status', ['OCCUPIED', 'LEAVING_SOON'])
+          .order('updated_at', { ascending: false }).limit(1);
+        const curSpot = curSpots && curSpots[0];
         if (!curSpot) return res.status(404).json({ error: 'Nessuna auto parcheggiata' });
         if (curSpot.status === 'LEAVING_SOON' && curSpot.available_in_minutes != null) {
           return res.json({ success: true, status: 'LEAVING_SOON', keptDynamicEta: true });
