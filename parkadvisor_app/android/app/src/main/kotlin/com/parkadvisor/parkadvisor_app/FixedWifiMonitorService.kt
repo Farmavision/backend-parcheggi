@@ -1137,7 +1137,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         pendingHomeExitFirstFixCheck = false
     }
 
-    fun isEligibleLocationForPreNotify(macroRadiusM: Int): Boolean {
+    fun isEligibleLocationForPreNotify(macroRadiusM: Float): Boolean {
         if (!hasActiveParking() || isLeavingSoonActive || userActivityState == STATE_IN_CAR) return false
         val loc = lastKnownUserLocation ?: return true
         if (!isLocationFresh(loc, 300L) || loc.accuracy > 100f) return true
