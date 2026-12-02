@@ -41,13 +41,7 @@ function computeWait(spot) {
     return { isFreeNow: false, rem: null };
   }
   const baseMin = Math.max(1, Number(spot.available_in_minutes || 1));
-  let rem = baseMin;
-  const refTs = spot.updated_at || spot.confirmed_at;
-  if (refTs && baseMin > 0) {
-    const elapsed = Math.floor(Math.max(0, Date.now() - new Date(refTs).getTime()) / 60000);
-    rem = Math.max(1, baseMin - elapsed);
-  }
-  return { isFreeNow: false, rem };
+  return { isFreeNow: false, rem: baseMin };
 }
 
 module.exports = function registerParkingRoutes(app, { useSupabase, supabase, db, getSystemSettings }) {

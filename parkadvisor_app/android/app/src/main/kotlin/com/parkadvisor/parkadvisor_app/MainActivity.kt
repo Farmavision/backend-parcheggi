@@ -64,6 +64,8 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
+        FixedWifiMonitorService.isAppInForeground = true
+        FixedWifiMonitorService.instance?.onAppForegroundChanged(true)
         startBgServiceIfPermitted()
         pushForegroundWifiHintIfAvailable()
         val snap = FixedWifiMonitorService.instance?.refreshAndGetSnapshot()
@@ -158,7 +160,16 @@ class MainActivity : FlutterActivity() {
         (args["forceUserState"] as? String)?.trim()?.let {
             if (it.isNotEmpty()) ed.putString("user_state", it)
         }
+                (args["schedStoreJson"] as? String)?.let {
+            if (it.isNotBlank()) ed.putString(ScheduledReleaseEngine.STORE_KEY, it)
+        }
+        (args["schedAdminConfigJson"] as? String)?.let {
+            if (it.isNotBlank()) ed.putString(ScheduledReleaseEngine.CFG_KEY, it)
+        }
         ed.apply()
+        if (args["rescheduleScheduledRules"] == true) {
+            ScheduledReleaseEngine.reconcileAndSchedule(this, p)
+        }
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -287,5 +298,11 @@ class MainActivity : FlutterActivity() {
                 startService(svcIntent)
             }
         } catch (_: Exception) {}
+    }
+
+    override fun onPause() {
+        FixedWifiMonitorService.isAppInForeground = false
+        FixedWifiMonitorService.instance?.onAppForegroundChanged(false)
+        super.onPause()
     }
 }

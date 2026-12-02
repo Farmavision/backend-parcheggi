@@ -229,7 +229,7 @@ class ScheduledReleaseStore {
       if (!tr.enabled) { if (occMap[k]?.state != 'CONSUMED') occMap.remove(k); continue; }
       activeT.add(tr.id);
       final stMs = computeStartDateTime(todayIso, tr.startTime).millisecondsSinceEpoch, dur = cfg.finRilascioMin, prev = occMap[k];
-      final fast = (stMs - nowMs) < (cfg.schedPreNotifyMin + 5) * 60000;
+      final fast = (stMs - nowMs) <= 2 * 60000;
       if (prev == null || forceResetRuleId == tr.id || prev.baseStartTime != tr.startTime) {
         occMap[k] = DailyOccurrence(occurrenceKey: k, ruleId: tr.id, ruleType: 'TODAY', occurrenceDate: todayIso, baseStartTime: tr.startTime, effectiveStartEpochMs: stMs, effectiveEndEpochMs: stMs + dur * 60000, lockedDurationMin: dur, postponeCount: 0, state: fast ? 'CONFIRMED' : 'PENDING', confirmedAtEpochMs: fast ? nowMs : null);
       }
@@ -292,7 +292,14 @@ class ScheduledReleaseRepository {
     final js = rec.toJsonString();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(storePrefsKey, js);
-    try { await _bgChannel.invokeMethod('syncConfigToNative', {'schedStoreJson': js, 'schedAdminConfigJson': jsonEncode(cfg.toMap()), 'rescheduleScheduledRules': true}); } catch (_) {}
+    try {
+      final res = await _bgChannel.invokeMethod('syncConfigToNative', {'schedStoreJson': js, 'schedAdminConfigJson': jsonEncode(cfg.toMap()), 'rescheduleScheduledRules': true});
+      if (res is Map && res['schedStoreJson'] is String && (res['schedStoreJson'] as String).trim().isNotEmpty) {
+        final nRaw = res['schedStoreJson'] as String;
+        await prefs.setString(storePrefsKey, nRaw);
+        return ScheduledReleaseStore.fromJsonString(nRaw);
+      }
+    } catch (_) {}
     return rec;
   }
 }

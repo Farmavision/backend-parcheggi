@@ -155,7 +155,7 @@ object ScheduledReleaseEngine {
             val id = r.optString("id"); val k = "${iso}_$id"
             if (!occMap.containsKey(k)) {
                 val stMs = computeStartMs(iso, r.optString("startTime", "08:00"))
-                val fast = (stMs - nowMs) < (preMin + 5) * 60_000L
+                val fast = (stMs - nowMs) <= 2 * 60_000L
                 occMap[k] = JSONObject().apply {
                     put("occurrenceKey", k); put("ruleId", id); put("ruleType", "TODAY")
                     put("occurrenceDate", iso); put("baseStartTime", r.optString("startTime", "08:00"))
@@ -258,6 +258,7 @@ object ScheduledReleaseEngine {
             Intent(ctx, ScheduledReleaseReceiver::class.java).setAction(ACTION_ALARM),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        FixedWifiMonitorService.instance?.scheduleServiceWakeTick(triggerAtMs)
         if (triggerAtMs == Long.MAX_VALUE) { am.cancel(pi); return }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !am.canScheduleExactAlarms()) {

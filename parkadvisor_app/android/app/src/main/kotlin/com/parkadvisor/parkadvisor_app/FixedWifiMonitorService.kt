@@ -63,6 +63,7 @@ import kotlin.math.sqrt
 class FixedWifiMonitorService : Service(), SensorEventListener {
 
     companion object {
+        @Volatile var isAppInForeground: Boolean = false
         const val PREFS_NAME = "parknow_native_store"
         const val CHANNEL_FG = "parknow_fg_service_v1"
         const val CHANNEL_ALERT = "parknow_urgent_alarm_v4"
@@ -232,6 +233,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private var isBetaAutoLeavingSoon = false
     private var isScheduledLeavingSoon = false
     private var isScheduledWindowPinActive = false
+    private var schedNextTickRunnable: Runnable? = null
     private var isScheduledWindowPinConfirmed = true
     private var schedWindowActiveOccKey = ""
     private var schedWindowExpiryRunnable: Runnable? = null
@@ -656,9 +658,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         (args["dMinRipartenzaM"] as? Number)?.toInt()?.let {
             ed.putInt("d_min_ripartenza_m", it.coerceIn(10, 100))
         }
-        if (args["rescheduleScheduledRules"] == true) {
-            handler.post { ScheduledReleaseEngine.reconcileAndSchedule(this, prefs) }
-        }
+
         (args["notifications"] as? Map<*, *>)?.let { nMap ->
             for (nKey in listOf("home_exit_release", "geofence_release", "departure_countdown", "unknown_wifi", "departure_released")) {
                 val entry = nMap[nKey] as? Map<*, *> ?: continue
@@ -824,6 +824,11 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
         val forced = (args["forceUserState"] as? String)?.trim()
         ed.apply()
+        /* SCHED_POST_APPLY_V940 */
+        if (args["rescheduleScheduledRules"] == true || args["clearParking"] == true || (args.containsKey("parkedLat") && args.containsKey("parkedLon"))) {
+            ScheduledReleaseEngine.reconcileAndSchedule(this, prefs)
+            handler.post { onScheduledStateChanged() }
+        }
 
         registerStepSensors()
         if (forceRemoteSync) syncRemoteActiveParkingIfNeeded(force = true)
@@ -1051,6 +1056,10 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         cancelPromptNotification()
         prefs.edit().putBoolean("prompt_release", false).apply()
 
+        if (isDeviceCharging) {
+            chargingIgnoredUntilUnplug = false
+            chargingSessionHandled = true
+        }
         stopParkingCaptureSession()
         startPassiveInCarLocation()
         transitionUserState(STATE_IN_CAR)
@@ -1128,14 +1137,45 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         pendingHomeExitFirstFixCheck = false
     }
 
-    fun isEligibleLocationForPreNotify(macroRadiusM: Float): Boolean {
-        if (!hasActiveParking() || isLeavingSoonActive) return false
-        if (isOnFixedWifi() || userActivityState == STATE_AT_HOME || userActivityState == STATE_AT_WORK) return true
-        val d = lastDistanceFromCarMeters ?: return true
-        return d <= macroRadiusM + 100f
+    fun isEligibleLocationForPreNotify(macroRadiusM: Int): Boolean {
+        if (!hasActiveParking() || isLeavingSoonActive || userActivityState == STATE_IN_CAR) return false
+        val loc = lastKnownUserLocation ?: return true
+        if (!isLocationFresh(loc, 300L) || loc.accuracy > 100f) return true
+        val coords = getParkedLatLon() ?: return true
+        val dist = distanceMetersBetween(loc.latitude, loc.longitude, coords.first, coords.second)
+        return dist <= (macroRadiusM + 100f)
     }
 
-    fun onScheduledStateChanged() {
+        fun onAppForegroundChanged(inForeground: Boolean) {
+        isAppInForeground = inForeground
+        if (inForeground) {
+            handler.postDelayed({
+                if (isAppInForeground) {
+                    try {
+                        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(IN_CAR_PROMPT_NOTIF_ID)
+                    } catch (_: Exception) {}
+                }
+            }, 150L)
+        }
+    }
+
+    fun scheduleServiceWakeTick(triggerAtMs: Long) {
+        handler.post {
+            schedNextTickRunnable?.let { handler.removeCallbacks(it) }
+            schedNextTickRunnable = null
+            if (triggerAtMs == Long.MAX_VALUE) return@post
+            val delayMs = (triggerAtMs - System.currentTimeMillis()).coerceAtLeast(500L)
+            if (delayMs > 12 * 3_600_000L) return@post
+            val r = Runnable {
+                ScheduledReleaseEngine.reconcileAndSchedule(this, prefs)
+                onScheduledStateChanged()
+            }
+            schedNextTickRunnable = r
+            handler.postDelayed(r, delayMs + 300L)
+        }
+    }
+
+fun onScheduledStateChanged() {
         handler.post {
             syncScheduledWindowEmptyPin()
             if (hasActiveParking() && !isLeavingSoonActive && ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs)) {
@@ -1664,8 +1704,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         scheduleWalkStopTimeout()
 
         if (userActivityState == STATE_IN_CAR) {
-            if (departureCountdownRemainingSec > 0) {
-                // Durante Tcountdown (silenzio-assenso con solo tasto NEGA), vibrazioni/passi non annullano il countdown
+            if (departureCountdownRemainingSec > 0 || isDeviceCharging || (isCarBtConnected && !btDeniedUntilDisconnect)) {
+                // In auto con cavo di ricarica o BT connesso (o durante Tcountdown), vibrazioni stradali/traffico lento non attivano mai Canale C né uscita a piedi
                 persistAndBroadcastState(forceNotification = false)
             } else if (inCarDepartureConfirmedForSession) {
                 handleCanaleCStepInCar(stepDelta, eventElapsedNs)
@@ -2396,7 +2436,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             val nearParkedCar = dist <= (if (isBetaTester()) 180f else 120f) || (!isLeavingSoonActive && dist <= ScheduledReleaseEngine.getMacroRadiusM(prefs) && ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs))
             val needSpatialRearmGps = promptShownForCurrentSession && canSpatialRearmOnExit && !isLeavingSoonActive && dist in (r + 25f)..(r + 130f)
             val allowHighAccForEta = isLeavingSoonActive || nearParkedCar || needSpatialRearmGps || (!promptShownForCurrentSession && !awaitingGeofenceExitBeforeTrigger2)
-            val desired = if (!allowHighAccForEta) {
+            val desired = if (isLeavingSoonActive) {
+                2
+            } else if (!allowHighAccForEta) {
                 1
             } else if (approachMonitorMode == 2) {
                 if (dEff > r + delta + 30f) 1 else 2
@@ -2404,7 +2446,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 if (dEff <= r + delta) 2 else 1
             }
             if (desired != approachMonitorMode) applyApproachLocationRequest(desired)
-            if (isLeavingSoonActive && approachMonitorMode == 2) {
+            if (isLeavingSoonActive && !isOnFixedWifi() && userActivityState == STATE_MOVING && isLocationFresh(loc, 20L) && loc.accuracy <= 45f) {
                 val updatedEta = computeEtaMinutes(dist)
                 if (updatedEta != lastSentEtaMinutes) {
                     lastSentEtaMinutes = updatedEta
@@ -3497,7 +3539,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun triggerReleaseConfirmationPrompt() {
-        if (isOnFixedWifi() || isLeavingSoonActive || isScheduledWindowPinActive || ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs)) return
+        if (isOnFixedWifi() || isLeavingSoonActive || isScheduledWindowPinActive || userActivityState == STATE_IN_CAR || (isCarBtConnected && !btDeniedUntilDisconnect) || (isDeviceCharging && !chargingIgnoredUntilUnplug) || ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs)) return
         if (isBetaTester()) {
             // [BETA_GEOFENCE_V1] I Beta Tester usano il Precision Gate GPS in evaluateDistanceToParkedCar
             if (userActivityState == STATE_MOVING) applyApproachLocationRequest(2)
@@ -4165,6 +4207,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun showDepartureCountdownNotification(remainingSec: Int, isInitial: Boolean) {
+        if (isAppInForeground) {
+            try {
+                (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(IN_CAR_PROMPT_NOTIF_ID)
+            } catch (_: Exception) {}
+            return
+        }
         try {
             val fsIntent = Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -4323,6 +4371,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun showReleasePromptNotification(isHomeExit: Boolean = false) {
+        if (userActivityState == STATE_IN_CAR || (isCarBtConnected && !btDeniedUntilDisconnect) || (isDeviceCharging && !chargingIgnoredUntilUnplug)) return
         val openPi = PendingIntent.getActivity(this, 20, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val confirmPi = PendingIntent.getBroadcast(
             this, 21,

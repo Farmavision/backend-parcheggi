@@ -289,7 +289,7 @@ app.get('/api/parking/nearby', async (req, res) => {
       status: r.status,
       windowConfirmed: r.status === 'LEAVING_SOON' ? (r.available_in_minutes != null || r.confirmed_at != null) : true,
       pinBannerMsg: (r.status === 'LEAVING_SOON' && r.available_in_minutes == null) ? (r.confirmed_at != null ? _schedTxt.sched_pin_soon_msg : _schedTxt.sched_pin_unconfirmed_msg) : null,
-      availableInMinutes: r.status === 'LEAVING_SOON' ? (r.available_in_minutes == null ? null : (r.updated_at ? Math.max(1, r.available_in_minutes - Math.floor(Math.max(0, nowMs - parseUtcMs(r.updated_at)) / 60000)) : r.available_in_minutes)) : r.available_in_minutes,
+      availableInMinutes: r.status === 'LEAVING_SOON' ? (r.available_in_minutes == null ? null : Math.max(1, Number(r.available_in_minutes))) : r.available_in_minutes,
       elapsedFreeSec: r.status === 'FREE' && r.updated_at ? Math.max(0, Math.floor((nowMs - parseUtcMs(r.updated_at)) / 1000)) : 0,
       updatedAt: r.updated_at,
       distanceMeters: (lat && lon) ? Math.round(getDistanceMeters(parseFloat(lat), parseFloat(lon), r.latitude, r.longitude)) : null

@@ -155,8 +155,11 @@ class _ScheduledReleaseScreenState extends State<ScheduledReleaseScreen> with Si
       'PRE_NOTIFIED': ('Pre-notifica inviata · in attesa conferma', Colors.amber.shade900),
       'POSTPONED': ('Posticipata oggi', Colors.orange.shade900),
       'WINDOW_ACTIVE': ('Finestra attiva · pronta al rilascio', Colors.deepOrange.shade800),
+      'WINDOW_UNCONFIRMED': ('Finestra attiva · in attesa conferma/uscita (PIN ?)', Colors.orange.shade800),
       'CONSUMED': ('PIN rilascio con ETA dinamico attivato oggi', Colors.teal.shade800),
       'SKIPPED_TODAY': ('Saltata per oggi', Colors.grey.shade700),
+      'EXPIRED': ('Finestra scaduta oggi', Colors.grey.shade600),
+      'EXPIRED_NO_DEPARTURE': ('Scaduta senza uscita oggi', Colors.grey.shade600),
     };
     final pair = map[o.state] ?? ('Programmata oggi (pre-notifica -${_cfg.schedPreNotifyMin}m)', Colors.blue.shade800);
     return Padding(padding: const EdgeInsets.only(top: 5), child: Text(pair.$1, style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: pair.$2)));

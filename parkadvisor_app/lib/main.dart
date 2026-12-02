@@ -119,17 +119,21 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _checkPendingReleaseExpiration() async {
-    if (!mounted || !_sensorEngine.isManualReleaseConfirmed) return;
+    if (!mounted || !_sensorEngine.isManualReleaseConfirmed || _sensorEngine.isScheduledWindowPinActive) return;
     try {
       final res = await http
           .get(Uri.parse('$_backendBaseUrl/api/parking/my-spot?userId=$_userId'))
           .timeout(const Duration(seconds: 8));
       if (res.statusCode == 200 && mounted) {
         final spot = json.decode(res.body)['spot'];
-        if (spot == null || spot['status'] == 'OCCUPIED') {
+        if (spot == null) {
           _sensorEngine.resetExpiredReleaseConfirmation();
           await _loadLocalAndRemoteUser();
-          if (mounted) {
+        } else if (spot['status'] == 'OCCUPIED') {
+          final prevBalance = _creditsBalance;
+          _sensorEngine.resetExpiredReleaseConfirmation();
+          await _loadLocalAndRemoteUser();
+          if (mounted && _creditsBalance < prevBalance) {
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
                 backgroundColor: Colors.red.shade700,
