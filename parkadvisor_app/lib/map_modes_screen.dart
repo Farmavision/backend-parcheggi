@@ -126,19 +126,37 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
   }
 
   Future<void> _refreshLocationAndSpots() async {
+    final initialFetch = _fetchSpots();
+    bool gotFreshPos = false;
     try {
-      final pos = await Geolocator.getCurrentPosition(desiredAccuracy: LocationAccuracy.high);
+      final pos = await Geolocator.getCurrentPosition(
+        desiredAccuracy: LocationAccuracy.high,
+        timeLimit: const Duration(seconds: 4),
+      );
       if (!mounted) return;
       setState(() => _center = LatLng(pos.latitude, pos.longitude));
       _mapController.move(_center, 17.0);
-    } catch (_) {}
+      gotFreshPos = true;
+    } catch (_) {
+      try {
+        final last = await Geolocator.getLastKnownPosition();
+        if (last != null && mounted) {
+          setState(() => _center = LatLng(last.latitude, last.longitude));
+          _mapController.move(_center, 17.0);
+          gotFreshPos = true;
+        }
+      } catch (_) {}
+    }
     _searchPosSub ??= Geolocator.getPositionStream(
       locationSettings: const LocationSettings(accuracy: LocationAccuracy.high, distanceFilter: 5),
     ).listen((pos) {
       if (!mounted) return;
       setState(() => _center = LatLng(pos.latitude, pos.longitude));
     });
-    await _fetchSpots();
+    await initialFetch;
+    if (gotFreshPos && mounted) {
+      await _fetchSpots(silent: true);
+    }
   }
 
   Future<void> _fetchSpots({bool silent = false}) async {
@@ -379,7 +397,7 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(_statusText, style: const TextStyle(fontWeight: FontWeight.w600)),
-                          const Text('Tocca un segnaposto verde per prenotare', style: TextStyle(fontSize: 11, color: Colors.grey)),
+                          const Text('Tocca un segnaposto per dettagli o prenotazione', style: TextStyle(fontSize: 11, color: Colors.grey)),
                         ],
                       ),
                     ),
@@ -832,11 +850,20 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
               ),
               const SizedBox(height: 16),
               _buildMeterActionTile(
-                icon: Icons.directions_car_filled_rounded, iconColor: showMins ? Colors.orange.shade800 : Colors.deepOrange.shade600, bgColor: Colors.orange.shade50,
-                title: showMins ? 'Rilascio già attivo' : 'Libera parcheggio ora',
-                subtitle: showMins ? 'Lo stallo è già segnalato con ETA dinamico sulla mappa' : 'Segnala subito che stai per lasciare lo stallo',
-                enabled: !showMins,
-                onTap: () async { Navigator.pop(ctx); await widget.sensorEngine.confirmManualReleaseIntent(); },
+                icon: showMins ? Icons.cancel_outlined : Icons.directions_car_filled_rounded,
+                iconColor: showMins ? Colors.red.shade700 : Colors.deepOrange.shade600,
+                bgColor: showMins ? Colors.red.shade50 : Colors.orange.shade50,
+                title: showMins ? 'Annulla rilascio in corso' : 'Libera parcheggio ora',
+                subtitle: showMins ? 'Riporta lo stallo a occupato (penalità se già prenotato)' : 'Segnala subito che stai per lasciare lo stallo',
+                enabled: true,
+                onTap: () async {
+                  Navigator.pop(ctx);
+                  if (showMins) {
+                    await _confirmAndCancelRelease();
+                  } else {
+                    await widget.sensorEngine.confirmManualReleaseIntent();
+                  }
+                },
               ),
               const SizedBox(height: 10),
               _buildMeterActionTile(
@@ -855,6 +882,75 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
         ),
       ),
     );
+  }
+
+  Future<void> _confirmAndCancelRelease() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dCtx) => AlertDialog(
+        title: const Text('Annullare il rilascio?'),
+        content: const Text(
+          'Il tuo stallo tornerà occupato e non sarà più visibile sulla mappa.\n\n'
+          'Attenzione: se un altro utente ha già prenotato questo stallo, verrà applicata la penalità anti-frode.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dCtx, false),
+            child: const Text('Mantieni rilascio'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.red.shade700),
+            onPressed: () => Navigator.pop(dCtx, true),
+            child: const Text('Annulla rilascio'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      final res = await http.post(
+        Uri.parse('${widget.backendBaseUrl}/api/parking/cancel-release'),
+        headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
+        body: json.encode({
+          'userId': widget.userId,
+          'cancelReason': 'USER_MANUAL_CANCEL',
+        }),
+      ).timeout(const Duration(seconds: 10));
+      if (!mounted) return;
+      if (res.statusCode == 200) {
+        final body = json.decode(res.body);
+        final bool wasReserved = body is Map && body['wasReserved'] == true;
+        final int penalty = (body is Map && body['penaltyApplied'] is num)
+            ? (body['penaltyApplied'] as num).toInt()
+            : 0;
+        final int? newBal = (body is Map && body['newBalance'] is num)
+            ? (body['newBalance'] as num).toInt()
+            : null;
+        await widget.sensorEngine.cancelManualReleaseLocal();
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).hideCurrentSnackBar();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: wasReserved ? Colors.red.shade700 : const Color(0xFF1E293B),
+            content: Text(
+              wasReserved && penalty > 0
+                  ? 'Rilascio annullato. Stallo già prenotato: applicata penalità di -$penalty crediti${newBal != null ? " (Saldo: $newBal)" : ""}.'
+                  : 'Rilascio annullato. Il tuo stallo è tornato occupato senza penalità.',
+            ),
+          ),
+        );
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Impossibile annullare il rilascio. Riprova.')),
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Errore di connessione durante l\'annullamento.')),
+        );
+      }
+    }
   }
 
   Widget _buildMeterActionTile({required IconData icon, required Color iconColor, required Color bgColor, required String title, required String subtitle, bool enabled = true, required VoidCallback onTap}) {

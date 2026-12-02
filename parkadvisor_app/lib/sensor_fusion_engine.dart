@@ -598,6 +598,19 @@ class SensorFusionEngine extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> cancelManualReleaseLocal() async {
+    _manualReleaseConfirmed = false;
+    _isScheduledWindowPinActive = false;
+    _isScheduledWindowPinConfirmed = false;
+    currentState = isCarParked ? VehicleState.parked : VehicleState.driving;
+    try {
+      await _bgServiceChannel.invokeMethod('syncConfigToNative', {
+        'cancelLeavingSoon': true,
+      });
+    } catch (_) {}
+    notifyListeners();
+  }
+
   Future<void> denyDepartureCountdown() async {
     departureCountdownActive = false;
     departureCountdownSec = 0;

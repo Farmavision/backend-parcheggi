@@ -404,25 +404,47 @@ app.post('/api/parking/cancel-release', async (req, res) => {
     if (userId) activeScheduledReleases.delete(userId);
     if (!userId) return res.status(400).json({ error: 'userId richiesto' });
     let reverted = false;
+    let wasReserved = false;
+    let penaltyApplied = 0;
+    let newBalance = null;
     let spotId = null;
     if (useSupabase) {
-      const { data, error } = await supabase.from('parking_spots').update({
-        status: 'OCCUPIED',
-        available_in_minutes: null,
-        confirmed_at: null,
-        verification_deadline: null,
-        updated_at: new Date().toISOString()
-      }).eq('user_id', userId).in('status', ['LEAVING_SOON', 'RESERVED']).select();
-      if (error) throw error;
-      if (data && data.length > 0) {
-        reverted = true;
-        spotId = data[0].id;
+      const { data: prevRows, error: prevErr } = await supabase.from('parking_spots')
+        .select('id, status')
+        .eq('user_id', userId)
+        .in('status', ['LEAVING_SOON', 'RESERVED'])
+        .order('updated_at', { ascending: false });
+      if (prevErr) throw prevErr;
+      if (prevRows && prevRows.length > 0) {
+        wasReserved = prevRows.some(r => r.status === 'RESERVED');
+        const ids = prevRows.map(r => r.id);
+        const { data, error } = await supabase.from('parking_spots').update({
+          status: 'OCCUPIED',
+          available_in_minutes: null,
+          confirmed_at: null,
+          verification_deadline: null,
+          updated_at: new Date().toISOString()
+        }).in('id', ids).select();
+        if (error) throw error;
+        if (data && data.length > 0) {
+          reverted = true;
+          spotId = data[0].id;
+        }
       }
     }
-    if (reverted) {
-      await logAuditEvent(userId, 'RELEASE_CANCELLED', { triggerSource, spotId, meta: { reverted: true } });
+    if (reverted && wasReserved) {
+      const settings = await getSystemSettings();
+      penaltyApplied = Math.abs(settings.penalty_false_release || 15);
+      newBalance = await ensureAndAdjustUserCredits(userId, -penaltyApplied, 'PENALTY_CANCEL_RESERVED', spotId);
     }
-    res.json({ success: true, status: 'OCCUPIED', reverted });
+    if (reverted) {
+      await logAuditEvent(userId, 'RELEASE_CANCELLED', {
+        triggerSource,
+        spotId,
+        meta: { reverted: true, wasReserved, penaltyApplied, newBalance }
+      });
+    }
+    res.json({ success: true, status: 'OCCUPIED', reverted, wasReserved, penaltyApplied, newBalance });
   } catch (err) {
     res.status(500).json({ error: 'Errore revoca rilascio' });
   }

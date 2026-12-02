@@ -824,6 +824,39 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
         val forced = (args["forceUserState"] as? String)?.trim()
         ed.apply()
+        if (args["cancelLeavingSoon"] == true) {
+            handler.post {
+                isLeavingSoonActive = false
+                isBetaAutoLeavingSoon = false
+                isScheduledLeavingSoon = false
+                clearScheduledStageOneState()
+                schedRollbackWatchdogRunnable?.let { handler.removeCallbacks(it) }
+                schedRollbackWatchdogRunnable = null
+                resetBetaApproachState()
+                lastSentEtaMinutes = -1
+                passedThroughStall = false
+                awaitingGeofenceExitBeforeTrigger2 = false
+                promptShownForCurrentSession = true
+                prefs.edit()
+                    .putBoolean("prompt_release", false)
+                    .remove(ScheduledReleaseEngine.ACTIVE_REL_ID_KEY)
+                    .remove(ScheduledReleaseEngine.ACTIVE_RULE_TYPE_KEY)
+                    .remove(ScheduledReleaseEngine.ACTIVE_OCC_KEY)
+                    .apply()
+                cancelPromptNotification()
+                val fresh = isLocationFresh(lastKnownUserLocation, 20L)
+                if (fresh && lastDistanceFromCarMeters != null) {
+                    scheduleGracePeriodRearm(initiallyInsideGeofence = lastDistanceFromCarMeters!! <= getGeofenceRadiusMeters())
+                } else {
+                    scheduleGracePeriodRearm(initiallyInsideGeofence = false)
+                    pendingGraceInitialInsideCheck = true
+                }
+                if (userActivityState == STATE_MOVING && !isOnFixedWifi() && hasActiveParking()) {
+                    updateGeofenceApproachMonitor(triggerImmediateCheck = false)
+                }
+                persistAndBroadcastState(forceNotification = false)
+            }
+        }
         /* SCHED_POST_APPLY_V940 */
         if (args["rescheduleScheduledRules"] == true || args["clearParking"] == true || (args.containsKey("parkedLat") && args.containsKey("parkedLon"))) {
             ScheduledReleaseEngine.reconcileAndSchedule(this, prefs)
