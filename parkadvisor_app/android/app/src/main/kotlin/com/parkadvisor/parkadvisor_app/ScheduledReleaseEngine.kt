@@ -138,12 +138,50 @@ object ScheduledReleaseEngine {
         val preMin = getPreNotifyMin(prefs)
         val keepMs = 60 * 60_000L
 
+        val activeSpecsToday = mutableMapOf<String, String>()
+        val tArrScan = root.optJSONArray("todayRules") ?: JSONArray()
+        for (i in 0 until tArrScan.length()) {
+            val r = tArrScan.optJSONObject(i) ?: continue
+            if (r.optString("validForDate") == iso && r.optBoolean("enabled", false)) {
+                activeSpecsToday["${iso}_${r.optString("id")}"] = r.optString("startTime", "08:00")
+            }
+        }
+        val rArrScan = root.optJSONArray("recurringRules") ?: JSONArray()
+        for (i in 0 until rArrScan.length()) {
+            val r = rArrScan.optJSONObject(i) ?: continue
+            if (!r.optBoolean("enabled", false)) continue
+            val days = r.optJSONArray("daysOfWeek") ?: JSONArray()
+            var dMatch = false
+            for (j in 0 until days.length()) if (days.optInt(j) == isoDow) dMatch = true
+            val pol = r.optString("dayTypePolicy", "SELECTED_DAYS_ALL")
+            val pOk = when (pol) {
+                "WORKDAYS_NON_HOLIDAY" -> !isHolOrSun
+                "HOLIDAYS_ONLY" -> isHolOrSun
+                else -> true
+            }
+            if (dMatch && pOk) activeSpecsToday["${iso}_${r.optString("id")}"] = r.optString("startTime", "08:00")
+        }
+
         val occMap = linkedMapOf<String, JSONObject>()
         val oldOccs = root.optJSONArray("dailyOccurrences") ?: JSONArray()
         for (i in 0 until oldOccs.length()) {
             val o = oldOccs.optJSONObject(i) ?: continue
             val k = o.optString("occurrenceKey")
-            if (k.isNotEmpty() && ((nowMs - o.optLong("effectiveEndEpochMs", 0L)) <= keepMs || o.optString("occurrenceDate") == iso)) {
+            if (k.isEmpty()) continue
+            val oDate = o.optString("occurrenceDate")
+            val oState = o.optString("state", "PENDING")
+            if (oDate == iso) {
+                val curStart = activeSpecsToday[k]
+                if (curStart == null && oState != "CONSUMED") {
+                    if (oState == "PRE_NOTIFIED") cancelPreNotification(ctx)
+                    continue
+                }
+                if (curStart != null && curStart != o.optString("baseStartTime") && (oState != "CONSUMED" || computeStartMs(iso, curStart) > nowMs)) {
+                    if (oState == "PRE_NOTIFIED") cancelPreNotification(ctx)
+                    continue
+                }
+                occMap[k] = o
+            } else if ((nowMs - o.optLong("effectiveEndEpochMs", 0L)) <= keepMs) {
                 occMap[k] = o
             }
         }
@@ -203,11 +241,14 @@ object ScheduledReleaseEngine {
             val sMs = o.optLong("effectiveStartEpochMs")
             val eMs = o.optLong("effectiveEndEpochMs")
             val preMs = sMs - preMin * 60_000L
+            val effPreMs = if (st == "POSTPONED") kotlin.math.max(preMs, o.optLong("postponedAtEpochMs", 0L) + 3 * 60_000L) else preMs
 
-            if (nowMs >= eMs && st != "CONSUMED" && st != "SKIPPED_TODAY" && st != "EXPIRED") {
-                st = "EXPIRED"; o.put("state", st)
+            if (nowMs >= eMs && st != "CONSUMED" && st != "SKIPPED_TODAY" && st != "EXPIRED" && st != "EXPIRED_NO_DEPARTURE") {
+                val wasConf = (st == "CONFIRMED" || st == "WINDOW_ACTIVE" || o.optLong("confirmedAtEpochMs", 0L) > 0L)
+                st = if (wasConf) "EXPIRED_NO_DEPARTURE" else "EXPIRED"
+                o.put("state", st)
                 cancelPreNotification(ctx)
-            } else if ((st == "PENDING" || st == "POSTPONED") && nowMs in preMs until sMs) {
+            } else if ((st == "PENDING" || st == "POSTPONED") && effPreMs < sMs && nowMs in effPreMs until sMs) {
                 val canNotify = FixedWifiMonitorService.instance?.isEligibleLocationForPreNotify(getMacroRadiusM(prefs))
                     ?: (prefs.getString("parked_lat", null) != null)
                 if (canNotify) {
@@ -225,7 +266,7 @@ object ScheduledReleaseEngine {
             }
 
             if (st == "PENDING" || st == "POSTPONED") {
-                if (preMs > nowMs && preMs < nextAlarmMs) nextAlarmMs = preMs
+                if (effPreMs < sMs && effPreMs > nowMs && effPreMs < nextAlarmMs) nextAlarmMs = effPreMs
                 if (sMs > nowMs && sMs < nextAlarmMs) nextAlarmMs = sMs
             } else if (st == "PRE_NOTIFIED" || st == "CONFIRMED" || st == "WINDOW_ACTIVE" || st == "WINDOW_UNCONFIRMED") {
                 if (st == "CONFIRMED" && nowMs in sMs..eMs) {
@@ -426,11 +467,13 @@ object ScheduledReleaseEngine {
                     cancelPreNotification(ctx)
                 }
                 ACTION_POSTPONE -> {
-                    val ns = o.optLong("effectiveStartEpochMs") + stepMs
+                    var ns = o.optLong("effectiveStartEpochMs") + stepMs
+                    while (ns <= nowMs + 60_000L) ns += stepMs
                     val dur = o.optInt("lockedDurationMin", getFinRilascioMin(prefs))
                     o.put("effectiveStartEpochMs", ns)
                     o.put("effectiveEndEpochMs", ns + dur * 60_000L)
                     o.put("postponeCount", o.optInt("postponeCount", 0) + 1)
+                    o.put("postponedAtEpochMs", nowMs)
                     o.put("state", "POSTPONED")
                     cancelPreNotification(ctx)
                 }

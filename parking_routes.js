@@ -152,7 +152,7 @@ module.exports = function registerParkingRoutes(app, { useSupabase, supabase, db
         : db.prepare('SELECT * FROM parking_spots WHERE id = ?').get(spotId);
       if (!spot) return res.json({ isFreeNow: false, isCancelled: true, availableInMinutes: 0 });
       const { isFreeNow, rem } = computeWait(spot);
-      res.json({ isFreeNow, isCancelled: spot.status === 'CANCELLED', availableInMinutes: rem });
+      res.json({ isFreeNow, isCancelled: spot.status === 'CANCELLED' || spot.status === 'OCCUPIED', availableInMinutes: rem });
     } catch (_) {
       res.status(500).json({ error: 'Errore stato stallo' });
     }

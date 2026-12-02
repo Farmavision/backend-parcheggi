@@ -209,7 +209,7 @@ async function processExpiredReleaseVerifications() {
   if (!useSupabase) return;
   const nowIso = new Date().toISOString();
   const { data: expired } = await supabase.from('parking_spots').select('*')
-    .eq('status', 'LEAVING_SOON').not('verification_deadline', 'is', null).lt('verification_deadline', nowIso);
+    .in('status', ['LEAVING_SOON', 'RESERVED']).not('verification_deadline', 'is', null).lt('verification_deadline', nowIso);
   if (!expired || expired.length === 0) return;
 
   const settings = await getSystemSettings();
@@ -238,7 +238,7 @@ app.get('/api/parking/my-spot', async (req, res) => {
     const { userId } = req.query;
     if (!userId) return res.status(400).json({ error: 'userId richiesto' });
     if (!useSupabase) return res.json({ spot: null });
-    const { data } = await supabase.from('parking_spots').select('*').eq('user_id', userId).in('status', ['OCCUPIED', 'LEAVING_SOON']).order('updated_at', { ascending: false }).limit(1).maybeSingle();
+    const { data } = await supabase.from('parking_spots').select('*').eq('user_id', userId).in('status', ['OCCUPIED', 'LEAVING_SOON', 'RESERVED']).order('updated_at', { ascending: false }).limit(1).maybeSingle();
     res.json({ spot: data || null });
   } catch (err) {
     res.status(500).json({ error: 'Errore controllo stallo utente' });
@@ -379,7 +379,16 @@ app.post('/api/parking/confirm-release', async (req, res) => {
         confirmed_at: isUnconfirmedWindow ? null : now.toISOString(), verification_deadline: deadline, updated_at: now.toISOString()
       }).eq('user_id', userId).in('status', ['OCCUPIED', 'LEAVING_SOON']).select();
       if (error) throw error;
-      if (!data || data.length === 0) return res.status(404).json({ error: 'Nessuna auto parcheggiata' });
+      if (!data || data.length === 0) {
+        const { data: resSpot } = await supabase.from('parking_spots').select('id').eq('user_id', userId).eq('status', 'RESERVED').limit(1);
+        if (resSpot && resSpot.length > 0) {
+          if (availableInMinutes != null) {
+            await supabase.from('parking_spots').update({ available_in_minutes: availableInMinutes, updated_at: now.toISOString() }).eq('id', resSpot[0].id);
+          }
+          return res.json({ success: true, status: 'RESERVED', deltaMinutes, verificationDeadline: deadline });
+        }
+        return res.status(404).json({ error: 'Nessuna auto parcheggiata' });
+      }
     }
     await logAuditEvent(userId, 'PROMPT_ACCEPTED', { triggerSource, meta: { availableInMinutes, deltaMinutes, ruleId, ruleType, occurrenceKey } });
     res.json({ success: true, status: 'LEAVING_SOON', deltaMinutes, verificationDeadline: deadline });
@@ -403,7 +412,7 @@ app.post('/api/parking/cancel-release', async (req, res) => {
         confirmed_at: null,
         verification_deadline: null,
         updated_at: new Date().toISOString()
-      }).eq('user_id', userId).eq('status', 'LEAVING_SOON').select();
+      }).eq('user_id', userId).in('status', ['LEAVING_SOON', 'RESERVED']).select();
       if (error) throw error;
       if (data && data.length > 0) {
         reverted = true;
@@ -421,13 +430,18 @@ app.post('/api/parking/cancel-release', async (req, res) => {
 
 app.post('/api/parking/leaving', async (req, res) => {
   try {
-    const { userId, availableInMinutes = 2 } = req.body;
-    if (useSupabase && userId) {
-      await supabase.from('parking_spots').update({
-        status: 'LEAVING_SOON', available_in_minutes: availableInMinutes, updated_at: new Date().toISOString()
-      }).eq('user_id', userId).eq('status', 'LEAVING_SOON');
+    const { userId } = req.body;
+    const cleanEta = Math.max(1, Math.round(Number(req.body?.availableInMinutes) || 2));
+    if (userId) {
+      if (useSupabase) {
+        await supabase.from('parking_spots').update({
+          available_in_minutes: cleanEta, updated_at: new Date().toISOString()
+        }).eq('user_id', userId).in('status', ['LEAVING_SOON', 'RESERVED']);
+      } else if (typeof db !== 'undefined' && db) {
+        db.prepare("UPDATE parking_spots SET available_in_minutes = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND status IN ('LEAVING_SOON', 'RESERVED')").run(cleanEta, userId);
+      }
     }
-    res.json({ success: true, status: 'LEAVING_SOON', availableInMinutes });
+    res.json({ success: true, status: 'LEAVING_SOON', availableInMinutes: cleanEta });
   } catch (err) {
     res.status(500).json({ error: 'Errore leaving' });
   }
@@ -444,7 +458,7 @@ app.post('/api/parking/release', async (req, res) => {
     if (useSupabase) {
       const { data, error } = await supabase.from('parking_spots').update({
         status: 'FREE', available_in_minutes: 0, confirmed_at: null, verification_deadline: null, updated_at: new Date().toISOString()
-      }).eq('user_id', userId).in('status', ['OCCUPIED', 'LEAVING_SOON']).select();
+      }).eq('user_id', userId).in('status', ['OCCUPIED', 'LEAVING_SOON', 'RESERVED']).select();
       if (error) throw error;
       if (!data || data.length === 0) {
         const { data: uRow } = await supabase.from('users').select('credits_balance').eq('external_user_id', userId).maybeSingle();

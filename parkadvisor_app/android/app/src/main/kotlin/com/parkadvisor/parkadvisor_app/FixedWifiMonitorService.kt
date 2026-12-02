@@ -2433,10 +2433,11 @@ fun onScheduledStateChanged() {
         }
         if (userActivityState == STATE_MOVING && !isOnFixedWifi()) {
             val delta = getDeltaGpsMeters()
-            val nearParkedCar = dist <= (if (isBetaTester()) 180f else 120f) || (!isLeavingSoonActive && dist <= ScheduledReleaseEngine.getMacroRadiusM(prefs) && ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs))
+            val inSchedMacroEligible = !isLeavingSoonActive && dist <= ScheduledReleaseEngine.getMacroRadiusM(prefs) && ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs)
+            val nearParkedCar = dist <= (if (isBetaTester()) 180f else 120f) || inSchedMacroEligible
             val needSpatialRearmGps = promptShownForCurrentSession && canSpatialRearmOnExit && !isLeavingSoonActive && dist in (r + 25f)..(r + 130f)
             val allowHighAccForEta = isLeavingSoonActive || nearParkedCar || needSpatialRearmGps || (!promptShownForCurrentSession && !awaitingGeofenceExitBeforeTrigger2)
-            val desired = if (isLeavingSoonActive) {
+            val desired = if (isLeavingSoonActive || inSchedMacroEligible) {
                 2
             } else if (!allowHighAccForEta) {
                 1
@@ -2487,9 +2488,10 @@ fun onScheduledStateChanged() {
         val r = getGeofenceRadiusMeters()
         val delta = getDeltaGpsMeters()
         val dCur = lastDistanceFromCarMeters
+        val hasSchedMacroForMonitor = !isLeavingSoonActive && ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs) && (dCur == null || dCur <= ScheduledReleaseEngine.getMacroRadiusM(prefs))
         val nearParkedCar = dCur == null || dCur <= 120f
         val needSpatialRearmGps = promptShownForCurrentSession && canSpatialRearmOnExit && !isLeavingSoonActive && dCur != null && dCur in (r + 25f)..(r + 130f)
-        val allowHighAcc = isLeavingSoonActive || nearParkedCar || needSpatialRearmGps || !promptShownForCurrentSession
+        val allowHighAcc = isLeavingSoonActive || hasSchedMacroForMonitor || nearParkedCar || needSpatialRearmGps || !promptShownForCurrentSession
         val desired = if (!allowHighAcc) 1 else if (lastDistanceFromCarMeters == null || lastDistanceFromCarMeters!! <= max(120f, r + delta)) 2 else 1
         if (approachMonitorMode != desired) {
             applyApproachLocationRequest(desired)
