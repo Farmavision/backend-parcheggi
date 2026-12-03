@@ -692,11 +692,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
 
         if (args.containsKey("uiDetectedWifiSsid")) {
-            val uiSsid = cleanValidWifiSsid(args["uiDetectedWifiSsid"] as? String)
+            val rawUiSsid = (args["uiDetectedWifiSsid"] as? String)?.replace("\"", "")?.trim()
+            val uiSsid = cleanValidWifiSsid(rawUiSsid)
             if (uiSsid != null) {
                 lastCallbackWifiSsid = uiSsid
                 ed.putString("ui_wifi_ssid", uiSsid)
-            } else if (uiSsid != null && uiSsid.isEmpty() && !isWifiTransportConnected()) {
+            } else if (rawUiSsid != null && rawUiSsid.isEmpty() && !isWifiTransportConnected()) {
                 lastCallbackWifiSsid = null
                 ed.remove("ui_wifi_ssid")
             }
