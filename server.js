@@ -192,7 +192,7 @@ async function ensureAndAdjustUserCredits(externalUserId, deltaAmount, transacti
 
   // 1. Beta Tester: i costi (delta negativo) sono annullati.
   let amountToApply = deltaAmount;
-  if (user.is_beta_tester && deltaAmount < 0 && transactionType !== 'PENALTY_FALSE_RELEASE') { 
+  if (user.is_beta_tester && deltaAmount < 0 && transactionType !== 'PENALTY_FALSE_RELEASE' && transactionType !== 'PENALTY_CANCEL_RESERVED') { 
     // Opzionale: puoi lasciare le penalità ai beta tester se vuoi. Se invece vuoi abbonarli a tutto, togli `&& transactionType !== 'PENALTY_FALSE_RELEASE'`
      amountToApply = 0; 
   }
@@ -284,9 +284,24 @@ app.get('/api/parking/nearby', async (req, res) => {
       supabase.from('parking_spots').update({ status: 'OCCUPIED', confirmed_at: null, verification_deadline: null, updated_at: new Date().toISOString() }).in('id', _staleWinIds).then(() => {}).catch(() => {});
     }
     const cleanRows = _staleWinIds.length > 0 ? activeRows.filter(r => !_staleWinIds.includes(r.id)) : activeRows;
+    const betaOwnerSet = new Set();
+    if (useSupabase && cleanRows.length > 0) {
+      try {
+        const ownerIds = [...new Set(cleanRows.map(r => r.user_id).filter(Boolean))];
+        if (ownerIds.length > 0) {
+          const { data: uRows } = await supabase.from('users').select('external_user_id, is_beta_tester').in('external_user_id', ownerIds);
+          if (Array.isArray(uRows)) {
+            for (const u of uRows) {
+              if (u && u.is_beta_tester && u.external_user_id) betaOwnerSet.add(u.external_user_id);
+            }
+          }
+        }
+      } catch (_) {}
+    }
     const formatted = cleanRows.map(r => ({
       id: r.id, userId: r.user_id, latitude: r.latitude, longitude: r.longitude,
       status: r.status,
+      isBetaTester: betaOwnerSet.has(r.user_id),
       windowConfirmed: r.status === 'LEAVING_SOON' ? (r.available_in_minutes != null || r.confirmed_at != null) : true,
       pinBannerMsg: (r.status === 'LEAVING_SOON' && r.available_in_minutes == null) ? (r.confirmed_at != null ? _schedTxt.sched_pin_soon_msg : _schedTxt.sched_pin_unconfirmed_msg) : null,
       availableInMinutes: r.status === 'LEAVING_SOON' ? (r.available_in_minutes == null ? null : Math.max(1, Number(r.available_in_minutes))) : r.available_in_minutes,
@@ -436,6 +451,10 @@ app.post('/api/parking/cancel-release', async (req, res) => {
       const settings = await getSystemSettings();
       penaltyApplied = Math.abs(settings.penalty_false_release || 15);
       newBalance = await ensureAndAdjustUserCredits(userId, -penaltyApplied, 'PENALTY_CANCEL_RESERVED', spotId);
+      await logCreditLedger(userId, -penaltyApplied, newBalance, 'PENALTY_CANCEL_RESERVED', {
+        spotId,
+        note: 'Penalità annullamento rilascio già prenotato'
+      });
     }
     if (reverted) {
       await logAuditEvent(userId, 'RELEASE_CANCELLED', {

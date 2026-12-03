@@ -18,21 +18,101 @@ function fetchBuffer(url, headers = {}) {
   });
 }
 
+const geocodeCache = new Map();
+
+function formatOsmAddressParts(addr, fallbackDisplay) {
+  if (addr && typeof addr === 'object') {
+    const street = addr.road || addr.pedestrian || addr.residential || addr.living_street ||
+      addr.square || addr.footway || addr.path || addr.cycleway || addr.place || addr.neighbourhood || '';
+    const house = addr.house_number ? `, ${addr.house_number}` : '';
+    const area = addr.suburb || addr.quarter || addr.city_district || '';
+    const city = addr.city || addr.town || addr.village || addr.municipality || '';
+    const postcode = addr.postcode ? `${addr.postcode} ` : '';
+    const cityBlock = (postcode + city).trim();
+    const parts = [];
+    if (street) parts.push(`${street}${house}`);
+    else if (area) parts.push(area);
+    if (area && street && !street.toLowerCase().includes(area.toLowerCase())) parts.push(area);
+    if (cityBlock) parts.push(cityBlock);
+    const joined = parts.filter(Boolean).join(' - ').trim();
+    if (joined) return joined;
+  }
+  if (fallbackDisplay && typeof fallbackDisplay === 'string') {
+    const clean = fallbackDisplay.split(',').slice(0, 3).join(',').trim();
+    if (clean && !/^\s*-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?\s*$/.test(clean)) return clean;
+  }
+  return '';
+}
+
 async function reverseGeocode(lat, lon) {
+  const nLat = Number(lat);
+  const nLon = Number(lon);
+  if (!Number.isFinite(nLat) || !Number.isFinite(nLon)) return '';
+  const cacheKey = `${nLat.toFixed(5)},${nLon.toFixed(5)}`;
+  if (geocodeCache.has(cacheKey)) return geocodeCache.get(cacheKey);
+
+  const saveAndReturn = (val) => {
+    if (geocodeCache.size > 500) geocodeCache.clear();
+    geocodeCache.set(cacheKey, val);
+    return val;
+  };
+
+  const gKey = process.env.GOOGLE_MAPS_API_KEY;
+  if (gKey) {
+    try {
+      const gUrl = `https://maps.googleapis.com/maps/api/geocode/json?latlng=${nLat},${nLon}&language=it&key=${gKey}`;
+      const { buffer } = await fetchBuffer(gUrl, { 'User-Agent': 'ParkNowAdvisor/9.4' });
+      const gData = JSON.parse(buffer.toString('utf8'));
+      if (gData && Array.isArray(gData.results) && gData.results.length > 0) {
+        const best = gData.results.find(r => Array.isArray(r.types) && r.types.includes('street_address')) || gData.results[0];
+        if (best && best.formatted_address && !best.formatted_address.includes('+')) {
+          const cleanG = best.formatted_address.replace(/,\s*Italia$/i, '').trim();
+          if (cleanG) return saveAndReturn(cleanG);
+        }
+      }
+    } catch (_) {}
+  }
+
   try {
-    const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lon}&accept-language=it`;
-    const { buffer } = await fetchBuffer(url, { 'User-Agent': 'ParkNowApp/1.0' });
-    const data = JSON.parse(buffer.toString('utf8'));
-    if (data && data.address) {
-      const road = data.address.road || data.address.pedestrian || data.address.square || '';
-      const num = data.address.house_number ? `, ${data.address.house_number}` : '';
-      const city = data.address.city || data.address.town || data.address.village || '';
-      const shortAddr = [road + num, city].filter(Boolean).join(' - ');
-      if (shortAddr) return shortAddr;
+    const pUrl = `https://photon.komoot.io/reverse?lat=${nLat}&lon=${nLon}&lang=it`;
+    const { buffer } = await fetchBuffer(pUrl, { 'User-Agent': 'ParkNowAdvisor/9.4 (+https://parknow-api.onrender.com)' });
+    const pData = JSON.parse(buffer.toString('utf8'));
+    const feat = pData && Array.isArray(pData.features) ? pData.features[0] : null;
+    const p = feat && feat.properties ? feat.properties : null;
+    if (p) {
+      const street = p.street || p.name || '';
+      const house = p.housenumber ? `, ${p.housenumber}` : '';
+      const city = [p.postcode || '', p.city || p.town || p.locality || p.district || ''].filter(Boolean).join(' ').trim();
+      const built = [street ? `${street}${house}` : (p.district || ''), city].filter(Boolean).join(' - ').trim();
+      if (built) return saveAndReturn(built);
     }
-    if (data && data.display_name) return data.display_name.split(',').slice(0, 3).join(',').trim();
   } catch (_) {}
-  return `${Number(lat).toFixed(5)}, ${Number(lon).toFixed(5)}`;
+
+  try {
+    const nUrl = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${nLat}&lon=${nLon}&zoom=18&addressdetails=1&accept-language=it`;
+    const { buffer } = await fetchBuffer(nUrl, {
+      'User-Agent': 'ParkNowAdvisor/9.4 (+https://parknow-api.onrender.com)',
+      'Accept-Language': 'it-IT,it;q=0.9'
+    });
+    const nData = JSON.parse(buffer.toString('utf8'));
+    const formatted = formatOsmAddressParts(nData && nData.address, nData && nData.display_name);
+    if (formatted) return saveAndReturn(formatted);
+  } catch (_) {}
+
+  try {
+    const bUrl = `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${nLat}&longitude=${nLon}&localityLanguage=it`;
+    const { buffer } = await fetchBuffer(bUrl, { 'User-Agent': 'ParkNowAdvisor/9.4' });
+    const bData = JSON.parse(buffer.toString('utf8'));
+    if (bData) {
+      const loc = [bData.locality || '', bData.city || bData.principalSubdivision || '']
+        .filter((v, i, a) => v && a.indexOf(v) === i)
+        .join(' - ')
+        .trim();
+      if (loc) return saveAndReturn(loc);
+    }
+  } catch (_) {}
+
+  return '';
 }
 
 function computeWait(spot) {
@@ -141,6 +221,18 @@ module.exports = function registerParkingRoutes(app, { useSupabase, supabase, db
     } catch (err) {
       console.error('Errore /api/parking/reserve:', err);
       res.status(500).json({ error: 'Errore interno prenotazione' });
+    }
+  });
+
+  app.get('/api/parking/reverse-geocode', async (req, res) => {
+    try {
+      const lat = Number(req.query.lat);
+      const lon = Number(req.query.lon);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) return res.status(400).json({ address: '' });
+      const address = await reverseGeocode(lat, lon);
+      res.json({ address: address || '' });
+    } catch (_) {
+      res.json({ address: '' });
     }
   });
 

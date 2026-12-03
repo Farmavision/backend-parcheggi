@@ -135,15 +135,15 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
       );
       if (!mounted) return;
       setState(() => _center = LatLng(pos.latitude, pos.longitude));
-      _mapController.move(_center, 17.0);
       gotFreshPos = true;
+      try { _mapController.move(_center, 17.0); } catch (_) {}
     } catch (_) {
       try {
         final last = await Geolocator.getLastKnownPosition();
         if (last != null && mounted) {
           setState(() => _center = LatLng(last.latitude, last.longitude));
-          _mapController.move(_center, 17.0);
           gotFreshPos = true;
+          try { _mapController.move(_center, 17.0); } catch (_) {}
         }
       } catch (_) {}
     }
@@ -220,8 +220,10 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
   }
 
   void _showConfirmDialog(String spotId) {
+    Map<String, dynamic>? targetSpot;
     for (final raw in _spots) {
       if (raw is Map<String, dynamic> && raw['id']?.toString() == spotId) {
+        targetSpot = raw;
         if (raw['status'] == 'LEAVING_SOON') {
           final int? rEta = (raw['availableInMinutes'] as num?)?.toInt();
           if (rEta == null || rEta <= 0) {
@@ -232,6 +234,7 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
         break;
       }
     }
+    final bool isBetaSpot = targetSpot?['isBetaTester'] == true;
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -246,6 +249,30 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
               avatar: const Icon(Icons.account_balance_wallet, color: Colors.amber),
               label: Text('Costo: $_feeSearch crediti', style: const TextStyle(fontWeight: FontWeight.bold)),
             ),
+            if (isBetaSpot) ...[
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                decoration: BoxDecoration(
+                  color: Colors.amber.shade50,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: Colors.amber.shade400),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(Icons.science_outlined, color: Colors.orange.shade800, size: 20),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Segnalazione da utente Beta Tester con automatismi evoluti di rilascio, potenzialmente soggetti a errore.',
+                        style: TextStyle(fontSize: 12, height: 1.3, color: Colors.orange.shade900, fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ],
         ),
         actions: [
@@ -425,14 +452,100 @@ class _SpotReservationScreenState extends State<SpotReservationScreen> {
   late bool _isFreeNow;
   late int _remainingMinutes;
   bool _isCancelled = false;
+  String _resolvedAddress = '';
+  bool _resolvingAddress = false;
   Timer? _statusTimer;
+
+  static final RegExp _coordPattern = RegExp(r'^\s*-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?\s*$');
+
+  bool _isValidStreetAddress(String raw) {
+    final s = raw.trim();
+    return s.isNotEmpty && !_coordPattern.hasMatch(s);
+  }
 
   @override
   void initState() {
     super.initState();
     _isFreeNow = widget.spotData['isFreeNow'] == true;
     _remainingMinutes = (widget.spotData['availableInMinutes'] as num?)?.toInt() ?? 0;
+    final initialAddr = (widget.spotData['address'] ?? '').toString().trim();
+    if (_isValidStreetAddress(initialAddr)) {
+      _resolvedAddress = initialAddr;
+    } else {
+      _resolveExactAddress();
+    }
     _statusTimer = Timer.periodic(const Duration(seconds: 15), (_) => _pollSpotStatus());
+  }
+
+  Future<void> _resolveExactAddress() async {
+    if (_resolvingAddress) return;
+    setState(() => _resolvingAddress = true);
+    final double lat = (widget.spotData['latitude'] as num).toDouble();
+    final double lon = (widget.spotData['longitude'] as num).toDouble();
+    String found = '';
+
+    try {
+      final bRes = await http.get(
+        Uri.parse('${widget.backendBaseUrl}/api/parking/reverse-geocode?lat=$lat&lon=$lon'),
+        headers: {'Accept': 'application/json'},
+      ).timeout(const Duration(seconds: 5));
+      if (bRes.statusCode == 200) {
+        final bJson = json.decode(bRes.body);
+        final cand = (bJson is Map ? (bJson['address'] ?? '') : '').toString().trim();
+        if (_isValidStreetAddress(cand)) found = cand;
+      }
+    } catch (_) {}
+
+    if (found.isEmpty) {
+      try {
+        final osmRes = await http.get(
+          Uri.parse('https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=$lat&lon=$lon&zoom=18&addressdetails=1&accept-language=it'),
+          headers: {
+            'User-Agent': 'ParkNowAdvisorMobile/9.4',
+            'Accept-Language': 'it-IT,it;q=0.9',
+          },
+        ).timeout(const Duration(seconds: 6));
+        if (osmRes.statusCode == 200) {
+          final oJson = json.decode(osmRes.body);
+          if (oJson is Map) {
+            final addr = oJson['address'];
+            if (addr is Map) {
+              final street = (addr['road'] ?? addr['pedestrian'] ?? addr['residential'] ?? addr['living_street'] ?? addr['square'] ?? addr['footway'] ?? addr['neighbourhood'] ?? '').toString().trim();
+              final house = (addr['house_number'] ?? '').toString().trim();
+              final suburb = (addr['suburb'] ?? addr['quarter'] ?? addr['city_district'] ?? '').toString().trim();
+              final postcode = (addr['postcode'] ?? '').toString().trim();
+              final city = (addr['city'] ?? addr['town'] ?? addr['village'] ?? addr['municipality'] ?? '').toString().trim();
+              final parts = <String>[];
+              if (street.isNotEmpty) {
+                parts.add(house.isNotEmpty ? '$street, $house' : street);
+              } else if (suburb.isNotEmpty) {
+                parts.add(suburb);
+              }
+              if (suburb.isNotEmpty && street.isNotEmpty && !street.toLowerCase().contains(suburb.toLowerCase())) {
+                parts.add(suburb);
+              }
+              final cityFull = [if (postcode.isNotEmpty) postcode, if (city.isNotEmpty) city].join(' ').trim();
+              if (cityFull.isNotEmpty) parts.add(cityFull);
+              final candidate = parts.join(' - ').trim();
+              if (_isValidStreetAddress(candidate)) found = candidate;
+            }
+            if (found.isEmpty && oJson['display_name'] is String) {
+              final disp = (oJson['display_name'] as String).split(',').take(3).join(',').trim();
+              if (_isValidStreetAddress(disp)) found = disp;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _resolvingAddress = false;
+      if (found.isNotEmpty) {
+        _resolvedAddress = found;
+        widget.spotData['address'] = found;
+      }
+    });
   }
 
   Future<void> _pollSpotStatus() async {
@@ -461,7 +574,9 @@ class _SpotReservationScreenState extends State<SpotReservationScreen> {
   Widget build(BuildContext context) {
     final double lat = (widget.spotData['latitude'] as num).toDouble();
     final double lon = (widget.spotData['longitude'] as num).toDouble();
-    final String address = (widget.spotData['address'] ?? '${lat.toStringAsFixed(5)}, ${lon.toStringAsFixed(5)}').toString();
+    final String displayAddress = _resolvedAddress.isNotEmpty
+        ? _resolvedAddress
+        : (_resolvingAddress ? 'Rilevamento indirizzo esatto...' : 'Indirizzo stradale non disponibile');
     final ownerCar = (widget.spotData['ownerCar'] as Map<String, dynamic>?) ?? {};
     final String carFullName = [(ownerCar['brand'] ?? '').toString().trim(), (ownerCar['model'] ?? '').toString().trim()].where((e) => e.isNotEmpty).join(' ');
     final String color = (ownerCar['color'] ?? '').toString().trim();
@@ -493,7 +608,26 @@ class _SpotReservationScreenState extends State<SpotReservationScreen> {
               ),
             ),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
+          Card(
+            child: ListTile(
+              leading: Icon(Icons.location_on, color: Colors.red.shade700),
+              title: const Text('Posizione esatta dello stallo', style: TextStyle(fontSize: 12, color: Colors.grey)),
+              subtitle: Text(displayAddress, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15, color: Colors.black87)),
+              trailing: _resolvedAddress.isNotEmpty
+                  ? IconButton(
+                      icon: const Icon(Icons.copy),
+                      onPressed: () {
+                        Clipboard.setData(ClipboardData(text: _resolvedAddress));
+                        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Indirizzo copiato')));
+                      },
+                    )
+                  : (_resolvingAddress
+                      ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
+                      : IconButton(icon: const Icon(Icons.refresh), onPressed: _resolveExactAddress)),
+            ),
+          ),
+          const SizedBox(height: 8),
           Card(
             color: _isCancelled ? Colors.red.shade50 : Colors.green.shade50,
             child: ListTile(
@@ -502,22 +636,7 @@ class _SpotReservationScreenState extends State<SpotReservationScreen> {
                 child: Icon(_isCancelled ? Icons.cancel : (_isFreeNow ? Icons.local_parking : Icons.timer), color: Colors.white),
               ),
               title: Text(waitTitle, style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: _isCancelled ? Colors.red.shade900 : Colors.green.shade900)),
-              subtitle: Text(_isCancelled ? 'Veicolo non partito entro il limite.' : (_isFreeNow ? 'Pronto per essere occupato.' : 'Conducente in uscita dallo stallo.')),
-            ),
-          ),
-          const SizedBox(height: 8),
-          Card(
-            child: ListTile(
-              leading: Icon(Icons.location_on, color: Colors.red.shade700),
-              title: const Text('Indirizzo specifico', style: TextStyle(fontSize: 12, color: Colors.grey)),
-              subtitle: Text(address, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15, color: Colors.black87)),
-              trailing: IconButton(
-                icon: const Icon(Icons.copy),
-                onPressed: () {
-                  Clipboard.setData(ClipboardData(text: address));
-                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Indirizzo copiato')));
-                },
-              ),
+              subtitle: Text(_isCancelled ? 'Rilascio annullato o veicolo non partito entro il limite.' : (_isFreeNow ? 'Pronto per essere occupato.' : 'Conducente in uscita dallo stallo.')),
             ),
           ),
           const SizedBox(height: 8),
@@ -606,6 +725,14 @@ class _NavigateToSpotScreenState extends State<NavigateToSpotScreen> {
       final res = await http.get(Uri.parse('${widget.backendBaseUrl}/api/parking/spot/$spotId')).timeout(const Duration(seconds: 8));
       if (res.statusCode == 200 && mounted) {
         final data = json.decode(res.body);
+        if (data['isCancelled'] == true) {
+          _statusTimer?.cancel();
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(backgroundColor: Colors.red.shade700, content: const Text('Prenotazione annullata: lo stallo non è più disponibile.')),
+          );
+          Navigator.pop(context);
+          return;
+        }
         setState(() {
           _isFreeNow = data['isFreeNow'] == true;
           _remainingMinutes = (data['availableInMinutes'] as num?)?.toInt() ?? 0;
@@ -623,7 +750,10 @@ class _NavigateToSpotScreenState extends State<NavigateToSpotScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final String address = (widget.spotData['address'] ?? 'Destinazione stallo').toString();
+    final String rawNavAddr = (widget.spotData['address'] ?? '').toString().trim();
+    final String address = (rawNavAddr.isNotEmpty && !RegExp(r'^\s*-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?\s*$').hasMatch(rawNavAddr))
+        ? rawNavAddr
+        : 'Destinazione stallo prenotato';
     final double? distMeters = _userPos != null ? Geolocator.distanceBetween(_userPos!.latitude, _userPos!.longitude, _destPos.latitude, _destPos.longitude) : null;
     final String distLabel = distMeters == null ? 'Calcolo...' : (distMeters >= 1000 ? '${(distMeters / 1000).toStringAsFixed(1)} km' : '${distMeters.round()} m');
     final String etaLabel = _isFreeNow ? 'Libero ora' : 'Libero tra $_remainingMinutes ${_remainingMinutes == 1 ? "minuto" : "minuti"}';
@@ -830,6 +960,7 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
   }
 
   void _openParkingMeterSheet(BuildContext context, bool showMins, bool isWindowPin, bool isWindowConfirmed) {
+    final bool hasActiveRelease = showMins || isWindowPin;
     showModalBottomSheet(
       context: context,
       backgroundColor: Colors.white,
@@ -850,15 +981,15 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
               ),
               const SizedBox(height: 16),
               _buildMeterActionTile(
-                icon: showMins ? Icons.cancel_outlined : Icons.directions_car_filled_rounded,
-                iconColor: showMins ? Colors.red.shade700 : Colors.deepOrange.shade600,
-                bgColor: showMins ? Colors.red.shade50 : Colors.orange.shade50,
-                title: showMins ? 'Annulla rilascio in corso' : 'Libera parcheggio ora',
-                subtitle: showMins ? 'Riporta lo stallo a occupato (penalità se già prenotato)' : 'Segnala subito che stai per lasciare lo stallo',
+                icon: hasActiveRelease ? Icons.cancel_outlined : Icons.directions_car_filled_rounded,
+                iconColor: hasActiveRelease ? Colors.red.shade700 : Colors.deepOrange.shade600,
+                bgColor: hasActiveRelease ? Colors.red.shade50 : Colors.orange.shade50,
+                title: hasActiveRelease ? 'Annulla rilascio in corso' : 'Libera parcheggio ora',
+                subtitle: hasActiveRelease ? 'Riporta lo stallo a occupato (penalità se già prenotato)' : 'Segnala subito che stai per lasciare lo stallo',
                 enabled: true,
                 onTap: () async {
                   Navigator.pop(ctx);
-                  if (showMins) {
+                  if (hasActiveRelease) {
                     await _confirmAndCancelRelease();
                   } else {
                     await widget.sensorEngine.confirmManualReleaseIntent();

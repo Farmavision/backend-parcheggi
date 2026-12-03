@@ -172,6 +172,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     @Volatile private var lastCallbackWifiSsid: String? = null
     @Volatile private var pendingUnknownWifiSsid: String? = null
     private var lastPromptedWifiSsid: String? = null
+    private var unknownWifiPromptRunnable: Runnable? = null
+    private var unknownWifiCandidateSsid: String? = null
+    private var lastFixedWifiExitMs: Long = 0L
     // [DUAL_TRIGGER_HOME_EXIT_V1]
     private var promptShownForCurrentSession = false
     private var homeExitPromptShownForSession = false
@@ -218,6 +221,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private var inCarDepartureConfirmedForSession = false
     private var departureCountdownRunnable: Runnable? = null
     private var powerUnplugDebounceRunnable: Runnable? = null
+    private var cableUnplugFastFixCount: Int = 0
     private var passedThroughStall = false
     private var lastGeofenceCoords: Pair<Double, Double>? = null
     private var lastGeofenceRadiusMeters: Float = -1f
@@ -398,10 +402,11 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             if (action == WifiManager.WIFI_STATE_CHANGED_ACTION) {
                 val wifiState = intent.getIntExtra(WifiManager.EXTRA_WIFI_STATE, WifiManager.WIFI_STATE_UNKNOWN)
                 if (wifiState == WifiManager.WIFI_STATE_DISABLED || wifiState == WifiManager.WIFI_STATE_DISABLING) {
+                    if (activeWifiIsFixed) lastFixedWifiExitMs = System.currentTimeMillis()
                     activeWifiIsFixed = false
                     lastCallbackWifiSsid = null
                     currentConnectedWifiSsid = null
-                    pendingUnknownWifiSsid = null
+                    cancelPendingUnknownWifiPrompt(dismissNotification = true)
                     prefs.edit().remove("ui_wifi_ssid").apply()
                     gpsRestingAfterAnalysis = false
                     evaluateNoFixedWifiAlgorithm()
@@ -517,6 +522,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         stopAlarmRingtone()
         powerUnplugDebounceRunnable?.let { handler.removeCallbacks(it) }
         deferredChargingCheckRunnable?.let { handler.removeCallbacks(it) }
+        unknownWifiPromptRunnable?.let { handler.removeCallbacks(it) }
         try {
             sensorManager?.unregisterListener(this)
             unregisterReceiver(internalReceiver)
@@ -686,8 +692,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
 
         if (args.containsKey("uiDetectedWifiSsid")) {
-            val uiSsid = (args["uiDetectedWifiSsid"] as? String)?.replace("\"", "")?.trim()
-            if (!uiSsid.isNullOrEmpty() && uiSsid != "<unknown ssid>") {
+            val uiSsid = cleanValidWifiSsid(args["uiDetectedWifiSsid"] as? String)
+            if (uiSsid != null) {
                 lastCallbackWifiSsid = uiSsid
                 ed.putString("ui_wifi_ssid", uiSsid)
             } else if (uiSsid != null && uiSsid.isEmpty() && !isWifiTransportConnected()) {
@@ -830,6 +836,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 isBetaAutoLeavingSoon = false
                 isScheduledLeavingSoon = false
                 clearScheduledStageOneState()
+                ScheduledReleaseEngine.consumeActiveWindowForManualRelease(this, prefs)
                 schedRollbackWatchdogRunnable?.let { handler.removeCallbacks(it) }
                 schedRollbackWatchdogRunnable = null
                 resetBetaApproachState()
@@ -948,13 +955,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             }
         }
         val plugged = batt.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
-        val status = batt.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
-        val hasPlug = (plugged and (BatteryManager.BATTERY_PLUGGED_USB or
-            BatteryManager.BATTERY_PLUGGED_WIRELESS or
-            BatteryManager.BATTERY_PLUGGED_AC)) != 0
-        return hasPlug && (status == BatteryManager.BATTERY_STATUS_CHARGING ||
-            status == BatteryManager.BATTERY_STATUS_FULL ||
-            intent?.action == Intent.ACTION_POWER_CONNECTED)
+        return (plugged and (BatteryManager.BATTERY_PLUGGED_AC or
+            BatteryManager.BATTERY_PLUGGED_USB or
+            BatteryManager.BATTERY_PLUGGED_WIRELESS or 8)) != 0
     }
 
     private fun checkInitialPowerState() {
@@ -1830,6 +1833,26 @@ fun onScheduledStateChanged() {
         }
     }
 
+    private fun cleanValidWifiSsid(raw: String?): String? {
+        val s = raw?.replace("\"", "")?.trim() ?: return null
+        if (s.isEmpty() || s == "0x" || s.equals("<unknown ssid>", ignoreCase = true) || s.equals("unknown ssid", ignoreCase = true)) {
+            return null
+        }
+        return s
+    }
+
+    private fun cancelPendingUnknownWifiPrompt(dismissNotification: Boolean = true) {
+        unknownWifiPromptRunnable?.let { handler.removeCallbacks(it) }
+        unknownWifiPromptRunnable = null
+        unknownWifiCandidateSsid = null
+        pendingUnknownWifiSsid = null
+        if (dismissNotification) {
+            try {
+                (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(WIFI_PROMPT_NOTIF_ID)
+            } catch (_: Exception) {}
+        }
+    }
+
     private fun detectActiveWifiSsid(): String? {
         if (!isWifiTransportConnected()) {
             lastCallbackWifiSsid = null
@@ -1841,8 +1864,8 @@ fun onScheduledStateChanged() {
             val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
             if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val wifiInfo = caps.transportInfo as? WifiInfo
-                val s = wifiInfo?.ssid?.replace("\"", "")?.trim()
-                if (!s.isNullOrEmpty() && s != "<unknown ssid>") {
+                val s = cleanValidWifiSsid(wifiInfo?.ssid)
+                if (s != null) {
                     lastCallbackWifiSsid = s
                     return s
                 }
@@ -1852,18 +1875,18 @@ fun onScheduledStateChanged() {
         try {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             @Suppress("DEPRECATION")
-            val s = wm?.connectionInfo?.ssid?.replace("\"", "")?.trim()
-            if (!s.isNullOrEmpty() && s != "<unknown ssid>") {
+            val s = cleanValidWifiSsid(wm?.connectionInfo?.ssid)
+            if (s != null) {
                 lastCallbackWifiSsid = s
                 return s
             }
         } catch (_: Exception) {}
 
-        val cached = lastCallbackWifiSsid?.replace("\"", "")?.trim()
-        if (!cached.isNullOrEmpty() && cached != "<unknown ssid>") return cached
+        val cached = cleanValidWifiSsid(lastCallbackWifiSsid)
+        if (cached != null) return cached
 
-        val uiSsid = prefs.getString("ui_wifi_ssid", null)?.replace("\"", "")?.trim()
-        if (!uiSsid.isNullOrEmpty() && uiSsid != "<unknown ssid>") return uiSsid
+        val uiSsid = cleanValidWifiSsid(prefs.getString("ui_wifi_ssid", null))
+        if (uiSsid != null) return uiSsid
 
         return null
     }
@@ -1909,7 +1932,7 @@ fun onScheduledStateChanged() {
             val targetState = if (isHomeWifi(ssid)) STATE_AT_HOME else STATE_AT_WORK
             activeWifiIsFixed = true
             anchoredStationaryState = targetState
-            pendingUnknownWifiSsid = null
+            cancelPendingUnknownWifiPrompt(dismissNotification = true)
             noStepGpsCycleCount = 0
             gpsRestingAfterAnalysis = false
             carPromptShownInCurrentBout = false
@@ -1960,6 +1983,9 @@ fun onScheduledStateChanged() {
             persistAndBroadcastState(forceNotification = false)
             return
         }
+        if (activeWifiIsFixed) {
+            lastFixedWifiExitMs = System.currentTimeMillis()
+        }
         activeWifiIsFixed = false
 
         homeRearmRunnable?.let {
@@ -1967,12 +1993,50 @@ fun onScheduledStateChanged() {
             homeRearmRunnable = null
         }
 
-        if (!ssid.isNullOrEmpty() && !isIgnoredWifiSsid(ssid) && !ssid.equals(lastPromptedWifiSsid, ignoreCase = true)) {
-            pendingUnknownWifiSsid = ssid
-            lastPromptedWifiSsid = ssid
-            showUnknownWifiPromptNotification(ssid)
-        } else if (ssid == null) {
-            pendingUnknownWifiSsid = null
+        val blockedForWifiPrompt = isWalking ||
+            userActivityState == STATE_IN_CAR ||
+            (isCarBtConnected && !btDeniedUntilDisconnect) ||
+            (isDeviceCharging && !chargingIgnoredUntilUnplug) ||
+            isLeavingSoonActive ||
+            isScheduledWindowPinActive ||
+            prefs.getBoolean("prompt_release", false) ||
+            (System.currentTimeMillis() - lastFixedWifiExitMs) < 90_000L
+
+        if (ssid.isNullOrEmpty()) {
+            cancelPendingUnknownWifiPrompt(dismissNotification = true)
+        } else if (isIgnoredWifiSsid(ssid) || blockedForWifiPrompt) {
+            cancelPendingUnknownWifiPrompt(dismissNotification = false)
+        } else if (!ssid.equals(lastPromptedWifiSsid, ignoreCase = true)) {
+            if (!ssid.equals(unknownWifiCandidateSsid, ignoreCase = true) || unknownWifiPromptRunnable == null) {
+                unknownWifiPromptRunnable?.let { handler.removeCallbacks(it) }
+                unknownWifiCandidateSsid = ssid
+                val targetSsid = ssid
+                val r = Runnable {
+                    unknownWifiPromptRunnable = null
+                    val curSsid = if (isWifiTransportConnected()) detectActiveWifiSsid() else null
+                    val stillBlocked = isWalking ||
+                        userActivityState == STATE_IN_CAR ||
+                        (isCarBtConnected && !btDeniedUntilDisconnect) ||
+                        (isDeviceCharging && !chargingIgnoredUntilUnplug) ||
+                        isLeavingSoonActive ||
+                        isScheduledWindowPinActive ||
+                        prefs.getBoolean("prompt_release", false)
+                    if (!curSsid.isNullOrEmpty() &&
+                        curSsid.equals(targetSsid, ignoreCase = true) &&
+                        !isHomeWifi(curSsid) &&
+                        !isWorkWifi(curSsid) &&
+                        !isIgnoredWifiSsid(curSsid) &&
+                        !stillBlocked &&
+                        !curSsid.equals(lastPromptedWifiSsid, ignoreCase = true)
+                    ) {
+                        pendingUnknownWifiSsid = curSsid
+                        lastPromptedWifiSsid = curSsid
+                        showUnknownWifiPromptNotification(curSsid)
+                    }
+                }
+                unknownWifiPromptRunnable = r
+                handler.postDelayed(r, 45_000L)
+            }
         }
 
         evaluateNoFixedWifiAlgorithm()
@@ -2601,6 +2665,7 @@ fun onScheduledStateChanged() {
 
     private fun onCarPowerDisconnected() {
         if (isCarBtConnected && !btDeniedUntilDisconnect) {
+            cableUnplugFastFixCount = 0
             if (activeCaptureChannel == "CHARGING_UNPLUG") {
                 stopParkingCaptureSession()
             }
@@ -2608,6 +2673,14 @@ fun onScheduledStateChanged() {
             return
         }
         val shouldRecordParking = (userActivityState == STATE_IN_CAR && inCarDepartureConfirmedForSession)
+        if (shouldRecordParking && cableUnplugFastFixCount >= 2 && !isWalking) {
+            cableUnplugFastFixCount = 0
+            stopParkingCaptureSession()
+            startPassiveInCarLocation()
+            persistAndBroadcastState(forceNotification = false)
+            return
+        }
+        cableUnplugFastFixCount = 0
         stopDepartureCountdown(clearNotif = true)
         inCarDepartureConfirmedForSession = false
         stopPassiveInCarLocation()
@@ -2743,6 +2816,7 @@ fun onScheduledStateChanged() {
 
     private fun startCableUnplugCandidateCapture() {
         stopParkingCaptureSession()
+        cableUnplugFastFixCount = 0
         activeCaptureChannel = "CHARGING_UNPLUG"
         activeCaptureMethod = "AUTO_CHARGING_UNPLUG"
         captureStartElapsedNs = SystemClock.elapsedRealtimeNanos()
@@ -2868,6 +2942,9 @@ fun onScheduledStateChanged() {
                 }
             }
             "CHARGING_UNPLUG" -> {
+                if (relNs >= 2_500_000_000L && loc.accuracy <= 18f && loc.hasSpeed() && instKmh >= 18.0f && !isWalking) {
+                    cableUnplugFastFixCount++
+                }
                 if (loc.accuracy <= 35f && (captureBestFix == null || loc.accuracy < captureBestFix!!.accuracy)) {
                     captureBestFix = loc
                 }
@@ -3935,8 +4012,8 @@ fun onScheduledStateChanged() {
         val handleCaps: (NetworkCapabilities) -> Unit = { caps ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val wifiInfo = caps.transportInfo as? WifiInfo
-                val raw = wifiInfo?.ssid?.replace("\"", "")?.trim()
-                if (!raw.isNullOrEmpty() && raw != "<unknown ssid>") {
+                val raw = cleanValidWifiSsid(wifiInfo?.ssid)
+                if (raw != null) {
                     lastCallbackWifiSsid = raw
                 }
             }
@@ -3944,11 +4021,13 @@ fun onScheduledStateChanged() {
         }
 
         val handleLost: () -> Unit = {
+            val wasFixed = activeWifiIsFixed
             activeWifiIsFixed = false
             lastCallbackWifiSsid = null
             handler.post {
+                if (wasFixed) lastFixedWifiExitMs = System.currentTimeMillis()
                 currentConnectedWifiSsid = null
-                pendingUnknownWifiSsid = null
+                cancelPendingUnknownWifiPrompt(dismissNotification = true)
                 prefs.edit().remove("ui_wifi_ssid").apply()
                 gpsRestingAfterAnalysis = false
                 evaluateNoFixedWifiAlgorithm()
