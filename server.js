@@ -364,14 +364,6 @@ app.post('/api/parking/confirm-release', async (req, res) => {
     const availableInMinutes = isWindowOpenOnly ? null : (Number(req.body.availableInMinutes) > 0 ? Math.round(Number(req.body.availableInMinutes)) : 2);
     const winRem = Number(windowRemainingMinutes) > 0 ? Math.ceil(Number(windowRemainingMinutes)) : (settings.fin_rilascio_min || 30);
     const deltaMinutes = isWindowOpenOnly ? Math.max(5, winRem + 2) : (isSched ? Math.max(baseDelta, availableInMinutes + 5) : baseDelta);
-    if (isSched) {
-      activeScheduledReleases.set(userId, {
-        ruleType: ruleType === 'TODAY' ? 'TODAY' : 'RECURRING',
-        ruleId,
-        occurrenceKey: occurrenceKey || idempotencyKey || `${new Date().toISOString().slice(0, 10)}_${ruleId || 'sched'}`,
-        triggerSource
-      });
-    }
     const now = new Date();
     const deadline = isWindowOpenOnly ? null : new Date(now.getTime() + deltaMinutes * 60 * 1000).toISOString();
     if (useSupabase) {
@@ -404,6 +396,16 @@ app.post('/api/parking/confirm-release', async (req, res) => {
         }
         return res.status(404).json({ error: 'Nessuna auto parcheggiata' });
       }
+    }
+    if (isSched) {
+      activeScheduledReleases.set(userId, {
+        ruleType: ruleType === 'TODAY' ? 'TODAY' : 'RECURRING',
+        ruleId,
+        occurrenceKey: occurrenceKey || idempotencyKey || `${new Date().toISOString().slice(0, 10)}_${ruleId || 'sched'}`,
+        triggerSource
+      });
+    } else {
+      activeScheduledReleases.delete(userId);
     }
     await logAuditEvent(userId, 'PROMPT_ACCEPTED', { triggerSource, meta: { availableInMinutes, deltaMinutes, ruleId, ruleType, occurrenceKey } });
     res.json({ success: true, status: 'LEAVING_SOON', deltaMinutes, verificationDeadline: deadline });

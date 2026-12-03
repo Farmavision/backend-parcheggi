@@ -405,8 +405,7 @@ class SensorFusionEngine extends ChangeNotifier {
     final pendingInCar = snap['promptInCar'] == true;
     if (pendingInCar && !_inCarPromptDeliveredInUi) {
       _inCarPromptDeliveredInUi = true;
-      _bgServiceChannel.invokeMethod('syncConfigToNative', {
-      'manualReleaseConfirmed': true,'clearPromptInCar': true});
+      _bgServiceChannel.invokeMethod('syncConfigToNative', {'clearPromptInCar': true});
       onPromptAreYouInCar?.call();
     } else if (!pendingInCar) {
       _inCarPromptDeliveredInUi = false;
@@ -414,7 +413,9 @@ class SensorFusionEngine extends ChangeNotifier {
 
     _isScheduledWindowPinActive = snap['isScheduledWindowPinActive'] == true;
     _isScheduledWindowPinConfirmed = snap['isScheduledWindowPinConfirmed'] != false;
-    final hasSchedActive = (snap['schedActiveReleaseId']?.toString() ?? '').isNotEmpty;
+    final hasSchedActive = (snap['schedActiveReleaseId']?.toString() ?? '').isNotEmpty ||
+        snap['hasScheduledImminent'] == true ||
+        _isScheduledWindowPinActive;
     final pendingRelease = snap['promptRelease'] == true && !hasSchedActive;
     if (pendingRelease && !_releasePromptDeliveredInUi) {
       _releasePromptDeliveredInUi = true;
@@ -590,10 +591,13 @@ class SensorFusionEngine extends ChangeNotifier {
     _isScheduledWindowPinConfirmed = true;
     currentState = VehicleState.leavingSoon;
     final eta = customMinutes ?? estimatedMinutesToRelease;
-    _bgServiceChannel.invokeMethod('syncConfigToNative', {
-      'confirmLeavingSoon': true,
-      'etaMinutes': eta,
-    });
+    try {
+      await _bgServiceChannel.invokeMethod('syncConfigToNative', {
+        'confirmLeavingSoon': true,
+        'manualReleaseConfirmed': true,
+        'etaMinutes': eta,
+      });
+    } catch (_) {}
     if (onManualReleaseConfirmed != null) await onManualReleaseConfirmed!(eta);
     notifyListeners();
   }

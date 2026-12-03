@@ -406,13 +406,17 @@ object ScheduledReleaseEngine {
         val root = try { JSONObject(raw) } catch (_: Exception) { return }
         val arr = root.optJSONArray("dailyOccurrences") ?: return
         val nowMs = System.currentTimeMillis()
+        val preLeadMs = (getPreNotifyMin(prefs) + 2) * 60_000L
         var changed = false
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
             val st = o.optString("state")
+            if (st == "CONSUMED" || st == "SKIPPED_TODAY" || st == "EXPIRED" || st == "EXPIRED_NO_DEPARTURE") continue
             val sMs = o.optLong("effectiveStartEpochMs")
             val eMs = o.optLong("effectiveEndEpochMs")
-            if ((st == "WINDOW_ACTIVE" || st == "WINDOW_UNCONFIRMED" || st == "CONFIRMED" || st == "PRE_NOTIFIED") && nowMs in (sMs - 15 * 60_000L)..eMs) {
+            val inActiveOrPre = (nowMs in (sMs - preLeadMs)..eMs) ||
+                ((st == "WINDOW_ACTIVE" || st == "CONFIRMED" || st == "NOTIFIED") && nowMs <= eMs && nowMs >= (sMs - 45 * 60_000L))
+            if (inActiveOrPre) {
                 o.put("state", "CONSUMED")
                 o.put("consumedAtEpochMs", nowMs)
                 changed = true
@@ -420,8 +424,14 @@ object ScheduledReleaseEngine {
         }
         if (changed) {
             root.put("updatedAtEpochMs", nowMs)
-            prefs.edit().putString(STORE_KEY, root.toString()).apply()
+            prefs.edit()
+                .putString(STORE_KEY, root.toString())
+                .remove(ACTIVE_REL_ID_KEY)
+                .remove(ACTIVE_RULE_TYPE_KEY)
+                .remove(ACTIVE_OCC_KEY)
+                .apply()
             cancelPreNotification(ctx)
+            reconcileAndSchedule(ctx, prefs)
         }
     }
 
@@ -495,11 +505,10 @@ object ScheduledReleaseEngine {
         if (st == "CONSUMED" || st == "SKIPPED_TODAY" || st == "EXPIRED" || st == "EXPIRED_NO_DEPARTURE") return false
         val sMs = o.optLong("effectiveStartEpochMs")
         val eMs = o.optLong("effectiveEndEpochMs")
-        if (nowMs > eMs) return false
-        if (st == "WINDOW_ACTIVE") return nowMs >= sMs
-        if (st == "CONFIRMED") return nowMs >= (sMs - (preMin + 2) * 60_000L)
+        if (nowMs < sMs || nowMs > eMs) return false
+        if (st == "WINDOW_ACTIVE" || st == "CONFIRMED") return true
         if (timeoutMode == "SKIP_TODAY") return false
-        return nowMs >= sMs
+        return true
     }
 
     @Synchronized
@@ -514,6 +523,51 @@ object ScheduledReleaseEngine {
             if (isOccurrenceUnlockableAt(o, nowMs, preMin, tMode)) return true
         }
         return false
+    }
+
+    @Synchronized
+    fun hasImminentOrActiveOccurrence(ctx: Context, prefs: SharedPreferences): Boolean {
+        val raw = prefs.getString(STORE_KEY, null) ?: return false
+        val root = try { JSONObject(raw) } catch (_: Exception) { return false }
+        val arr = root.optJSONArray("dailyOccurrences") ?: return false
+        val nowMs = System.currentTimeMillis()
+        val preMin = getPreNotifyMin(prefs)
+        val tMode = getTimeoutMode(prefs)
+        val leadMs = (preMin + 1) * 60_000L
+        val maxPostponeLeadMs = 45 * 60_000L
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if (isOccurrenceUnlockableAt(o, nowMs, preMin, tMode)) return true
+            val st = o.optString("state")
+            if (st == "CONSUMED" || st == "SKIPPED_TODAY" || st == "EXPIRED" || st == "EXPIRED_NO_DEPARTURE") continue
+            val sMs = o.optLong("effectiveStartEpochMs")
+            val eMs = o.optLong("effectiveEndEpochMs")
+            if (nowMs < sMs && nowMs <= eMs) {
+                if (nowMs >= (sMs - leadMs)) return true
+                if ((st == "CONFIRMED" || st == "NOTIFIED" || st == "POSTPONED") && nowMs >= (sMs - maxPostponeLeadMs)) return true
+            }
+        }
+        return false
+    }
+
+    @Synchronized
+    fun getNextWindowStartDelayMs(ctx: Context, prefs: SharedPreferences): Long? {
+        val raw = prefs.getString(STORE_KEY, null) ?: return null
+        val root = try { JSONObject(raw) } catch (_: Exception) { return null }
+        val arr = root.optJSONArray("dailyOccurrences") ?: return null
+        val nowMs = System.currentTimeMillis()
+        var minDelay: Long? = null
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val st = o.optString("state")
+            if (st == "CONSUMED" || st == "SKIPPED_TODAY" || st == "EXPIRED" || st == "EXPIRED_NO_DEPARTURE") continue
+            val sMs = o.optLong("effectiveStartEpochMs")
+            if (sMs > nowMs) {
+                val d = sMs - nowMs
+                if (minDelay == null || d < minDelay) minDelay = d
+            }
+        }
+        return minDelay
     }
 
     @Synchronized

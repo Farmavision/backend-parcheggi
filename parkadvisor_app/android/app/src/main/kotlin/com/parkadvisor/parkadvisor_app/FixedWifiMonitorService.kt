@@ -594,6 +594,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             "dMinRipartenzaM" to getDMinRipartenzaM(),
             "schedStoreJson" to (prefs.getString(ScheduledReleaseEngine.STORE_KEY, "") ?: ""),
             "schedActiveReleaseId" to (prefs.getString(ScheduledReleaseEngine.ACTIVE_REL_ID_KEY, "") ?: ""),
+            "hasScheduledImminent" to ScheduledReleaseEngine.hasImminentOrActiveOccurrence(this, prefs),
             "isCharging" to isDeviceCharging,
             "departureCountdownActive" to (departureCountdownRemainingSec > 0),
             "departureCountdownSec" to departureCountdownRemainingSec,
@@ -800,9 +801,18 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
         if (args["confirmLeavingSoon"] == true) {
             ed.putBoolean("prompt_release", false)
+            ed.remove(ScheduledReleaseEngine.ACTIVE_REL_ID_KEY)
+            ed.remove(ScheduledReleaseEngine.ACTIVE_RULE_TYPE_KEY)
+            ed.remove(ScheduledReleaseEngine.ACTIVE_OCC_KEY)
             cancelPromptNotification()
             cancelGracePeriodRearm()
             isLeavingSoonActive = true
+            isBetaAutoLeavingSoon = false
+            isScheduledLeavingSoon = false
+            clearScheduledStageOneState()
+            schedRollbackWatchdogRunnable?.let { handler.removeCallbacks(it) }
+            schedRollbackWatchdogRunnable = null
+            ScheduledReleaseEngine.consumeActiveWindowForManualRelease(this, prefs)
             promptShownForCurrentSession = true
             homeExitPromptShownForSession = true
             awaitingGeofenceExitBeforeTrigger2 = false
@@ -1212,8 +1222,30 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
     }
 
-fun onScheduledStateChanged() {
+    private var schedNextStartRunnable: Runnable? = null
+
+    private fun scheduleExactNextWindowTick() {
+        schedNextStartRunnable?.let { handler.removeCallbacks(it) }
+        schedNextStartRunnable = null
+        val delayMs = ScheduledReleaseEngine.getNextWindowStartDelayMs(this, prefs) ?: return
+        if (delayMs > 6 * 3600_000L) return
+        val r = Runnable { onScheduledStateChanged() }
+        schedNextStartRunnable = r
+        handler.postDelayed(r, delayMs.coerceAtLeast(100L) + 120L)
+    }
+
+    fun onScheduledStateChanged() {
         handler.post {
+            if (isOnFixedWifi()) {
+                schedHomeExitReadyForMacro = false
+            }
+            if (ScheduledReleaseEngine.hasImminentOrActiveOccurrence(this, prefs)) {
+                if (prefs.getBoolean("prompt_release", false)) {
+                    prefs.edit().putBoolean("prompt_release", false).apply()
+                }
+                cancelPromptNotification()
+            }
+            scheduleExactNextWindowTick()
             syncScheduledWindowEmptyPin()
             if (hasActiveParking() && !isLeavingSoonActive && ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs)) {
                 updateGeofenceApproachMonitor(triggerImmediateCheck = true)
@@ -1249,6 +1281,9 @@ fun onScheduledStateChanged() {
         if (isLeavingSoonActive) return
         val winHit = ScheduledReleaseEngine.getActiveWindowOccurrence(this, prefs)
         if (winHit != null) {
+            if (isOnFixedWifi()) {
+                schedHomeExitReadyForMacro = false
+            }
             if (schedHomeExitReadyForMacro && !isOnFixedWifi()) {
                 val freshD = getFreshDistanceFromCarMeters(30L)
                 if (freshD != null && freshD <= ScheduledReleaseEngine.getMacroRadiusM(prefs)) {
@@ -1434,6 +1469,14 @@ fun onScheduledStateChanged() {
                 updateGeofenceApproachMonitor(triggerImmediateCheck = true)
                 return
             }
+        } else if (ScheduledReleaseEngine.hasImminentOrActiveOccurrence(this, prefs)) {
+            schedHomeExitReadyForMacro = true
+            homeExitPromptShownForSession = true
+            prefs.edit().putBoolean("prompt_release", false).apply()
+            cancelPromptNotification()
+            applyApproachLocationRequest(2)
+            updateGeofenceApproachMonitor(triggerImmediateCheck = true)
+            return
         }
         if (isScheduledWindowPinActive) return
         homeExitPromptShownForSession = true
@@ -3652,7 +3695,7 @@ fun onScheduledStateChanged() {
     }
 
     private fun triggerReleaseConfirmationPrompt() {
-        if (isOnFixedWifi() || isLeavingSoonActive || isScheduledWindowPinActive || userActivityState == STATE_IN_CAR || (isCarBtConnected && !btDeniedUntilDisconnect) || (isDeviceCharging && !chargingIgnoredUntilUnplug) || ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs)) return
+        if (isOnFixedWifi() || isLeavingSoonActive || isScheduledWindowPinActive || userActivityState == STATE_IN_CAR || (isCarBtConnected && !btDeniedUntilDisconnect) || (isDeviceCharging && !chargingIgnoredUntilUnplug) || ScheduledReleaseEngine.hasImminentOrActiveOccurrence(this, prefs)) return
         if (isBetaTester()) {
             // [BETA_GEOFENCE_V1] I Beta Tester usano il Precision Gate GPS in evaluateDistanceToParkedCar
             if (userActivityState == STATE_MOVING) applyApproachLocationRequest(2)
@@ -3675,6 +3718,7 @@ fun onScheduledStateChanged() {
     }
 
     private fun handleBetaAutoConfirmRelease() {
+        if (isScheduledWindowPinActive || ScheduledReleaseEngine.hasImminentOrActiveOccurrence(this, prefs)) return
         prefs.edit().putBoolean("prompt_release", false).apply()
         cancelPromptNotification()
         cancelGracePeriodRearm()
@@ -3708,7 +3752,17 @@ fun onScheduledStateChanged() {
     }
 
     private fun handleUserConfirmRelease() {
-        prefs.edit().putBoolean("prompt_release", false).apply()
+        isScheduledLeavingSoon = false
+        clearScheduledStageOneState()
+        schedRollbackWatchdogRunnable?.let { handler.removeCallbacks(it) }
+        schedRollbackWatchdogRunnable = null
+        ScheduledReleaseEngine.consumeActiveWindowForManualRelease(this, prefs)
+        prefs.edit()
+            .putBoolean("prompt_release", false)
+            .remove(ScheduledReleaseEngine.ACTIVE_REL_ID_KEY)
+            .remove(ScheduledReleaseEngine.ACTIVE_RULE_TYPE_KEY)
+            .remove(ScheduledReleaseEngine.ACTIVE_OCC_KEY)
+            .apply()
         cancelPromptNotification()
         cancelGracePeriodRearm()
         isLeavingSoonActive = true
