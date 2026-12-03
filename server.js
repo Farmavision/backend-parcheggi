@@ -205,9 +205,24 @@ async function ensureAndAdjustUserCredits(externalUserId, deltaAmount, transacti
   return newBalance;
 }
 
+const activeApproachTracker = new Map();
+const finalGraceGrantedSpots = new Set();
+
+function parseDbUtcMs(ts) {
+  if (!ts) return Date.now();
+  const s = String(ts).trim();
+  const norm = (s.endsWith('Z') || /[+-]\d{2}:?\d{2}$/.test(s)) ? s : (s.replace(' ', 'T') + 'Z');
+  const ms = new Date(norm).getTime();
+  if (!Number.isNaN(ms)) return ms;
+  const fallback = new Date(s).getTime();
+  return Number.isNaN(fallback) ? Date.now() : fallback;
+}
+
 async function processExpiredReleaseVerifications() {
   if (!useSupabase) return;
-  const nowIso = new Date().toISOString();
+  const now = new Date();
+  const nowMs = now.getTime();
+  const nowIso = now.toISOString();
   const { data: expired } = await supabase.from('parking_spots').select('*')
     .in('status', ['LEAVING_SOON', 'RESERVED']).not('verification_deadline', 'is', null).lt('verification_deadline', nowIso);
   if (!expired || expired.length === 0) return;
@@ -215,13 +230,44 @@ async function processExpiredReleaseVerifications() {
   const settings = await getSystemSettings();
   const penalty = Math.abs(settings.penalty_false_release || 15);
   for (const spot of expired) {
+    const spotEtaNum = spot.available_in_minutes != null ? Number(spot.available_in_minutes) : null;
+    const updMs = spot.updated_at ? parseDbUtcMs(spot.updated_at) : 0;
+    const confMs = spot.confirmed_at ? parseDbUtcMs(spot.confirmed_at) : 0;
+    const recentlyApproachingNearCar = spotEtaNum !== null && spotEtaNum > 0 && spotEtaNum <= 2 &&
+      updMs > 0 && (nowMs - updMs) <= 120000 &&
+      ((confMs > 0 && (updMs - confMs) >= 15000) || activeScheduledReleases.has(spot.user_id));
+
+    if (recentlyApproachingNearCar && !finalGraceGrantedSpots.has(spot.id)) {
+      finalGraceGrantedSpots.add(spot.id);
+      const graceDeadlineIso = new Date(nowMs + 3 * 60 * 1000).toISOString();
+      await supabase.from('parking_spots').update({
+        verification_deadline: graceDeadlineIso
+      }).eq('id', spot.id);
+      await logAuditEvent(spot.user_id, 'ANTIFRAUD_GRACE_EXTENDED', {
+        triggerSource: 'NEAR_CAR_FINAL_GRACE',
+        spotId: spot.id,
+        meta: { availableInMinutes: spotEtaNum, newDeadline: graceDeadlineIso, addedMinutes: 3 }
+      });
+      continue;
+    }
+
+    finalGraceGrantedSpots.delete(spot.id);
+    activeScheduledReleases.delete(spot.user_id);
+    activeApproachTracker.delete(spot.user_id);
     await supabase.from('parking_spots').update({
       status: 'OCCUPIED', available_in_minutes: 0, confirmed_at: null, verification_deadline: null, updated_at: nowIso
     }).eq('id', spot.id);
     if (spot.available_in_minutes !== null) {
-      await ensureAndAdjustUserCredits(spot.user_id, -penalty, 'PENALTY_FALSE_RELEASE', spot.id);
-    } else {
-      activeScheduledReleases.delete(spot.user_id);
+      const newBal = await ensureAndAdjustUserCredits(spot.user_id, -penalty, 'PENALTY_FALSE_RELEASE', spot.id);
+      await logCreditLedger(spot.user_id, -penalty, newBal, 'PENALTY_FALSE_RELEASE', {
+        spotId: spot.id,
+        note: 'Penalità mancato rilascio entro scadenza verifica'
+      });
+      await logAuditEvent(spot.user_id, 'PENALTY_APPLIED', {
+        triggerSource: 'VERIFICATION_DEADLINE_EXPIRED',
+        spotId: spot.id,
+        meta: { penalty: -penalty, newBalance: newBal, lastEta: spot.available_in_minutes }
+      });
     }
   }
 }
@@ -363,7 +409,7 @@ app.post('/api/parking/confirm-release', async (req, res) => {
     const isWindowOpenOnly = (triggerSource === 'SCHEDULED_WINDOW_OPEN' || isUnconfirmedWindow || req.body.availableInMinutes === null);
     const availableInMinutes = isWindowOpenOnly ? null : (Number(req.body.availableInMinutes) > 0 ? Math.round(Number(req.body.availableInMinutes)) : 2);
     const winRem = Number(windowRemainingMinutes) > 0 ? Math.ceil(Number(windowRemainingMinutes)) : (settings.fin_rilascio_min || 30);
-    const deltaMinutes = isWindowOpenOnly ? Math.max(5, winRem + 2) : (isSched ? Math.max(baseDelta, availableInMinutes + 5) : baseDelta);
+    const deltaMinutes = isWindowOpenOnly ? Math.max(5, winRem + 2) : (isSched ? Math.max(baseDelta + 3, availableInMinutes + 7) : Math.max(baseDelta, availableInMinutes + 3));
     const now = new Date();
     const deadline = isWindowOpenOnly ? null : new Date(now.getTime() + deltaMinutes * 60 * 1000).toISOString();
     if (useSupabase) {
@@ -407,6 +453,16 @@ app.post('/api/parking/confirm-release', async (req, res) => {
     } else {
       activeScheduledReleases.delete(userId);
     }
+    if (isWindowOpenOnly || availableInMinutes === null) {
+      activeApproachTracker.delete(userId);
+    } else {
+      activeApproachTracker.set(userId, {
+        startedAtMs: now.getTime(),
+        minEtaSeen: availableInMinutes,
+        isSched,
+        extensionsCount: 0
+      });
+    }
     await logAuditEvent(userId, 'PROMPT_ACCEPTED', { triggerSource, meta: { availableInMinutes, deltaMinutes, ruleId, ruleType, occurrenceKey } });
     res.json({ success: true, status: 'LEAVING_SOON', deltaMinutes, verificationDeadline: deadline });
   } catch (err) {
@@ -418,7 +474,7 @@ app.post('/api/parking/cancel-release', async (req, res) => {
   try {
     const { userId, cancelReason } = req.body;
     const triggerSource = cancelReason || req.body.triggerSource || 'BETA_AUTO_REVOKE';
-    if (userId) activeScheduledReleases.delete(userId);
+    if (userId) { activeScheduledReleases.delete(userId); activeApproachTracker.delete(userId); }
     if (!userId) return res.status(400).json({ error: 'userId richiesto' });
     let reverted = false;
     let wasReserved = false;
@@ -475,16 +531,65 @@ app.post('/api/parking/leaving', async (req, res) => {
   try {
     const { userId } = req.body;
     const cleanEta = Math.max(1, Math.round(Number(req.body?.availableInMinutes) || 2));
+    let deadlineExtended = false;
+    let effectiveDeadline = null;
     if (userId) {
+      const now = new Date();
+      const nowMs = now.getTime();
+      const nowIso = now.toISOString();
       if (useSupabase) {
-        await supabase.from('parking_spots').update({
-          available_in_minutes: cleanEta, updated_at: new Date().toISOString()
-        }).eq('user_id', userId).in('status', ['LEAVING_SOON', 'RESERVED']);
+        const { data: spots } = await supabase.from('parking_spots')
+          .select('id, status, available_in_minutes, confirmed_at, verification_deadline')
+          .eq('user_id', userId).in('status', ['LEAVING_SOON', 'RESERVED'])
+          .order('updated_at', { ascending: false }).limit(1);
+        const spot = spots && spots[0];
+        if (spot) {
+          const prevEta = spot.available_in_minutes != null ? Number(spot.available_in_minutes) : null;
+          const isSched = activeScheduledReleases.has(userId);
+          let tracker = activeApproachTracker.get(userId);
+          if (!tracker) {
+            tracker = {
+              startedAtMs: spot.confirmed_at ? parseDbUtcMs(spot.confirmed_at) : nowMs,
+              minEtaSeen: (prevEta != null && prevEta > 0) ? prevEta : cleanEta,
+              isSched,
+              extensionsCount: 0
+            };
+            activeApproachTracker.set(userId, tracker);
+          }
+          const updatePayload = { available_in_minutes: cleanEta, updated_at: nowIso };
+          effectiveDeadline = spot.verification_deadline;
+
+          const progressedCloser = (cleanEta < tracker.minEtaSeen) || (prevEta === null);
+          if (progressedCloser && spot.verification_deadline) {
+            tracker.minEtaSeen = Math.min(tracker.minEtaSeen, cleanEta);
+            const curDeadlineMs = parseDbUtcMs(spot.verification_deadline);
+            const baseStartMs = spot.confirmed_at ? parseDbUtcMs(spot.confirmed_at) : tracker.startedAtMs;
+            const graceBufferMin = (isSched || tracker.isSched) ? 6 : 5;
+            const maxCapMin = (isSched || tracker.isSched) ? 22 : 18;
+            const desiredMs = nowMs + (cleanEta + graceBufferMin) * 60 * 1000;
+            const maxAllowedMs = baseStartMs + maxCapMin * 60 * 1000;
+            const nextDeadlineMs = Math.min(maxAllowedMs, Math.max(curDeadlineMs, desiredMs));
+            if (nextDeadlineMs > curDeadlineMs + 15000) {
+              tracker.extensionsCount = (tracker.extensionsCount || 0) + 1;
+              effectiveDeadline = new Date(nextDeadlineMs).toISOString();
+              updatePayload.verification_deadline = effectiveDeadline;
+              deadlineExtended = true;
+            }
+          }
+          await supabase.from('parking_spots').update(updatePayload).eq('id', spot.id);
+          if (deadlineExtended) {
+            await logAuditEvent(userId, 'APPROACH_DEADLINE_EXTENDED', {
+              triggerSource: (isSched || tracker.isSched) ? 'SCHEDULED_GPS_APPROACH' : 'GPS_APPROACH',
+              spotId: spot.id,
+              meta: { prevEta, newEta: cleanEta, verificationDeadline: effectiveDeadline, extensionsCount: tracker.extensionsCount }
+            });
+          }
+        }
       } else if (typeof db !== 'undefined' && db) {
         db.prepare("UPDATE parking_spots SET available_in_minutes = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND status IN ('LEAVING_SOON', 'RESERVED')").run(cleanEta, userId);
       }
     }
-    res.json({ success: true, status: 'LEAVING_SOON', availableInMinutes: cleanEta });
+    res.json({ success: true, status: 'LEAVING_SOON', availableInMinutes: cleanEta, deadlineExtended, verificationDeadline: effectiveDeadline });
   } catch (err) {
     res.status(500).json({ error: 'Errore leaving' });
   }
@@ -514,6 +619,8 @@ app.post('/api/parking/release', async (req, res) => {
     let schedRuleType = null;
     const schedInfo = activeScheduledReleases.get(userId) || (String(req.body?.triggerSource || '').startsWith('SCHEDULED_') ? { ruleType: req.body?.ruleType === 'TODAY' ? 'TODAY' : 'RECURRING', occurrenceKey: req.body?.occurrenceKey || spotId } : null);
     activeScheduledReleases.delete(userId);
+    activeApproachTracker.delete(userId);
+    if (spotId) finalGraceGrantedSpots.delete(spotId);
     if (schedInfo) {
       const dedupK = `${userId}_${schedInfo.occurrenceKey || spotId}`;
       if (!rewardedScheduledOccurrences.has(dedupK)) {
