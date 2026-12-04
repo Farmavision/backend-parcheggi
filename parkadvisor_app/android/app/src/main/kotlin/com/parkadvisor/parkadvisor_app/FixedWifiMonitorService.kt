@@ -95,6 +95,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         const val STATE_STILL = "still"
         const val STATE_MOVING = "moving"
         const val STATE_IN_CAR = "inCar"
+        const val NO_STEP_GPS_WINDOW_ACTIVE_PARKING_SEC = 90
+        const val NO_STEP_GPS_WINDOW_DEFAULT_SEC = 45
+        const val NO_STEP_GPS_WINDOW_CONFIRM_CYCLE_SEC = 30
 
         @Volatile var instance: FixedWifiMonitorService? = null
         @Volatile var uiStateListener: ((HashMap<String, Any?>) -> Unit)? = null
@@ -124,7 +127,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 "anchoredSteps" to 0,
                 "nPassi" to p.getInt("n_passi", 50).coerceIn(5, 500),
                 "t0PassiSec" to p.getInt("t0_passi_sec", 30).coerceIn(5, 300),
-                "tGpsNoStepSec" to p.getInt("tgps_senzapasso_sec", 30).coerceIn(10, 180),
+                "tGpsNoStepSec" to if (hasParked) NO_STEP_GPS_WINDOW_ACTIVE_PARKING_SEC else NO_STEP_GPS_WINDOW_DEFAULT_SEC,
                 "tCountdownSec" to p.getInt("t_countdown_sec", 30).coerceIn(5, 120),
                 "autoReleaseDelaySec" to p.getInt("auto_release_delay_s", 60).coerceIn(5, 600),
                 "kRetroProiezioneParcheggio" to (try { p.getFloat("k_retro_proiezione_parcheggio", 1.0f) } catch (_: Exception) { 1.0f }).coerceIn(0.0f, 2.5f).toDouble(),
@@ -707,9 +710,6 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         (args["carBtMac"] as? String)?.trim()?.let {
             if (it.isNotEmpty()) ed.putString("car_bt_mac", it.uppercase())
         }
-        (args["tGpsNoStepSec"] as? Number)?.let {
-            ed.putInt("tgps_senzapasso_sec", it.toInt().coerceIn(10, 180))
-        }
         (args["geofenceRadiusM"] as? Number)?.let {
             ed.putInt("geofence_radius_m", it.toInt().coerceIn(20, 2000))
         }
@@ -921,7 +921,14 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         return buildSnapshotMap()
     }
 
-    private fun getTGpsNoStepSec(): Int = prefs.getInt("tgps_senzapasso_sec", 30).coerceIn(10, 180)
+    private fun getTGpsNoStepSec(): Int {
+        if (noStepGpsCycleCount >= 1) return NO_STEP_GPS_WINDOW_CONFIRM_CYCLE_SEC
+        return if (hasActiveParking()) {
+            NO_STEP_GPS_WINDOW_ACTIVE_PARKING_SEC
+        } else {
+            NO_STEP_GPS_WINDOW_DEFAULT_SEC
+        }
+    }
     private fun getGeofenceRadiusMeters(): Float = prefs.getInt("geofence_radius_m", 100).coerceIn(20, 2000).toFloat()
     private fun getNPassi(): Int = prefs.getInt("n_passi", 50).coerceIn(5, 500)
     private fun getT0PassiSec(): Int = prefs.getInt("t0_passi_sec", 30).coerceIn(5, 300)
@@ -2226,23 +2233,27 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         var netMeters = 0f
         var minReliableDisp = 25f
 
-        if (gpsWindowSamples.size >= 2) {
-            val first = gpsWindowSamples.first()
-            val last = gpsWindowSamples.last()
+        val evalSamples = gpsWindowSamples.lastOrNull()?.let { lastSample ->
+            gpsWindowSamples.filter { (lastSample.timestampMs - it.timestampMs) <= 30_000L }
+        } ?: emptyList()
+
+        if (evalSamples.size >= 2) {
+            val first = evalSamples.first()
+            val last = evalSamples.last()
             val elapsedSec = max(1L, (last.timestampMs - first.timestampMs) / 1000L)
             val distArr = FloatArray(1)
             Location.distanceBetween(first.lat, first.lon, last.lat, last.lon, distArr)
             netMeters = distArr[0]
             val netAvgKmh = (netMeters / elapsedSec) * 3.6f
-            val dopplerAvgKmh = gpsWindowSamples.map { it.speedKmh }.average().toFloat()
+            val dopplerAvgKmh = evalSamples.map { it.speedKmh }.average().toFloat()
             minReliableDisp = max(25f, first.accuracy + last.accuracy)
             vMedia = if (netMeters > minReliableDisp) max(netAvgKmh, dopplerAvgKmh) else dopplerAvgKmh
 
-            val tail = gpsWindowSamples.takeLast(2)
+            val tail = evalSamples.takeLast(2)
             vIst = tail.map { it.speedKmh }.average().toFloat()
-        } else if (gpsWindowSamples.size == 1) {
-            vMedia = gpsWindowSamples.first().speedKmh
-            vIst = gpsWindowSamples.first().speedKmh
+        } else if (evalSamples.size == 1) {
+            vMedia = evalSamples.first().speedKmh
+            vIst = evalSamples.first().speedKmh
         }
 
         currentSpeedKmh = vIst
@@ -3528,7 +3539,6 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                                 }
                             }
                         }
-                        syncInt("tgps_senzapasso_sec", 10, 180, 30)
                         syncInt("n_passi", 5, 500, 50)
                         syncInt("t0_passi_sec", 5, 300, 30)
                         syncInt("geofence_radius_m", 20, 2000, 100)
