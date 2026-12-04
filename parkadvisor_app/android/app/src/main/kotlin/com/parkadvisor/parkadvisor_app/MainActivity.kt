@@ -23,42 +23,39 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterActivity() {
     private var bgChannel: MethodChannel? = null
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+    private fun applyLockscreenPresentationFlags(keepScreenOn: Boolean) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
-            (getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.requestDismissKeyguard(this, null)
         } else {
             @Suppress("DEPRECATION")
             window.addFlags(
                 WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
-                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
             )
         }
+        if (keepScreenOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val fromDep = intent?.getBooleanExtra("from_departure_fullscreen", false) == true
+        applyLockscreenPresentationFlags(keepScreenOn = fromDep)
         startBgServiceIfPermitted()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.getBooleanExtra("from_departure_fullscreen", false)) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                setShowWhenLocked(true)
-                setTurnScreenOn(true)
-                (getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.requestDismissKeyguard(this, null)
-            } else {
-                @Suppress("DEPRECATION")
-                window.addFlags(
-                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
-                        WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-                )
-            }
-        }
+        val fromDep = intent.getBooleanExtra("from_departure_fullscreen", false)
         val snap = FixedWifiMonitorService.instance?.refreshAndGetSnapshot()
             ?: FixedWifiMonitorService.buildFallbackSnapshot(this)
+        val depActive = fromDep || (snap["departureCountdownActive"] == true)
+        applyLockscreenPresentationFlags(keepScreenOn = depActive)
         bgChannel?.invokeMethod("onNativeStateUpdated", snap)
     }
 
@@ -70,6 +67,7 @@ class MainActivity : FlutterActivity() {
         pushForegroundWifiHintIfAvailable()
         val snap = FixedWifiMonitorService.instance?.refreshAndGetSnapshot()
             ?: FixedWifiMonitorService.buildFallbackSnapshot(this)
+        applyLockscreenPresentationFlags(keepScreenOn = (snap["departureCountdownActive"] == true))
         bgChannel?.invokeMethod("onNativeStateUpdated", snap)
     }
 

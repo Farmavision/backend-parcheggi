@@ -76,6 +76,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _sensorEngine.setAppForegroundState(true);
+      _syncDepartureFullScreenAlert();
     } else if (state == AppLifecycleState.paused) {
       _sensorEngine.setAppForegroundState(false);
     }
@@ -112,9 +113,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _initApp() async {
     unawaited(_loadLocalAndRemoteUser());
     await _sensorEngine.initialize();
+    if (mounted) {
+      _syncDepartureFullScreenAlert();
+    }
     try {
       await Future.delayed(const Duration(milliseconds: 500));
-      await const MethodChannel('parknow/bg_service').invokeMethod('requestFullScreenIntentPermission');
+      if (!_sensorEngine.departureCountdownActive) {
+        await const MethodChannel('parknow/bg_service').invokeMethod('requestFullScreenIntentPermission');
+      }
     } catch (_) {}
   }
 
@@ -208,6 +214,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         }
         showGeneralDialog(
           context: context,
+          useRootNavigator: true,
           barrierDismissible: false,
           barrierColor: const Color(0xF2121629),
           transitionDuration: const Duration(milliseconds: 220),
@@ -347,6 +354,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           _departureAlertCtx = null;
         });
       });
+      WidgetsBinding.instance.ensureVisualUpdate();
     } else if (!_sensorEngine.departureCountdownActive && _isDepartureAlertOpen) {
       final ctx = _departureAlertCtx;
       _departureAlertCtx = null;
@@ -527,6 +535,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           content: const Text('Ripartenza confermata: parcheggio liberato sulla mappa.'),
         ),
       );
+    }
+  
+    if (isNativeAutoRelease) {
+      Future.delayed(const Duration(seconds: 3), () {
+        if (mounted) _loadLocalAndRemoteUser();
+      });
     }
   }
 

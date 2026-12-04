@@ -67,7 +67,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         const val PREFS_NAME = "parknow_native_store"
         const val CHANNEL_FG = "parknow_fg_service_v1"
         const val CHANNEL_ALERT = "parknow_urgent_alarm_v4"
-        const val CHANNEL_DEPARTURE_FS = "parknow_departure_fullscreen_v1"
+        const val CHANNEL_DEPARTURE_FS = "parknow_departure_fullscreen_v2"
         // [LIVE_NOTIFICATIONS_V1]
         const val CHANNEL_SILENT = "parknow_silent_info_v1"
         const val FG_NOTIF_ID = 4101
@@ -757,6 +757,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 val recentlyReleased = (System.currentTimeMillis() - lastLocalReleaseMs) < 45_000L
                 val allowSyncWrite = isSim || (!recentlyReleased && userActivityState != STATE_IN_CAR && (!hadBefore || existingSrc != "auto"))
                 if (allowSyncWrite) {
+                    clearPendingServerReleaseQueue()
                     val prevCoords = getParkedLatLon()
                     val coordsChanged = prevCoords == null ||
                         abs(prevCoords.first - lat) > 0.00015 ||
@@ -1080,11 +1081,41 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
     }
 
+    private var departureAlertWakeLock: android.os.PowerManager.WakeLock? = null
+    @Volatile private var releaseFlushInFlight: Boolean = false
+
+    private fun wakeScreenForDepartureAlert() {
+        if (isAppInForeground) return
+        try {
+            releaseDepartureWakeLock()
+            val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager ?: return
+            @Suppress("DEPRECATION")
+            val wl = pm.newWakeLock(
+                android.os.PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                    android.os.PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                    android.os.PowerManager.ON_AFTER_RELEASE,
+                "parknow:departure_alert_wl"
+            )
+            wl.setReferenceCounted(false)
+            wl.acquire(8_000L)
+            departureAlertWakeLock = wl
+        } catch (_: Exception) {}
+    }
+
+    private fun releaseDepartureWakeLock() {
+        try {
+            val wl = departureAlertWakeLock
+            departureAlertWakeLock = null
+            if (wl != null && wl.isHeld) wl.release()
+        } catch (_: Exception) {}
+    }
+
     private fun stopDepartureCountdown(clearNotif: Boolean = true) {
         departureCountdownRunnable?.let { handler.removeCallbacks(it) }
         departureCountdownRunnable = null
         departureCountdownRemainingSec = 0
         departureTriggerSource = ""
+        releaseDepartureWakeLock()
         prefs.edit().putBoolean("prompt_in_car", false).apply()
         if (clearNotif) {
             cancelInCarPromptNotification()
@@ -1130,6 +1161,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         } else {
             baseCountdown
         }
+        wakeScreenForDepartureAlert()
         showDepartureCountdownNotification(departureCountdownRemainingSec, isInitial = true)
         persistAndBroadcastState(forceNotification = true)
 
@@ -3283,6 +3315,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         detectionMethod: String,
         telemetry: JSONObject
     ) {
+        clearPendingServerReleaseQueue()
         stopParkingCaptureSession()
         lastMovingStateMs = 0L
         passedThroughStall = false
@@ -3868,6 +3901,13 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         cancelPromptNotification()
         cancelInCarPromptNotification()
         triggerServerRelease(0)
+        schedRollbackWatchdogRunnable?.let { handler.removeCallbacks(it) }
+        schedRollbackWatchdogRunnable = null
+        isBetaAutoLeavingSoon = false
+        isScheduledLeavingSoon = false
+        clearScheduledStageOneState()
+        resetBetaApproachState()
+        ScheduledReleaseEngine.consumeActiveWindowForManualRelease(this, prefs)
         showDepartureReleasedNotification()
         resetSessionFlagsAndClearParking()
         if (userActivityState == STATE_IN_CAR) {
@@ -3898,6 +3938,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun persistAndBroadcastState(forceNotification: Boolean) {
+        if (!releaseFlushInFlight && !hasActiveParking() && prefs.contains("pending_server_release_body")) {
+            flushPendingServerReleaseIfAny()
+        }
         try {
             val ed = prefs.edit()
                 .putString("user_state", userActivityState)
@@ -4360,27 +4403,92 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 }
             }.toString()
         }
+        val isFinalRelease = (minutes <= 0)
+        if (isFinalRelease) {
+            prefs.edit()
+                .putString("pending_server_release_body", body)
+                .putLong("pending_server_release_ts", System.currentTimeMillis())
+                .apply()
+        }
+        executeServerReleaseRequest(endpoint, body, isFinalRelease)
+    }
+
+    private fun clearPendingServerReleaseQueue() {
+        prefs.edit()
+            .remove("pending_server_release_body")
+            .remove("pending_server_release_ts")
+            .apply()
+    }
+
+    private fun flushPendingServerReleaseIfAny() {
+        if (releaseFlushInFlight) return
+        val pendingBody = prefs.getString("pending_server_release_body", null) ?: return
+        if (hasActiveParking()) {
+            clearPendingServerReleaseQueue()
+            return
+        }
+        val ts = prefs.getLong("pending_server_release_ts", 0L)
+        val ageMs = System.currentTimeMillis() - ts
+        if (ts <= 0L || ageMs > 15 * 60_000L) {
+            clearPendingServerReleaseQueue()
+            return
+        }
+        executeServerReleaseRequest("https://parknow-api.onrender.com/api/parking/release", pendingBody, isFinalRelease = true)
+    }
+
+    private fun executeServerReleaseRequest(endpoint: String, body: String, isFinalRelease: Boolean) {
         Thread {
-            val delays = longArrayOf(0L, 2_500L, 4_500L)
-            for (d in delays) {
-                if (d > 0L) {
-                    try { Thread.sleep(d) } catch (_: Exception) {}
-                }
-                var ok = false
-                try {
-                    val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                        requestMethod = "POST"
-                        connectTimeout = 9000
-                        readTimeout = 9000
-                        setRequestProperty("Content-Type", "application/json")
-                        doOutput = true
+            if (isFinalRelease) releaseFlushInFlight = true
+            var wl: android.os.PowerManager.WakeLock? = null
+            try {
+                if (isFinalRelease) {
+                    val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+                    wl = pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "parknow:server_release_wl")?.apply {
+                        setReferenceCounted(false)
+                        acquire(75_000L)
                     }
-                    conn.outputStream.use { it.write(body.toByteArray()) }
-                    val code = conn.responseCode
-                    conn.disconnect()
-                    if (code in 200..299 || code == 404) ok = true
+                }
+            } catch (_: Exception) {}
+            try {
+                val delays = if (isFinalRelease) {
+                    longArrayOf(0L, 2_500L, 5_000L, 8_000L, 12_000L, 18_000L, 25_000L)
+                } else {
+                    longArrayOf(0L, 2_500L, 4_500L)
+                }
+                for (d in delays) {
+                    if (d > 0L) {
+                        try { Thread.sleep(d) } catch (_: Exception) {}
+                        if (isFinalRelease && hasActiveParking()) {
+                            clearPendingServerReleaseQueue()
+                            break
+                        }
+                    }
+                    var ok = false
+                    try {
+                        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                            requestMethod = "POST"
+                            connectTimeout = 9000
+                            readTimeout = 9000
+                            setRequestProperty("Content-Type", "application/json")
+                            doOutput = true
+                        }
+                        conn.outputStream.use { it.write(body.toByteArray()) }
+                        val code = conn.responseCode
+                        conn.disconnect()
+                        if (code in 200..299 || code == 404) ok = true
+                    } catch (_: Exception) {}
+                    if (ok) {
+                        if (isFinalRelease) {
+                            clearPendingServerReleaseQueue()
+                        }
+                        break
+                    }
+                }
+            } finally {
+                if (isFinalRelease) releaseFlushInFlight = false
+                try {
+                    if (wl != null && wl.isHeld) wl.release()
                 } catch (_: Exception) {}
-                if (ok) break
             }
         }.start()
     }
@@ -4419,15 +4527,14 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 .setPriority(NotificationCompat.PRIORITY_MAX)
                 .setCategory(NotificationCompat.CATEGORY_ALARM)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
                 .setOngoing(true)
                 .setAutoCancel(false)
                 .setOnlyAlertOnce(!isInitial)
                 .setContentIntent(fullScreenPi)
+                .setFullScreenIntent(fullScreenPi, true)
                 .addAction(0, "NEGA", denyPi)
-
-            if (isInitial) {
-                builder.setFullScreenIntent(fullScreenPi, true)
-            }
+                .addAction(0, "APRI", fullScreenPi)
 
             (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
                 .notify(IN_CAR_PROMPT_NOTIF_ID, builder.build())
@@ -4478,7 +4585,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                     enableVibration(true)
                     if (depSound != null) setSound(depSound, depAttr)
                 }
-                (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(depCh)
+                val depNm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                try { depNm.deleteNotificationChannel("parknow_departure_fullscreen_v1") } catch (_: Exception) {}
+                depNm.createNotificationChannel(depCh)
             } catch (_: Exception) {}
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val fgChannel = NotificationChannel(CHANNEL_FG, "Monitoraggio Stato Utente", NotificationManager.IMPORTANCE_LOW)
