@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'scheduled_release_models.dart';
 
@@ -7,13 +8,31 @@ class ScheduledReleaseEntryCard extends StatefulWidget {
   State<ScheduledReleaseEntryCard> createState() => _ScheduledReleaseEntryCardState();
 }
 
-class _ScheduledReleaseEntryCardState extends State<ScheduledReleaseEntryCard> {
+class _ScheduledReleaseEntryCardState extends State<ScheduledReleaseEntryCard> with WidgetsBindingObserver {
   ScheduledReleaseAdminConfig _cfg = const ScheduledReleaseAdminConfig();
   int _todayN = 0, _recN = 0;
   bool _loading = true;
+  Timer? _pollTimer;
 
   @override
-  void initState() { super.initState(); _refresh(remote: true); }
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _refresh(remote: true);
+    _pollTimer = Timer.periodic(const Duration(seconds: 5), (_) => _refresh(remote: false));
+  }
+
+  @override
+  void dispose() {
+    _pollTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _refresh(remote: false);
+  }
 
   Future<void> _refresh({bool remote = false}) async {
     final cfg = await ScheduledReleaseRepository.loadAdminConfig(refreshRemote: remote);
@@ -59,12 +78,30 @@ class ScheduledReleaseFindCarButton extends StatefulWidget {
   State<ScheduledReleaseFindCarButton> createState() => _ScheduledReleaseFindCarButtonState();
 }
 
-class _ScheduledReleaseFindCarButtonState extends State<ScheduledReleaseFindCarButton> {
+class _ScheduledReleaseFindCarButtonState extends State<ScheduledReleaseFindCarButton> with WidgetsBindingObserver {
   ScheduledReleaseAdminConfig _cfg = const ScheduledReleaseAdminConfig();
   String? _nextHhMm;
+  Timer? _pollTimer;
 
   @override
-  void initState() { super.initState(); _refresh(remote: true); }
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _refresh(remote: true);
+    _pollTimer = Timer.periodic(const Duration(seconds: 5), (_) => _refresh(remote: false));
+  }
+
+  @override
+  void dispose() {
+    _pollTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _refresh(remote: false);
+  }
 
   Future<void> _refresh({bool remote = false}) async {
     final cfg = await ScheduledReleaseRepository.loadAdminConfig(refreshRemote: remote);
@@ -72,7 +109,7 @@ class _ScheduledReleaseFindCarButtonState extends State<ScheduledReleaseFindCarB
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     String? badge;
     for (final o in st.dailyOccurrences) {
-      if (o.effectiveEndEpochMs > nowMs && o.state != 'SKIPPED_TODAY' && o.state != 'CONSUMED' && o.state != 'EXPIRED') {
+      if (o.effectiveEndEpochMs > nowMs && o.state != 'SKIPPED_TODAY' && o.state != 'CONSUMED' && o.state != 'EXPIRED' && o.state != 'EXPIRED_NO_DEPARTURE') {
         final dt = DateTime.fromMillisecondsSinceEpoch(o.effectiveStartEpochMs);
         badge = '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
         break;
@@ -108,26 +145,41 @@ class ScheduledReleaseScreen extends StatefulWidget {
   State<ScheduledReleaseScreen> createState() => _ScheduledReleaseScreenState();
 }
 
-class _ScheduledReleaseScreenState extends State<ScheduledReleaseScreen> with SingleTickerProviderStateMixin {
+class _ScheduledReleaseScreenState extends State<ScheduledReleaseScreen> with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late TabController _tabCtrl;
   late ScheduledReleaseAdminConfig _cfg;
   ScheduledReleaseStore _store = ScheduledReleaseStore.empty();
   bool _loading = true;
+  Timer? _liveTimer;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _cfg = widget.initialConfig ?? const ScheduledReleaseAdminConfig();
     _tabCtrl = TabController(length: 2, vsync: this, initialIndex: widget.initialTabIndex.clamp(0, 1))..addListener(() { if (mounted) setState(() {}); });
-    _load();
+    _load(remote: true);
+    _liveTimer = Timer.periodic(const Duration(seconds: 4), (_) => _load(remote: false));
   }
   @override
-  void dispose() { _tabCtrl.dispose(); super.dispose(); }
+  void dispose() {
+    _liveTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    _tabCtrl.dispose();
+    super.dispose();
+  }
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _load(remote: false);
+  }
 
-  Future<void> _load() async {
-    final cfg = await ScheduledReleaseRepository.loadAdminConfig(refreshRemote: true);
+  Future<void> _load({bool remote = true}) async {
+    final cfg = await ScheduledReleaseRepository.loadAdminConfig(refreshRemote: remote);
     final st = await ScheduledReleaseRepository.loadStore(cfg);
-    if (mounted) setState(() { _cfg = cfg; _store = st; _loading = false; });
+    if (!mounted) return;
+    if (_loading || st.toJsonString() != _store.toJsonString()) {
+      setState(() { _cfg = cfg; _store = st; _loading = false; });
+    }
   }
 
   Future<void> _persist(ScheduledReleaseStore next, {String? resetId}) async {
@@ -150,13 +202,18 @@ class _ScheduledReleaseScreenState extends State<ScheduledReleaseScreen> with Si
     final hit = _store.dailyOccurrences.where((o) => o.occurrenceKey == key).toList();
     if (hit.isEmpty) return const SizedBox.shrink();
     final o = hit.first;
+    final isDone = o.state == 'CONSUMED' && o.completedAtEpochMs != null && o.completedAtEpochMs! > 0;
+    final pDt = DateTime.fromMillisecondsSinceEpoch(o.effectiveStartEpochMs);
+    final pHhMm = '${pDt.hour.toString().padLeft(2, '0')}:${pDt.minute.toString().padLeft(2, '0')}';
     final map = {
       'CONFIRMED': ('Confermata · in ascolto uscita / movimento', Colors.green.shade800),
       'PRE_NOTIFIED': ('Pre-notifica inviata · in attesa conferma', Colors.amber.shade900),
-      'POSTPONED': ('Posticipata oggi', Colors.orange.shade900),
+      'POSTPONED': ('Posticipata oggi alle $pHhMm', Colors.orange.shade900),
       'WINDOW_ACTIVE': ('Finestra attiva · pronta al rilascio', Colors.deepOrange.shade800),
       'WINDOW_UNCONFIRMED': ('Finestra attiva · in attesa conferma/uscita (PIN ?)', Colors.orange.shade800),
-      'CONSUMED': ('PIN rilascio con ETA dinamico attivato oggi', Colors.teal.shade800),
+      'CONSUMED': isDone
+          ? ('Rilascio completato · chiusa per oggi', Colors.green.shade800)
+          : ('PIN rilascio con ETA dinamico attivato oggi', Colors.teal.shade800),
       'SKIPPED_TODAY': ('Saltata per oggi', Colors.grey.shade700),
       'EXPIRED': ('Finestra scaduta oggi', Colors.grey.shade600),
       'EXPIRED_NO_DEPARTURE': ('Scaduta senza uscita oggi', Colors.grey.shade600),

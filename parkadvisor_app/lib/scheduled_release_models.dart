@@ -179,11 +179,11 @@ class RecurringRule {
 class DailyOccurrence {
   final String occurrenceKey, ruleId, ruleType, occurrenceDate, baseStartTime, state;
   final int effectiveStartEpochMs, effectiveEndEpochMs, lockedDurationMin, postponeCount;
-  final int? confirmedAtEpochMs, consumedAtEpochMs;
-  const DailyOccurrence({required this.occurrenceKey, required this.ruleId, required this.ruleType, required this.occurrenceDate, required this.baseStartTime, required this.effectiveStartEpochMs, required this.effectiveEndEpochMs, required this.lockedDurationMin, required this.postponeCount, required this.state, this.confirmedAtEpochMs, this.consumedAtEpochMs});
-  DailyOccurrence copyWith({int? effectiveStartEpochMs, int? effectiveEndEpochMs, int? lockedDurationMin, String? state}) => DailyOccurrence(occurrenceKey: occurrenceKey, ruleId: ruleId, ruleType: ruleType, occurrenceDate: occurrenceDate, baseStartTime: baseStartTime, effectiveStartEpochMs: effectiveStartEpochMs ?? this.effectiveStartEpochMs, effectiveEndEpochMs: effectiveEndEpochMs ?? this.effectiveEndEpochMs, lockedDurationMin: lockedDurationMin ?? this.lockedDurationMin, postponeCount: postponeCount, state: state ?? this.state, confirmedAtEpochMs: confirmedAtEpochMs, consumedAtEpochMs: consumedAtEpochMs);
-  factory DailyOccurrence.fromJson(Map<String, dynamic> j) => DailyOccurrence(occurrenceKey: j['occurrenceKey']?.toString() ?? '', ruleId: j['ruleId']?.toString() ?? '', ruleType: j['ruleType']?.toString() == 'TODAY' ? 'TODAY' : 'RECURRING', occurrenceDate: j['occurrenceDate']?.toString() ?? '', baseStartTime: j['baseStartTime']?.toString() ?? '08:00', effectiveStartEpochMs: _asInt(j['effectiveStartEpochMs'], 0), effectiveEndEpochMs: _asInt(j['effectiveEndEpochMs'], 0), lockedDurationMin: _asInt(j['lockedDurationMin'], 30), postponeCount: _asInt(j['postponeCount'], 0), state: j['state']?.toString() ?? 'PENDING', confirmedAtEpochMs: j['confirmedAtEpochMs'] == null ? null : _asInt(j['confirmedAtEpochMs'], 0), consumedAtEpochMs: j['consumedAtEpochMs'] == null ? null : _asInt(j['consumedAtEpochMs'], 0));
-  Map<String, dynamic> toJson() => {'occurrenceKey': occurrenceKey, 'ruleId': ruleId, 'ruleType': ruleType, 'occurrenceDate': occurrenceDate, 'baseStartTime': baseStartTime, 'effectiveStartEpochMs': effectiveStartEpochMs, 'effectiveEndEpochMs': effectiveEndEpochMs, 'lockedDurationMin': lockedDurationMin, 'postponeCount': postponeCount, 'state': state, 'confirmedAtEpochMs': confirmedAtEpochMs, 'consumedAtEpochMs': consumedAtEpochMs};
+  final int? confirmedAtEpochMs, consumedAtEpochMs, completedAtEpochMs;
+  const DailyOccurrence({required this.occurrenceKey, required this.ruleId, required this.ruleType, required this.occurrenceDate, required this.baseStartTime, required this.effectiveStartEpochMs, required this.effectiveEndEpochMs, required this.lockedDurationMin, required this.postponeCount, required this.state, this.confirmedAtEpochMs, this.consumedAtEpochMs, this.completedAtEpochMs});
+  DailyOccurrence copyWith({int? effectiveStartEpochMs, int? effectiveEndEpochMs, int? lockedDurationMin, String? state, int? completedAtEpochMs}) => DailyOccurrence(occurrenceKey: occurrenceKey, ruleId: ruleId, ruleType: ruleType, occurrenceDate: occurrenceDate, baseStartTime: baseStartTime, effectiveStartEpochMs: effectiveStartEpochMs ?? this.effectiveStartEpochMs, effectiveEndEpochMs: effectiveEndEpochMs ?? this.effectiveEndEpochMs, lockedDurationMin: lockedDurationMin ?? this.lockedDurationMin, postponeCount: postponeCount, state: state ?? this.state, confirmedAtEpochMs: confirmedAtEpochMs, consumedAtEpochMs: consumedAtEpochMs, completedAtEpochMs: completedAtEpochMs ?? this.completedAtEpochMs);
+  factory DailyOccurrence.fromJson(Map<String, dynamic> j) => DailyOccurrence(occurrenceKey: j['occurrenceKey']?.toString() ?? '', ruleId: j['ruleId']?.toString() ?? '', ruleType: j['ruleType']?.toString() == 'TODAY' ? 'TODAY' : 'RECURRING', occurrenceDate: j['occurrenceDate']?.toString() ?? '', baseStartTime: j['baseStartTime']?.toString() ?? '08:00', effectiveStartEpochMs: _asInt(j['effectiveStartEpochMs'], 0), effectiveEndEpochMs: _asInt(j['effectiveEndEpochMs'], 0), lockedDurationMin: _asInt(j['lockedDurationMin'], 30), postponeCount: _asInt(j['postponeCount'], 0), state: j['state']?.toString() ?? 'PENDING', confirmedAtEpochMs: j['confirmedAtEpochMs'] == null ? null : _asInt(j['confirmedAtEpochMs'], 0), consumedAtEpochMs: j['consumedAtEpochMs'] == null ? null : _asInt(j['consumedAtEpochMs'], 0), completedAtEpochMs: j['completedAtEpochMs'] == null ? null : _asInt(j['completedAtEpochMs'], 0));
+  Map<String, dynamic> toJson() => {'occurrenceKey': occurrenceKey, 'ruleId': ruleId, 'ruleType': ruleType, 'occurrenceDate': occurrenceDate, 'baseStartTime': baseStartTime, 'effectiveStartEpochMs': effectiveStartEpochMs, 'effectiveEndEpochMs': effectiveEndEpochMs, 'lockedDurationMin': lockedDurationMin, 'postponeCount': postponeCount, 'state': state, 'confirmedAtEpochMs': confirmedAtEpochMs, 'consumedAtEpochMs': consumedAtEpochMs, 'completedAtEpochMs': completedAtEpochMs};
 }
 
 class ScheduledReleaseStore {
@@ -218,20 +218,29 @@ class ScheduledReleaseStore {
     return (tot ~/ 1440) > 0 ? '$s (+1g)' : s;
   }
 
-  ScheduledReleaseStore reconcileForNow(ScheduledReleaseAdminConfig cfg, {String? forceResetRuleId}) {
+  static bool _isTodayTerminalState(String st) =>
+      st == 'CONSUMED' || st == 'EXPIRED' || st == 'EXPIRED_NO_DEPARTURE' || st == 'SKIPPED_TODAY';
+
+  ScheduledReleaseStore reconcileForNow(ScheduledReleaseAdminConfig cfg, {String? forceResetRuleId, String? activeReleaseRuleId}) {
     final now = DateTime.now(), nowMs = now.millisecondsSinceEpoch, todayIso = ItalianHolidayCalendar.formatIsoDate(now);
     const keepMs = 60 * 60 * 1000;
-    final keptToday = todayRules.where((r) => r.validForDate == todayIso || (nowMs - (computeStartDateTime(r.validForDate, r.startTime).millisecondsSinceEpoch + cfg.finRilascioMin * 60000)) <= keepMs).toList();
+    final candidateToday = todayRules.where((r) => r.validForDate == todayIso).toList();
     final occMap = <String, DailyOccurrence>{for (final o in dailyOccurrences) if ((nowMs - o.effectiveEndEpochMs) <= keepMs || o.occurrenceDate == todayIso) o.occurrenceKey: o};
     final activeT = <String>{}, activeR = <String>{};
-    for (final tr in keptToday.where((r) => r.validForDate == todayIso)) {
+    for (final tr in candidateToday) {
       final k = '${todayIso}_${tr.id}';
-      if (!tr.enabled) { if (occMap[k]?.state != 'CONSUMED') occMap.remove(k); continue; }
+      if (!tr.enabled) {
+        final curSt = occMap[k]?.state ?? '';
+        if (!_isTodayTerminalState(curSt)) occMap.remove(k);
+        continue;
+      }
       activeT.add(tr.id);
       final stMs = computeStartDateTime(todayIso, tr.startTime).millisecondsSinceEpoch, dur = cfg.finRilascioMin, prev = occMap[k];
       final fast = (stMs - nowMs) <= 2 * 60000;
       if (prev == null || forceResetRuleId == tr.id || prev.baseStartTime != tr.startTime) {
-        occMap[k] = DailyOccurrence(occurrenceKey: k, ruleId: tr.id, ruleType: 'TODAY', occurrenceDate: todayIso, baseStartTime: tr.startTime, effectiveStartEpochMs: stMs, effectiveEndEpochMs: stMs + dur * 60000, lockedDurationMin: dur, postponeCount: 0, state: fast ? 'CONFIRMED' : 'PENDING', confirmedAtEpochMs: fast ? nowMs : null);
+        if (stMs + dur * 60000 > nowMs) {
+          occMap[k] = DailyOccurrence(occurrenceKey: k, ruleId: tr.id, ruleType: 'TODAY', occurrenceDate: todayIso, baseStartTime: tr.startTime, effectiveStartEpochMs: stMs, effectiveEndEpochMs: stMs + dur * 60000, lockedDurationMin: dur, postponeCount: 0, state: fast ? 'CONFIRMED' : 'PENDING', confirmedAtEpochMs: fast ? nowMs : null);
+        }
       }
     }
     for (final rr in recurringRules) {
@@ -246,7 +255,25 @@ class ScheduledReleaseStore {
         occMap[k] = prev.copyWith(effectiveStartEpochMs: stMs, effectiveEndEpochMs: stMs + dur * 60000, lockedDurationMin: dur);
       }
     }
-    occMap.removeWhere((_, o) => o.occurrenceDate == todayIso && o.state != 'CONSUMED' && (o.ruleType == 'TODAY' ? !activeT.contains(o.ruleId) : !activeR.contains(o.ruleId)));
+    occMap.removeWhere((_, o) => o.occurrenceDate == todayIso && (o.ruleType == 'TODAY' ? (!_isTodayTerminalState(o.state) && !activeT.contains(o.ruleId)) : (o.state != 'CONSUMED' && !activeR.contains(o.ruleId))));
+    final keptToday = candidateToday.where((tr) {
+      final occ = occMap['${todayIso}_${tr.id}'];
+      if (occ != null) {
+        final closedConsumed = occ.state == 'CONSUMED' &&
+            ((occ.completedAtEpochMs != null && occ.completedAtEpochMs! > 0) ||
+             (activeReleaseRuleId != null && activeReleaseRuleId != tr.id));
+        if (nowMs >= occ.effectiveEndEpochMs ||
+            occ.state == 'EXPIRED' ||
+            occ.state == 'EXPIRED_NO_DEPARTURE' ||
+            occ.state == 'SKIPPED_TODAY' ||
+            closedConsumed) {
+          return false;
+        }
+        return true;
+      }
+      final fallbackEndMs = computeStartDateTime(todayIso, tr.startTime).millisecondsSinceEpoch + cfg.finRilascioMin * 60000;
+      return nowMs < fallbackEndMs;
+    }).toList();
     return ScheduledReleaseStore(updatedAtEpochMs: nowMs, todayRules: [...keptToday]..sort((a, b) => a.startTime.compareTo(b.startTime)), recurringRules: [...recurringRules]..sort((a, b) => a.startTime.compareTo(b.startTime)), dailyOccurrences: occMap.values.toList()..sort((a, b) => a.effectiveStartEpochMs.compareTo(b.effectiveStartEpochMs)));
   }
 }
@@ -277,18 +304,51 @@ class ScheduledReleaseRepository {
   static Future<ScheduledReleaseStore> loadStore(ScheduledReleaseAdminConfig cfg) async {
     final prefs = await SharedPreferences.getInstance();
     var raw = prefs.getString(storePrefsKey);
+    String? activeRelId;
     try {
       final snap = await _bgChannel.invokeMethod('getNativeStateSnapshot');
-      if (snap is Map && snap['schedStoreJson'] is String && (snap['schedStoreJson'] as String).trim().isNotEmpty) {
-        final nRaw = snap['schedStoreJson'] as String;
-        if (ScheduledReleaseStore.fromJsonString(nRaw).updatedAtEpochMs >= ScheduledReleaseStore.fromJsonString(raw).updatedAtEpochMs) { raw = nRaw; await prefs.setString(storePrefsKey, nRaw); }
+      if (snap is Map) {
+        activeRelId = (snap['schedActiveReleaseId'] as String?) ?? '';
+        if (snap['schedStoreJson'] is String && (snap['schedStoreJson'] as String).trim().isNotEmpty) {
+          final nRaw = snap['schedStoreJson'] as String;
+          if (ScheduledReleaseStore.fromJsonString(nRaw).updatedAtEpochMs >= ScheduledReleaseStore.fromJsonString(raw).updatedAtEpochMs) {
+            raw = nRaw;
+            await prefs.setString(storePrefsKey, nRaw);
+          }
+        }
       }
     } catch (_) {}
-    return ScheduledReleaseStore.fromJsonString(raw).reconcileForNow(cfg);
+    return ScheduledReleaseStore.fromJsonString(raw).reconcileForNow(cfg, activeReleaseRuleId: activeRelId);
   }
 
   static Future<ScheduledReleaseStore> saveAndReschedule(ScheduledReleaseStore next, ScheduledReleaseAdminConfig cfg, {String? forceResetRuleId}) async {
-    final rec = next.reconcileForNow(cfg, forceResetRuleId: forceResetRuleId);
+    String? activeRelId;
+    var mergedOccs = List<DailyOccurrence>.from(next.dailyOccurrences);
+    try {
+      final snap = await _bgChannel.invokeMethod('getNativeStateSnapshot');
+      if (snap is Map) {
+        activeRelId = (snap['schedActiveReleaseId'] as String?) ?? '';
+        final nRaw = snap['schedStoreJson'] as String?;
+        if (nRaw != null && nRaw.trim().isNotEmpty) {
+          final nStore = ScheduledReleaseStore.fromJsonString(nRaw);
+          final byKey = <String, DailyOccurrence>{for (final o in mergedOccs) o.occurrenceKey: o};
+          for (final no in nStore.dailyOccurrences) {
+            if (no.ruleId != forceResetRuleId) {
+              byKey[no.occurrenceKey] = no;
+            }
+          }
+          mergedOccs = byKey.values.toList();
+        }
+      }
+    } catch (_) {}
+    final mergedStore = ScheduledReleaseStore(
+      schemaVersion: next.schemaVersion,
+      updatedAtEpochMs: next.updatedAtEpochMs,
+      todayRules: next.todayRules,
+      recurringRules: next.recurringRules,
+      dailyOccurrences: mergedOccs,
+    );
+    final rec = mergedStore.reconcileForNow(cfg, forceResetRuleId: forceResetRuleId, activeReleaseRuleId: activeRelId);
     final js = rec.toJsonString();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(storePrefsKey, js);
@@ -296,8 +356,9 @@ class ScheduledReleaseRepository {
       final res = await _bgChannel.invokeMethod('syncConfigToNative', {'schedStoreJson': js, 'schedAdminConfigJson': jsonEncode(cfg.toMap()), 'rescheduleScheduledRules': true});
       if (res is Map && res['schedStoreJson'] is String && (res['schedStoreJson'] as String).trim().isNotEmpty) {
         final nRaw = res['schedStoreJson'] as String;
+        final nAct = (res['schedActiveReleaseId'] as String?) ?? activeRelId;
         await prefs.setString(storePrefsKey, nRaw);
-        return ScheduledReleaseStore.fromJsonString(nRaw);
+        return ScheduledReleaseStore.fromJsonString(nRaw).reconcileForNow(cfg, activeReleaseRuleId: nAct);
       }
     } catch (_) {}
     return rec;

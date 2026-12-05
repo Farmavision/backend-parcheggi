@@ -1623,6 +1623,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             .remove(ScheduledReleaseEngine.ACTIVE_RULE_TYPE_KEY)
             .remove(ScheduledReleaseEngine.ACTIVE_OCC_KEY)
             .apply()
+        ScheduledReleaseEngine.consumeActiveWindowForManualRelease(this, prefs)
         cancelServerRelease(reason)
         persistAndBroadcastState(forceNotification = false)
     }

@@ -172,7 +172,9 @@ object ScheduledReleaseEngine {
             val oState = o.optString("state", "PENDING")
             if (oDate == iso) {
                 val curStart = activeSpecsToday[k]
-                if (curStart == null && oState != "CONSUMED") {
+                val isTodayTerminal = o.optString("ruleType") == "TODAY" &&
+                    (oState == "CONSUMED" || oState == "EXPIRED" || oState == "EXPIRED_NO_DEPARTURE" || oState == "SKIPPED_TODAY")
+                if (curStart == null && oState != "CONSUMED" && !isTodayTerminal) {
                     if (oState == "PRE_NOTIFIED") cancelPreNotification(ctx)
                     continue
                 }
@@ -279,6 +281,46 @@ object ScheduledReleaseEngine {
                 if (nowMs < eMs && endWakeMs < nextAlarmMs) nextAlarmMs = endWakeMs
             }
             outOccs.put(o)
+        }
+
+        val activeRelIdNow = prefs.getString(ACTIVE_REL_ID_KEY, null)
+        val prunedToday = JSONArray()
+        val rawTodayArr = root.optJSONArray("todayRules") ?: JSONArray()
+        var todayPrunedChanged = false
+        for (ti in 0 until rawTodayArr.length()) {
+            val tr = rawTodayArr.optJSONObject(ti) ?: continue
+            if (tr.optString("validForDate") != iso) {
+                todayPrunedChanged = true
+                continue
+            }
+            val trId = tr.optString("id")
+            val trOcc = occMap["${iso}_$trId"]
+            if (trOcc != null) {
+                val trSt = trOcc.optString("state", "PENDING")
+                val trEnd = trOcc.optLong("effectiveEndEpochMs", 0L)
+                val isClosedConsumed = (trSt == "CONSUMED") &&
+                    (trOcc.optLong("completedAtEpochMs", 0L) > 0L || activeRelIdNow != trId)
+                val isDead = (nowMs >= trEnd) ||
+                    trSt == "EXPIRED" ||
+                    trSt == "EXPIRED_NO_DEPARTURE" ||
+                    trSt == "SKIPPED_TODAY" ||
+                    isClosedConsumed
+                if (isDead) {
+                    todayPrunedChanged = true
+                    continue
+                }
+            } else {
+                val fallbackEnd = computeStartMs(iso, tr.optString("startTime", "08:00")) + finMin * 60_000L
+                if (nowMs >= fallbackEnd) {
+                    todayPrunedChanged = true
+                    continue
+                }
+            }
+            prunedToday.put(tr)
+        }
+        root.put("todayRules", prunedToday)
+        if (todayPrunedChanged) {
+            root.put("updatedAtEpochMs", nowMs)
         }
 
         // Pianifica risveglio per la mezzanotte successiva se ci sono regole ricorrenti
@@ -552,26 +594,61 @@ object ScheduledReleaseEngine {
     }
 
     @Synchronized
+    @Synchronized
     fun consumeActiveWindowForManualRelease(ctx: Context, prefs: SharedPreferences) {
         val raw = prefs.getString(STORE_KEY, null) ?: return
         val root = try { JSONObject(raw) } catch (_: Exception) { return }
         val arr = root.optJSONArray("dailyOccurrences") ?: return
         val nowMs = System.currentTimeMillis()
+        val iso = todayIso(Calendar.getInstance())
         val preLeadMs = (getPreNotifyMin(prefs) + 2) * 60_000L
+        val actOcc = prefs.getString(ACTIVE_OCC_KEY, null)
+        val actRelId = prefs.getString(ACTIVE_REL_ID_KEY, null)
         var changed = false
+        val closedTodayIds = mutableSetOf<String>()
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
             val st = o.optString("state")
-            if (st == "CONSUMED" || st == "SKIPPED_TODAY" || st == "EXPIRED" || st == "EXPIRED_NO_DEPARTURE") continue
+            val oKey = o.optString("occurrenceKey")
+            val rId = o.optString("ruleId")
+            val rType = o.optString("ruleType", "RECURRING")
+            if (st == "SKIPPED_TODAY" || st == "EXPIRED" || st == "EXPIRED_NO_DEPARTURE") continue
+            if (st == "CONSUMED") {
+                if (o.optString("occurrenceDate") == iso && o.optLong("completedAtEpochMs", 0L) <= 0L) {
+                    o.put("completedAtEpochMs", nowMs)
+                    if (rType == "TODAY") closedTodayIds.add(rId)
+                    changed = true
+                } else if (rType == "TODAY") {
+                    closedTodayIds.add(rId)
+                }
+                continue
+            }
             val sMs = o.optLong("effectiveStartEpochMs")
             val eMs = o.optLong("effectiveEndEpochMs")
             val inActiveOrPre = (nowMs in (sMs - preLeadMs)..eMs) ||
-                ((st == "WINDOW_ACTIVE" || st == "CONFIRMED" || st == "NOTIFIED") && nowMs <= eMs && nowMs >= (sMs - 45 * 60_000L))
+                ((st == "WINDOW_ACTIVE" || st == "CONFIRMED" || st == "PRE_NOTIFIED" || st == "NOTIFIED") && nowMs <= eMs && nowMs >= (sMs - 45 * 60_000L)) ||
+                (!actOcc.isNullOrBlank() && oKey == actOcc) ||
+                (!actRelId.isNullOrBlank() && rId == actRelId)
             if (inActiveOrPre) {
                 o.put("state", "CONSUMED")
                 o.put("consumedAtEpochMs", nowMs)
+                o.put("completedAtEpochMs", nowMs)
+                if (rType == "TODAY") closedTodayIds.add(rId)
                 changed = true
             }
+        }
+        if (closedTodayIds.isNotEmpty()) {
+            val tArr = root.optJSONArray("todayRules") ?: JSONArray()
+            val nextToday = JSONArray()
+            for (i in 0 until tArr.length()) {
+                val r = tArr.optJSONObject(i) ?: continue
+                if (closedTodayIds.contains(r.optString("id"))) {
+                    changed = true
+                    continue
+                }
+                nextToday.put(r)
+            }
+            root.put("todayRules", nextToday)
         }
         if (changed) {
             root.put("updatedAtEpochMs", nowMs)
