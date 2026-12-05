@@ -594,7 +594,6 @@ object ScheduledReleaseEngine {
     }
 
     @Synchronized
-    @Synchronized
     fun consumeActiveWindowForManualRelease(ctx: Context, prefs: SharedPreferences) {
         val raw = prefs.getString(STORE_KEY, null) ?: return
         val root = try { JSONObject(raw) } catch (_: Exception) { return }
