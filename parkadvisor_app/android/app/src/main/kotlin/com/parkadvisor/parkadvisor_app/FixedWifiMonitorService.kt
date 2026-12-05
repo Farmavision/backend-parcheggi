@@ -66,8 +66,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         @Volatile var isAppInForeground: Boolean = false
         const val PREFS_NAME = "parknow_native_store"
         const val CHANNEL_FG = "parknow_fg_service_v1"
-        const val CHANNEL_ALERT = "parknow_urgent_alarm_v4"
-        const val CHANNEL_DEPARTURE_FS = "parknow_departure_fullscreen_v2"
+        const val CHANNEL_ALERT = "parknow_urgent_alarm_v5"
+        const val CHANNEL_DEPARTURE_FS = "parknow_departure_fullscreen_v3"
         // [LIVE_NOTIFICATIONS_V1]
         const val CHANNEL_SILENT = "parknow_silent_info_v1"
         const val FG_NOTIF_ID = 4101
@@ -1084,7 +1084,59 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private var departureAlertWakeLock: android.os.PowerManager.WakeLock? = null
     @Volatile private var releaseFlushInFlight: Boolean = false
 
+    private fun getSystemVibrator(): android.os.Vibrator? {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? android.os.VibratorManager)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Context.VIBRATOR_SERVICE) as? android.os.Vibrator
+            }
+        } catch (_: Exception) { null }
+    }
+
+    private fun triggerStrongUrgentVibration() {
+        try {
+            val vib = getSystemVibrator() ?: return
+            if (!vib.hasVibrator()) return
+            val timings = longArrayOf(0L, 450L, 130L, 450L, 130L, 450L, 150L, 750L)
+            val amps = intArrayOf(0, 255, 0, 255, 0, 255, 0, 255)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val effect = if (vib.hasAmplitudeControl()) {
+                    android.os.VibrationEffect.createWaveform(timings, amps, -1)
+                } else {
+                    android.os.VibrationEffect.createWaveform(timings, -1)
+                }
+                val vAttrs = android.os.VibrationAttributes.Builder()
+                    .setUsage(android.os.VibrationAttributes.USAGE_ALARM)
+                    .build()
+                vib.vibrate(effect, vAttrs)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val effect = if (vib.hasAmplitudeControl()) {
+                    android.os.VibrationEffect.createWaveform(timings, amps, -1)
+                } else {
+                    android.os.VibrationEffect.createWaveform(timings, -1)
+                }
+                @Suppress("DEPRECATION")
+                val aAttrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                @Suppress("DEPRECATION")
+                vib.vibrate(effect, aAttrs)
+            } else {
+                @Suppress("DEPRECATION")
+                vib.vibrate(timings, -1)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun cancelStrongVibration() {
+        try { getSystemVibrator()?.cancel() } catch (_: Exception) {}
+    }
+
     private fun wakeScreenForDepartureAlert() {
+        triggerStrongUrgentVibration()
         if (isAppInForeground) return
         try {
             releaseDepartureWakeLock()
@@ -1103,6 +1155,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun releaseDepartureWakeLock() {
+        cancelStrongVibration()
         try {
             val wl = departureAlertWakeLock
             departureAlertWakeLock = null
@@ -4569,8 +4622,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private fun createNotificationChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {
-                val depSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                val depSound = android.net.Uri.parse("android.resource://$packageName/${R.raw.parknow_urgent_ping}")
                 val depAttr = AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_ALARM)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
@@ -4583,10 +4635,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                     description = "Notifica a schermo intero per rilevamento ripartenza in auto"
                     lockscreenVisibility = Notification.VISIBILITY_PUBLIC
                     enableVibration(true)
-                    if (depSound != null) setSound(depSound, depAttr)
+                    vibrationPattern = longArrayOf(0L, 450L, 130L, 450L, 130L, 450L, 150L, 750L)
+                    setSound(depSound, depAttr)
                 }
                 val depNm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 try { depNm.deleteNotificationChannel("parknow_departure_fullscreen_v1") } catch (_: Exception) {}
+                try { depNm.deleteNotificationChannel("parknow_departure_fullscreen_v2") } catch (_: Exception) {}
                 depNm.createNotificationChannel(depCh)
             } catch (_: Exception) {}
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -4599,14 +4653,15 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             }
             nm.createNotificationChannel(silentChannel)
 
-            val alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM) ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            try { nm.deleteNotificationChannel("parknow_urgent_alarm_v4") } catch (_: Exception) {}
+            val alarmUri = android.net.Uri.parse("android.resource://$packageName/${R.raw.parknow_urgent_ping}")
             val audioAttrs = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_ALARM)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                 .build()
             val alertChannel = NotificationChannel(CHANNEL_ALERT, "Avvisi Urgenti Rilascio Parcheggio", NotificationManager.IMPORTANCE_HIGH).apply {
                 enableVibration(true)
-                vibrationPattern = longArrayOf(0, 700, 250, 700, 250, 900)
+                vibrationPattern = longArrayOf(0L, 450L, 130L, 450L, 130L, 450L, 150L, 750L)
                 setSound(alarmUri, audioAttrs)
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             }
@@ -4640,7 +4695,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         } catch (_: Exception) {}
         try {
             stopAlarmRingtone()
-            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM) ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            triggerStrongUrgentVibration()
+            val uri = android.net.Uri.parse("android.resource://$packageName/${R.raw.parknow_urgent_ping}")
             val rt = RingtoneManager.getRingtone(applicationContext, uri)
             rt?.audioAttributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) rt?.isLooping = true
@@ -4655,6 +4711,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private fun stopAlarmRingtone() {
         ringtoneStopRunnable?.let { handler.removeCallbacks(it) }
         ringtoneStopRunnable = null
+        cancelStrongVibration()
         try { activeRingtone?.stop(); activeRingtone = null } catch (_: Exception) {}
     }
 

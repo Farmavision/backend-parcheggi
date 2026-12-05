@@ -19,7 +19,7 @@ object ScheduledReleaseEngine {
     const val ACTIVE_REL_ID_KEY = "sched_active_release_id"
     const val ACTIVE_RULE_TYPE_KEY = "sched_active_rule_type"
     const val ACTIVE_OCC_KEY = "sched_active_occ_key"
-    const val CHANNEL_SCHED = "parknow_sched_pre_v1"
+    const val CHANNEL_SCHED = "parknow_sched_pre_v2"
     const val NOTIF_ID_SCHED_PRE = 4409
 
     const val ACTION_ALARM = "com.parkadvisor.ACTION_SCHED_ALARM"
@@ -312,11 +312,65 @@ object ScheduledReleaseEngine {
         }
     }
 
+    private fun triggerScheduledStrongVibration(ctx: Context) {
+        try {
+            val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? android.os.VibratorManager)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                ctx.getSystemService(Context.VIBRATOR_SERVICE) as? android.os.Vibrator
+            } ?: return
+            if (!vib.hasVibrator()) return
+            val timings = longArrayOf(0L, 350L, 140L, 350L, 140L, 650L)
+            val amps = intArrayOf(0, 255, 0, 255, 0, 255)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val effect = if (vib.hasAmplitudeControl()) {
+                    android.os.VibrationEffect.createWaveform(timings, amps, -1)
+                } else {
+                    android.os.VibrationEffect.createWaveform(timings, -1)
+                }
+                val vAttrs = android.os.VibrationAttributes.Builder()
+                    .setUsage(android.os.VibrationAttributes.USAGE_ALARM)
+                    .build()
+                vib.vibrate(effect, vAttrs)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val effect = if (vib.hasAmplitudeControl()) {
+                    android.os.VibrationEffect.createWaveform(timings, amps, -1)
+                } else {
+                    android.os.VibrationEffect.createWaveform(timings, -1)
+                }
+                @Suppress("DEPRECATION")
+                val aAttrs = android.media.AudioAttributes.Builder()
+                    .setUsage(android.media.AudioAttributes.USAGE_ALARM)
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                @Suppress("DEPRECATION")
+                vib.vibrate(effect, aAttrs)
+            } else {
+                @Suppress("DEPRECATION")
+                vib.vibrate(timings, -1)
+            }
+        } catch (_: Exception) {}
+    }
+
     private fun ensureChannel(ctx: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            try { nm.deleteNotificationChannel("parknow_sched_pre_v1") } catch (_: Exception) {}
             if (nm.getNotificationChannel(CHANNEL_SCHED) == null) {
-                nm.createNotificationChannel(NotificationChannel(CHANNEL_SCHED, "Rilascio Programmato", NotificationManager.IMPORTANCE_HIGH))
+                val soundUri = android.net.Uri.parse("android.resource://${ctx.packageName}/${R.raw.parknow_sched_chime}")
+                val attrs = android.media.AudioAttributes.Builder()
+                    .setUsage(android.media.AudioAttributes.USAGE_ALARM)
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                val ch = NotificationChannel(CHANNEL_SCHED, "Rilascio Programmato", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "Pre-notifiche per rilascio parcheggio programmato (Oggi e Settimanali)"
+                    lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+                    enableVibration(true)
+                    vibrationPattern = longArrayOf(0L, 350L, 140L, 350L, 140L, 650L)
+                    setSound(soundUri, attrs)
+                }
+                nm.createNotificationChannel(ch)
             }
         }
     }
@@ -351,13 +405,16 @@ object ScheduledReleaseEngine {
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(false)
             .setContentIntent(openPi)
             .addAction(0, bConfirm, actionPi(ACTION_CONFIRM, 4411))
             .addAction(0, bPost, actionPi(ACTION_POSTPONE, 4412))
             .addAction(0, bCancel, actionPi(ACTION_CANCEL, 4413))
             .build()
+        triggerScheduledStrongVibration(ctx)
         (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(NOTIF_ID_SCHED_PRE, notif)
     }
 
