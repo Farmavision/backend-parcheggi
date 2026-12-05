@@ -230,6 +230,28 @@ async function processExpiredReleaseVerifications() {
   const settings = await getSystemSettings();
   const penalty = Math.abs(settings.penalty_false_release || 15);
   for (const spot of expired) {
+    // [STAGE1_EXPIRED_ZERO_PENALTY] Chiusura puntuale PIN arancione fine finestra senza movimento (0 penalita)
+    if (spot.status === 'LEAVING_SOON' && spot.available_in_minutes == null) {
+      const { data: revStage1 } = await supabase.from('parking_spots').update({
+        status: 'OCCUPIED',
+        available_in_minutes: null,
+        confirmed_at: null,
+        verification_deadline: null,
+        updated_at: nowIso
+      }).eq('id', spot.id).eq('status', 'LEAVING_SOON').is('available_in_minutes', null).select('id');
+      if (spot.user_id) {
+        activeScheduledReleases.delete(spot.user_id);
+        activeApproachTracker.delete(spot.user_id);
+      }
+      if (revStage1 && revStage1.length > 0) {
+        await logAuditEvent(spot.user_id, 'RELEASE_CANCELLED', {
+          triggerSource: 'SCHEDULED_WINDOW_EXPIRED_NO_MOVEMENT',
+          spotId: spot.id,
+          meta: { reverted: true, newBalance: null, wasReserved: false, penaltyApplied: 0 }
+        });
+      }
+      continue;
+    }
     const spotEtaNum = spot.available_in_minutes != null ? Number(spot.available_in_minutes) : null;
     const updMs = spot.updated_at ? parseDbUtcMs(spot.updated_at) : 0;
     const confMs = spot.confirmed_at ? parseDbUtcMs(spot.confirmed_at) : 0;
@@ -409,9 +431,17 @@ app.post('/api/parking/confirm-release', async (req, res) => {
     const isWindowOpenOnly = (triggerSource === 'SCHEDULED_WINDOW_OPEN' || isUnconfirmedWindow || req.body.availableInMinutes === null);
     const availableInMinutes = isWindowOpenOnly ? null : (Number(req.body.availableInMinutes) > 0 ? Math.round(Number(req.body.availableInMinutes)) : 2);
     const winRem = Number(windowRemainingMinutes) > 0 ? Math.ceil(Number(windowRemainingMinutes)) : (settings.fin_rilascio_min || 30);
-    const deltaMinutes = isWindowOpenOnly ? Math.max(5, winRem + 2) : (isSched ? Math.max(baseDelta + 3, availableInMinutes + 7) : Math.max(baseDelta, availableInMinutes + 3));
     const now = new Date();
-    const deadline = isWindowOpenOnly ? null : new Date(now.getTime() + deltaMinutes * 60 * 1000).toISOString();
+    const rawWinEndMs = Number(req.body.windowEndEpochMs);
+    const stageOneEndMs = (Number.isFinite(rawWinEndMs) && rawWinEndMs > now.getTime())
+      ? rawWinEndMs
+      : (now.getTime() + winRem * 60 * 1000);
+    const deltaMinutes = isWindowOpenOnly
+      ? Math.max(1, Math.ceil((stageOneEndMs - now.getTime()) / 60000))
+      : (isSched ? Math.max(baseDelta + 3, availableInMinutes + 7) : Math.max(baseDelta, availableInMinutes + 3));
+    const deadline = isWindowOpenOnly
+      ? new Date(stageOneEndMs).toISOString()
+      : new Date(now.getTime() + deltaMinutes * 60 * 1000).toISOString();
     if (useSupabase) {
       if (isWindowOpenOnly) {
         const { data: curSpots } = await supabase.from('parking_spots')
@@ -475,6 +505,13 @@ app.post('/api/parking/cancel-release', async (req, res) => {
     const { userId, cancelReason } = req.body;
     const triggerSource = cancelReason || req.body.triggerSource || 'BETA_AUTO_REVOKE';
     if (userId) { activeScheduledReleases.delete(userId); activeApproachTracker.delete(userId); }
+    if (useSupabase && userId && triggerSource === 'SCHEDULED_WINDOW_EXPIRED_NO_MOVEMENT') {
+      const { data: stillActive } = await supabase.from('parking_spots')
+        .select('id').eq('user_id', userId).in('status', ['LEAVING_SOON', 'RESERVED']).limit(1);
+      if (!stillActive || stillActive.length === 0) {
+        return res.json({ success: true, reverted: false, alreadyExpiredStageOne: true, penaltyApplied: 0 });
+      }
+    }
     if (!userId) return res.status(400).json({ error: 'userId richiesto' });
     let reverted = false;
     let wasReserved = false;

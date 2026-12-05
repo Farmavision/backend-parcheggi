@@ -19,7 +19,7 @@ object ScheduledReleaseEngine {
     const val ACTIVE_REL_ID_KEY = "sched_active_release_id"
     const val ACTIVE_RULE_TYPE_KEY = "sched_active_rule_type"
     const val ACTIVE_OCC_KEY = "sched_active_occ_key"
-    const val CHANNEL_SCHED = "parknow_sched_pre_v2"
+    const val CHANNEL_SCHED = "parknow_sched_pre_v3"
     const val NOTIF_ID_SCHED_PRE = 4409
 
     const val ACTION_ALARM = "com.parkadvisor.ACTION_SCHED_ALARM"
@@ -269,13 +269,14 @@ object ScheduledReleaseEngine {
                 if (effPreMs < sMs && effPreMs > nowMs && effPreMs < nextAlarmMs) nextAlarmMs = effPreMs
                 if (sMs > nowMs && sMs < nextAlarmMs) nextAlarmMs = sMs
             } else if (st == "PRE_NOTIFIED" || st == "CONFIRMED" || st == "WINDOW_ACTIVE" || st == "WINDOW_UNCONFIRMED") {
-                if (st == "CONFIRMED" && nowMs in sMs..eMs) {
+                if (st == "CONFIRMED" && nowMs in sMs until eMs) {
                     st = "WINDOW_ACTIVE"; o.put("state", st); cancelPreNotification(ctx)
-                } else if (nowMs > eMs) {
+                } else if (nowMs >= eMs) {
                     st = "EXPIRED_NO_DEPARTURE"; o.put("state", st); cancelPreNotification(ctx)
                 }
                 if (sMs > nowMs && sMs < nextAlarmMs) nextAlarmMs = sMs
-                if (eMs > nowMs && eMs < nextAlarmMs) nextAlarmMs = eMs
+                val endWakeMs = eMs + 1_000L
+                if (nowMs < eMs && endWakeMs < nextAlarmMs) nextAlarmMs = endWakeMs
             }
             outOccs.put(o)
         }
@@ -312,16 +313,105 @@ object ScheduledReleaseEngine {
         }
     }
 
-    private fun triggerScheduledStrongVibration(ctx: Context) {
+    private var schedPreMediaPlayer: android.media.MediaPlayer? = null
+    private var schedPreFocusReq: android.media.AudioFocusRequest? = null
+    private val schedAudioHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var schedDelayedToneRunnable: Runnable? = null
+    private var schedStopToneRunnable: Runnable? = null
+
+    private fun buildBestAlertAudioAttributes(ctx: Context): android.media.AudioAttributes {
+        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
+        val alarmVol = try { am?.getStreamVolume(android.media.AudioManager.STREAM_ALARM) ?: 1 } catch (_: Exception) { 1 }
+        val notifVol = try { am?.getStreamVolume(android.media.AudioManager.STREAM_NOTIFICATION) ?: 0 } catch (_: Exception) { 0 }
+        val usage = if (alarmVol > 0 || notifVol <= 0) {
+            android.media.AudioAttributes.USAGE_ALARM
+        } else {
+            android.media.AudioAttributes.USAGE_NOTIFICATION
+        }
+        return android.media.AudioAttributes.Builder()
+            .setUsage(usage)
+            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+    }
+
+    private fun playScheduledPreAlertSound(ctx: Context) {
+        stopScheduledPreAlertSound(ctx)
+        val appCtx = ctx.applicationContext
+        val startDelayMs = if (FixedWifiMonitorService.isAppInForeground) 0L else 1_850L
+        val playRun = Runnable {
+            try {
+                val attrs = buildBestAlertAudioAttributes(appCtx)
+                val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && am != null) {
+                    val req = android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                        .setAudioAttributes(attrs)
+                        .build()
+                    am.requestAudioFocus(req)
+                    schedPreFocusReq = req
+                }
+                val afd = appCtx.resources.openRawResourceFd(R.raw.parknow_sched_chime) ?: return@Runnable
+                val mp = android.media.MediaPlayer()
+                mp.setAudioAttributes(attrs)
+                mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+                afd.close()
+                mp.isLooping = FixedWifiMonitorService.isAppInForeground
+                mp.prepare()
+                mp.start()
+                schedPreMediaPlayer = mp
+                val stopRun = Runnable { stopScheduledPreAlertSound(appCtx) }
+                schedStopToneRunnable = stopRun
+                schedAudioHandler.postDelayed(stopRun, if (FixedWifiMonitorService.isAppInForeground) 3_550L else 1_900L)
+            } catch (_: Exception) {}
+        }
+        schedDelayedToneRunnable = playRun
+        if (startDelayMs <= 0L) {
+            schedAudioHandler.post(playRun)
+        } else {
+            schedAudioHandler.postDelayed(playRun, startDelayMs)
+        }
+    }
+
+    private fun stopScheduledPreAlertSound(ctx: Context) {
+        schedDelayedToneRunnable?.let { schedAudioHandler.removeCallbacks(it) }
+        schedDelayedToneRunnable = null
+        schedStopToneRunnable?.let { schedAudioHandler.removeCallbacks(it) }
+        schedStopToneRunnable = null
         try {
-            val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val mp = schedPreMediaPlayer
+            schedPreMediaPlayer = null
+            if (mp != null) {
+                try { if (mp.isPlaying) mp.stop() } catch (_: Exception) {}
+                try { mp.reset() } catch (_: Exception) {}
+                try { mp.release() } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {}
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = schedPreFocusReq
+                schedPreFocusReq = null
+                if (req != null) {
+                    (ctx.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager)?.abandonAudioFocusRequest(req)
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun getVibrator(ctx: Context): android.os.Vibrator? {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 (ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? android.os.VibratorManager)?.defaultVibrator
             } else {
                 @Suppress("DEPRECATION")
                 ctx.getSystemService(Context.VIBRATOR_SERVICE) as? android.os.Vibrator
-            } ?: return
+            }
+        } catch (_: Exception) { null }
+    }
+
+    private fun triggerScheduledStrongVibration(ctx: Context) {
+        try {
+            val vib = getVibrator(ctx) ?: return
             if (!vib.hasVibrator()) return
-            val timings = longArrayOf(0L, 350L, 140L, 350L, 140L, 650L)
+            val timings = longArrayOf(0L, 380L, 130L, 380L, 130L, 700L)
             val amps = intArrayOf(0, 255, 0, 255, 0, 255)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 val effect = if (vib.hasAmplitudeControl()) {
@@ -357,8 +447,9 @@ object ScheduledReleaseEngine {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             try { nm.deleteNotificationChannel("parknow_sched_pre_v1") } catch (_: Exception) {}
+            try { nm.deleteNotificationChannel("parknow_sched_pre_v2") } catch (_: Exception) {}
             if (nm.getNotificationChannel(CHANNEL_SCHED) == null) {
-                val soundUri = android.net.Uri.parse("android.resource://${ctx.packageName}/${R.raw.parknow_sched_chime}")
+                val soundUri = android.net.Uri.parse("android.resource://${ctx.packageName}/raw/parknow_sched_chime")
                 val attrs = android.media.AudioAttributes.Builder()
                     .setUsage(android.media.AudioAttributes.USAGE_ALARM)
                     .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
@@ -367,7 +458,7 @@ object ScheduledReleaseEngine {
                     description = "Pre-notifiche per rilascio parcheggio programmato (Oggi e Settimanali)"
                     lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
                     enableVibration(true)
-                    vibrationPattern = longArrayOf(0L, 350L, 140L, 350L, 140L, 650L)
+                    vibrationPattern = longArrayOf(0L, 380L, 130L, 380L, 130L, 700L)
                     setSound(soundUri, attrs)
                 }
                 nm.createNotificationChannel(ch)
@@ -416,9 +507,12 @@ object ScheduledReleaseEngine {
             .build()
         triggerScheduledStrongVibration(ctx)
         (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(NOTIF_ID_SCHED_PRE, notif)
+        playScheduledPreAlertSound(ctx)
     }
 
     fun cancelPreNotification(ctx: Context) {
+        stopScheduledPreAlertSound(ctx)
+        try { getVibrator(ctx)?.cancel() } catch (_: Exception) {}
         try { (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(NOTIF_ID_SCHED_PRE) } catch (_: Exception) {}
     }
 
@@ -435,7 +529,7 @@ object ScheduledReleaseEngine {
             val st = o.optString("state")
             val sMs = o.optLong("effectiveStartEpochMs")
             val eMs = o.optLong("effectiveEndEpochMs")
-            if ((st == "WINDOW_ACTIVE" || st == "CONFIRMED" || st == "WINDOW_UNCONFIRMED") && nowMs in sMs..eMs) {
+            if ((st == "WINDOW_ACTIVE" || st == "CONFIRMED" || st == "WINDOW_UNCONFIRMED") && nowMs in sMs until eMs) {
                 val confirmed = (st == "WINDOW_ACTIVE" || st == "CONFIRMED" || o.optLong("confirmedAtEpochMs", 0L) > 0L)
                 if (st == "CONFIRMED") {
                     o.put("state", "WINDOW_ACTIVE")
@@ -562,7 +656,7 @@ object ScheduledReleaseEngine {
         if (st == "CONSUMED" || st == "SKIPPED_TODAY" || st == "EXPIRED" || st == "EXPIRED_NO_DEPARTURE") return false
         val sMs = o.optLong("effectiveStartEpochMs")
         val eMs = o.optLong("effectiveEndEpochMs")
-        if (nowMs < sMs || nowMs > eMs) return false
+        if (nowMs < sMs || nowMs >= eMs) return false
         if (st == "WINDOW_ACTIVE" || st == "CONFIRMED") return true
         if (timeoutMode == "SKIP_TODAY") return false
         return true
@@ -619,9 +713,14 @@ object ScheduledReleaseEngine {
             val st = o.optString("state")
             if (st == "CONSUMED" || st == "SKIPPED_TODAY" || st == "EXPIRED" || st == "EXPIRED_NO_DEPARTURE") continue
             val sMs = o.optLong("effectiveStartEpochMs")
+            val eMs = o.optLong("effectiveEndEpochMs")
             if (sMs > nowMs) {
                 val d = sMs - nowMs
                 if (minDelay == null || d < minDelay) minDelay = d
+            }
+            if (eMs > nowMs) {
+                val de = (eMs - nowMs) + 500L
+                if (minDelay == null || de < minDelay) minDelay = de
             }
         }
         return minDelay

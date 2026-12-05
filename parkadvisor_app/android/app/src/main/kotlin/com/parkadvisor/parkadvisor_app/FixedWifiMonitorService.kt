@@ -66,8 +66,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         @Volatile var isAppInForeground: Boolean = false
         const val PREFS_NAME = "parknow_native_store"
         const val CHANNEL_FG = "parknow_fg_service_v1"
-        const val CHANNEL_ALERT = "parknow_urgent_alarm_v5"
-        const val CHANNEL_DEPARTURE_FS = "parknow_departure_fullscreen_v3"
+        const val CHANNEL_ALERT = "parknow_urgent_alarm_v6"
+        const val CHANNEL_DEPARTURE_FS = "parknow_departure_fullscreen_v4"
         // [LIVE_NOTIFICATIONS_V1]
         const val CHANNEL_SILENT = "parknow_silent_info_v1"
         const val FG_NOTIF_ID = 4101
@@ -613,6 +613,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     fun refreshAndGetSnapshot(): HashMap<String, Any?> {
+        checkWallClockScheduledWindowExpiry()
         registerStepSensors()
         evaluateConnectedWifiState()
         return buildSnapshotMap()
@@ -1084,6 +1085,23 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private var departureAlertWakeLock: android.os.PowerManager.WakeLock? = null
     @Volatile private var releaseFlushInFlight: Boolean = false
 
+    private var urgentAlertMediaPlayer: android.media.MediaPlayer? = null
+    private var urgentAlertFocusReq: android.media.AudioFocusRequest? = null
+    private var urgentDelayedStartRunnable: Runnable? = null
+    @Volatile private var isSyncingSchedPinWallClock: Boolean = false
+
+    private fun checkWallClockScheduledWindowExpiry() {
+        if (isSyncingSchedPinWallClock) return
+        if (isScheduledWindowPinActive && schedActiveWindowEndMs > 0L && System.currentTimeMillis() >= schedActiveWindowEndMs) {
+            isSyncingSchedPinWallClock = true
+            try {
+                syncScheduledWindowEmptyPin()
+            } finally {
+                isSyncingSchedPinWallClock = false
+            }
+        }
+    }
+
     private fun getSystemVibrator(): android.os.Vibrator? {
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -1099,7 +1117,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         try {
             val vib = getSystemVibrator() ?: return
             if (!vib.hasVibrator()) return
-            val timings = longArrayOf(0L, 450L, 130L, 450L, 130L, 450L, 150L, 750L)
+            val timings = longArrayOf(0L, 480L, 130L, 480L, 130L, 480L, 150L, 800L)
             val amps = intArrayOf(0, 255, 0, 255, 0, 255, 0, 255)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 val effect = if (vib.hasAmplitudeControl()) {
@@ -1135,11 +1153,78 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         try { getSystemVibrator()?.cancel() } catch (_: Exception) {}
     }
 
-    private fun wakeScreenForDepartureAlert() {
+    private fun buildUrgentAudioAttributes(): AudioAttributes {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
+        val alarmVol = try { am?.getStreamVolume(android.media.AudioManager.STREAM_ALARM) ?: 1 } catch (_: Exception) { 1 }
+        val notifVol = try { am?.getStreamVolume(android.media.AudioManager.STREAM_NOTIFICATION) ?: 0 } catch (_: Exception) { 0 }
+        val usage = if (alarmVol > 0 || notifVol <= 0) {
+            AudioAttributes.USAGE_ALARM
+        } else {
+            AudioAttributes.USAGE_NOTIFICATION
+        }
+        return AudioAttributes.Builder()
+            .setUsage(usage)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+    }
+
+    private fun launchUrgentRawMediaPlayerNow(playDurationMs: Long) {
+        try {
+            val attrs = buildUrgentAudioAttributes()
+            val am = getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && am != null) {
+                val req = android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(attrs)
+                    .build()
+                am.requestAudioFocus(req)
+                urgentAlertFocusReq = req
+            }
+            val afd = resources.openRawResourceFd(R.raw.parknow_urgent_ping) ?: return
+            val mp = android.media.MediaPlayer()
+            mp.setAudioAttributes(attrs)
+            mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+            afd.close()
+            mp.isLooping = playDurationMs > 2_200L
+            mp.prepare()
+            mp.start()
+            urgentAlertMediaPlayer = mp
+            ringtoneStopRunnable?.let { handler.removeCallbacks(it) }
+            ringtoneStopRunnable = Runnable { stopAlarmRingtone() }
+            handler.postDelayed(ringtoneStopRunnable!!, playDurationMs)
+        } catch (_: Exception) {}
+    }
+
+    private fun startUrgentAlertSound(totalDurationMs: Long, isDepartureCountdown: Boolean) {
+        stopAlarmRingtone()
         triggerStrongUrgentVibration()
+        if (isAppInForeground) {
+            launchUrgentRawMediaPlayerNow(totalDurationMs)
+            return
+        }
+        val checkRun = Runnable {
+            if (isDepartureCountdown && departureCountdownRemainingSec <= 0) return@Runnable
+            if (isAppInForeground) {
+                launchUrgentRawMediaPlayerNow(totalDurationMs)
+            } else {
+                val secondPhase = Runnable {
+                    if (isDepartureCountdown && departureCountdownRemainingSec <= 0) return@Runnable
+                    launchUrgentRawMediaPlayerNow((totalDurationMs - 1_750L).coerceAtLeast(2_000L))
+                }
+                urgentDelayedStartRunnable = secondPhase
+                handler.postDelayed(secondPhase, 1_750L)
+            }
+        }
+        urgentDelayedStartRunnable = checkRun
+        handler.postDelayed(checkRun, 240L)
+    }
+
+    private fun wakeScreenForDepartureAlert() {
+        startUrgentAlertSound(totalDurationMs = 4_100L, isDepartureCountdown = true)
         if (isAppInForeground) return
         try {
-            releaseDepartureWakeLock()
+            val prevWl = departureAlertWakeLock
+            departureAlertWakeLock = null
+            if (prevWl != null && prevWl.isHeld) prevWl.release()
             val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager ?: return
             @Suppress("DEPRECATION")
             val wl = pm.newWakeLock(
@@ -1155,7 +1240,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun releaseDepartureWakeLock() {
-        cancelStrongVibration()
+        stopAlarmRingtone()
         try {
             val wl = departureAlertWakeLock
             departureAlertWakeLock = null
@@ -1286,6 +1371,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
         fun onAppForegroundChanged(inForeground: Boolean) {
+        checkWallClockScheduledWindowExpiry()
         isAppInForeground = inForeground
         if (inForeground) {
             handler.postDelayed({
@@ -1405,6 +1491,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 cancelPromptNotification()
                 val remMin = kotlin.math.max(1, kotlin.math.ceil((winHit.effectiveEndEpochMs - System.currentTimeMillis()) / 60_000.0).toInt())
                 triggerScheduledWindowOpenServer(winHit, remMin)
+                scheduleExactNextWindowTick()
                 schedWindowExpiryRunnable?.let { handler.removeCallbacks(it) }
                 val expRun = Runnable { syncScheduledWindowEmptyPin(); persistAndBroadcastState(forceNotification = false) }
                 schedWindowExpiryRunnable = expRun
@@ -1431,6 +1518,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             put("userId", uid)
             put("availableInMinutes", JSONObject.NULL)
             put("windowRemainingMinutes", windowRemMin)
+            put("windowEndEpochMs", hit.effectiveEndEpochMs)
             put("triggerSource", src)
             put("ruleId", hit.ruleId)
             put("ruleType", hit.ruleType)
@@ -3991,6 +4079,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun persistAndBroadcastState(forceNotification: Boolean) {
+        checkWallClockScheduledWindowExpiry()
         if (!releaseFlushInFlight && !hasActiveParking() && prefs.contains("pending_server_release_body")) {
             flushPendingServerReleaseIfAny()
         }
@@ -4374,6 +4463,15 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             put("triggerSource", triggerSource)
         }.toString()
         Thread {
+            var cWl: android.os.PowerManager.WakeLock? = null
+            try {
+                val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+                cWl = pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "parknow:cancel_release_wl")?.apply {
+                    setReferenceCounted(false)
+                    acquire(30_000L)
+                }
+            } catch (_: Exception) {}
+            try {
             val delays = longArrayOf(0L, 2_500L)
             for (d in delays) {
                 if (d > 0L) try { Thread.sleep(d) } catch (_: Exception) {}
@@ -4392,6 +4490,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                     if (code in 200..299 || code == 404) ok = true
                 } catch (_: Exception) {}
                 if (ok) break
+            }
+                    } finally {
+                try { if (cWl != null && cWl.isHeld) cWl.release() } catch (_: Exception) {}
             }
         }.start()
     }
@@ -4622,7 +4723,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private fun createNotificationChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {
-                val depSound = android.net.Uri.parse("android.resource://$packageName/${R.raw.parknow_urgent_ping}")
+                val depSound = android.net.Uri.parse("android.resource://$packageName/raw/parknow_urgent_ping")
                 val depAttr = AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_ALARM)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
@@ -4641,6 +4742,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 val depNm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 try { depNm.deleteNotificationChannel("parknow_departure_fullscreen_v1") } catch (_: Exception) {}
                 try { depNm.deleteNotificationChannel("parknow_departure_fullscreen_v2") } catch (_: Exception) {}
+                try { depNm.deleteNotificationChannel("parknow_departure_fullscreen_v3") } catch (_: Exception) {}
                 depNm.createNotificationChannel(depCh)
             } catch (_: Exception) {}
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -4654,7 +4756,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             nm.createNotificationChannel(silentChannel)
 
             try { nm.deleteNotificationChannel("parknow_urgent_alarm_v4") } catch (_: Exception) {}
-            val alarmUri = android.net.Uri.parse("android.resource://$packageName/${R.raw.parknow_urgent_ping}")
+            try { nm.deleteNotificationChannel("parknow_urgent_alarm_v4") } catch (_: Exception) {}
+            try { nm.deleteNotificationChannel("parknow_urgent_alarm_v5") } catch (_: Exception) {}
+            val alarmUri = android.net.Uri.parse("android.resource://$packageName/raw/parknow_urgent_ping")
             val audioAttrs = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_ALARM)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
@@ -4693,26 +4797,34 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             val wl = pm.newWakeLock(android.os.PowerManager.FULL_WAKE_LOCK or android.os.PowerManager.ACQUIRE_CAUSES_WAKEUP or android.os.PowerManager.ON_AFTER_RELEASE, "parkadvisor:UrgentWakeLock")
             wl.acquire(15_000L)
         } catch (_: Exception) {}
-        try {
-            stopAlarmRingtone()
-            triggerStrongUrgentVibration()
-            val uri = android.net.Uri.parse("android.resource://$packageName/${R.raw.parknow_urgent_ping}")
-            val rt = RingtoneManager.getRingtone(applicationContext, uri)
-            rt?.audioAttributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) rt?.isLooping = true
-            rt?.play()
-            activeRingtone = rt
-            ringtoneStopRunnable?.let { handler.removeCallbacks(it) }
-            ringtoneStopRunnable = Runnable { stopAlarmRingtone() }
-            handler.postDelayed(ringtoneStopRunnable!!, 8_000L)
-        } catch (_: Exception) {}
+        startUrgentAlertSound(totalDurationMs = 8_000L, isDepartureCountdown = false)
     }
 
     private fun stopAlarmRingtone() {
+        urgentDelayedStartRunnable?.let { handler.removeCallbacks(it) }
+        urgentDelayedStartRunnable = null
         ringtoneStopRunnable?.let { handler.removeCallbacks(it) }
         ringtoneStopRunnable = null
         cancelStrongVibration()
         try { activeRingtone?.stop(); activeRingtone = null } catch (_: Exception) {}
+        try {
+            val mp = urgentAlertMediaPlayer
+            urgentAlertMediaPlayer = null
+            if (mp != null) {
+                try { if (mp.isPlaying) mp.stop() } catch (_: Exception) {}
+                try { mp.reset() } catch (_: Exception) {}
+                try { mp.release() } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {}
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = urgentAlertFocusReq
+                urgentAlertFocusReq = null
+                if (req != null) {
+                    (getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager)?.abandonAudioFocusRequest(req)
+                }
+            }
+        } catch (_: Exception) {}
     }
 
     private fun showReleasePromptNotification(isHomeExit: Boolean = false) {
