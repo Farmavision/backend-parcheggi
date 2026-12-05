@@ -227,6 +227,38 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                 }
+                "shareParkingLocation" -> {
+                    val text = call.argument<String>("text")
+                    val subject = call.argument<String>("subject") ?: "Posizione parcheggio ParkNow!"
+                    val target = (call.argument<String>("target") ?: "chooser").lowercase()
+                    if (text.isNullOrBlank()) {
+                        result.error("INVALID_ARGS", "Testo condivisione mancante", null)
+                    } else {
+                        try {
+                            fun buildSendIntent(pkg: String? = null): Intent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_SUBJECT, subject)
+                                putExtra(Intent.EXTRA_TEXT, text)
+                                if (!pkg.isNullOrBlank()) setPackage(pkg)
+                            }
+                            val launchedDirect = when (target) {
+                                "whatsapp" -> listOf("com.whatsapp", "com.whatsapp.w4b").any { pkg ->
+                                    try { startActivity(buildSendIntent(pkg)); true } catch (_: Exception) { false }
+                                }
+                                "telegram" -> listOf("org.telegram.messenger", "org.telegram.messenger.web", "org.thunderdog.challegram").any { pkg ->
+                                    try { startActivity(buildSendIntent(pkg)); true } catch (_: Exception) { false }
+                                }
+                                else -> false
+                            }
+                            if (!launchedDirect) {
+                                startActivity(Intent.createChooser(buildSendIntent(), "Condividi posizione parcheggio"))
+                            }
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.error("SHARE_ERROR", e.message, null)
+                        }
+                    }
+                }
                 "requestFullScreenIntentPermission" -> {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager

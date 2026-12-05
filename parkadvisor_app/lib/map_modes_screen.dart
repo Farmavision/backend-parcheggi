@@ -959,6 +959,94 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
     );
   }
 
+  Future<void> _shareParkingLocation(String target) async {
+    if (_carPos == null) return;
+    final latStr = _carPos!.latitude.toStringAsFixed(6);
+    final lonStr = _carPos!.longitude.toStringAsFixed(6);
+    final mapsUrl = 'https://maps.google.com/?q=$latStr,$lonStr';
+    final shareText = 'Ecco la posizione del mio parcheggio (ParkNow!):\n$mapsUrl\nCoordinate: $latStr, $lonStr';
+    if (target == 'copy') {
+      await Clipboard.setData(ClipboardData(text: shareText));
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: Colors.indigo.shade700,
+            content: const Text('Posizione parcheggio copiata negli appunti'),
+          ),
+        );
+      }
+      return;
+    }
+    try {
+      await const MethodChannel('parknow/bg_service').invokeMethod('shareParkingLocation', {
+        'text': shareText,
+        'subject': 'Posizione parcheggio ParkNow!',
+        'target': target,
+      });
+    } catch (_) {
+      await Clipboard.setData(ClipboardData(text: shareText));
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Impossibile aprire la condivisione: posizione copiata negli appunti.')),
+        );
+      }
+    }
+  }
+
+  void _openParkingPinSheet(BuildContext context) {
+    if (_carPos == null) return;
+    final latStr = _carPos!.latitude.toStringAsFixed(5);
+    final lonStr = _carPos!.longitude.toStringAsFixed(5);
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(child: Container(width: 40, height: 4, margin: const EdgeInsets.only(bottom: 16), decoration: BoxDecoration(color: Colors.grey.shade300, borderRadius: BorderRadius.circular(2)))),
+              const Text('Posizione parcheggio', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Color(0xFF0F172A))),
+              const SizedBox(height: 4),
+              Text('Coordinate: $latStr, $lonStr', style: TextStyle(fontSize: 13, color: Colors.grey.shade600)),
+              const SizedBox(height: 16),
+              _buildMeterActionTile(
+                icon: Icons.share_rounded, iconColor: Colors.indigo.shade700, bgColor: Colors.indigo.shade50,
+                title: 'Condividi posizione parcheggio',
+                subtitle: 'WhatsApp, Telegram, Messaggi, Email e altre app',
+                onTap: () { Navigator.pop(ctx); _shareParkingLocation('chooser'); },
+              ),
+              const SizedBox(height: 10),
+              _buildMeterActionTile(
+                icon: Icons.chat_rounded, iconColor: Colors.green.shade700, bgColor: Colors.green.shade50,
+                title: 'Invia su WhatsApp',
+                subtitle: 'Condividi subito il link Google Maps su WhatsApp',
+                onTap: () { Navigator.pop(ctx); _shareParkingLocation('whatsapp'); },
+              ),
+              const SizedBox(height: 10),
+              _buildMeterActionTile(
+                icon: Icons.send_rounded, iconColor: Colors.lightBlue.shade700, bgColor: Colors.lightBlue.shade50,
+                title: 'Invia su Telegram',
+                subtitle: 'Condividi subito il link Google Maps su Telegram',
+                onTap: () { Navigator.pop(ctx); _shareParkingLocation('telegram'); },
+              ),
+              const SizedBox(height: 10),
+              _buildMeterActionTile(
+                icon: Icons.copy_rounded, iconColor: Colors.blueGrey.shade700, bgColor: Colors.blueGrey.shade50,
+                title: 'Copia link posizione',
+                subtitle: 'Copia link Google Maps e coordinate negli appunti',
+                onTap: () { Navigator.pop(ctx); _shareParkingLocation('copy'); },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   void _openParkingMeterSheet(BuildContext context, bool showMins, bool isWindowPin, bool isWindowConfirmed) {
     final bool hasActiveRelease = showMins || isWindowPin;
     showModalBottomSheet(
@@ -1161,7 +1249,19 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
                           PolylineLayer(polylines: [Polyline(points: [_userPos!, _carPos!], color: Colors.blue.shade600, strokeWidth: 4.5)]),
                         MarkerLayer(markers: [
                           if (_userPos != null) Marker(point: _userPos!, width: 36, height: 36, child: const Icon(Icons.my_location, color: Colors.blue, size: 26)),
-                          Marker(point: _carPos!, width: 48, height: 48, child: carPinBadge),
+                          Marker(
+                            point: _carPos!,
+                            width: 52,
+                            height: 52,
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () => _openParkingPinSheet(context),
+                              child: Tooltip(
+                                message: 'Tocca per condividere la posizione del parcheggio',
+                                child: carPinBadge,
+                              ),
+                            ),
+                          ),
                         ]),
                       ],
                     ),
