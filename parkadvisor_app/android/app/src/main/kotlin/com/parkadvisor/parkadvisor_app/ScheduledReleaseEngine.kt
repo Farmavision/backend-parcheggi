@@ -547,8 +547,9 @@ object ScheduledReleaseEngine {
             .addAction(0, bPost, actionPi(ACTION_POSTPONE, 4412))
             .addAction(0, bCancel, actionPi(ACTION_CANCEL, 4413))
             .build()
-        triggerScheduledStrongVibration(ctx)
+        val appCtx = ctx.applicationContext
         (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(NOTIF_ID_SCHED_PRE, notif)
+        schedAudioHandler.postDelayed({ triggerScheduledStrongVibration(appCtx) }, 90L)
         playScheduledPreAlertSound(ctx)
     }
 
@@ -642,6 +643,66 @@ object ScheduledReleaseEngine {
             for (i in 0 until tArr.length()) {
                 val r = tArr.optJSONObject(i) ?: continue
                 if (closedTodayIds.contains(r.optString("id"))) {
+                    changed = true
+                    continue
+                }
+                nextToday.put(r)
+            }
+            root.put("todayRules", nextToday)
+        }
+        if (changed) {
+            root.put("updatedAtEpochMs", nowMs)
+            prefs.edit()
+                .putString(STORE_KEY, root.toString())
+                .remove(ACTIVE_REL_ID_KEY)
+                .remove(ACTIVE_RULE_TYPE_KEY)
+                .remove(ACTIVE_OCC_KEY)
+                .apply()
+            cancelPreNotification(ctx)
+            reconcileAndSchedule(ctx, prefs)
+        }
+    }
+
+    @Synchronized
+    fun cancelActiveWindowForToday(ctx: Context, prefs: SharedPreferences) {
+        val raw = prefs.getString(STORE_KEY, null) ?: return
+        val root = try { JSONObject(raw) } catch (_: Exception) { return }
+        val arr = root.optJSONArray("dailyOccurrences") ?: return
+        val nowMs = System.currentTimeMillis()
+        val iso = todayIso(Calendar.getInstance())
+        val preLeadMs = (getPreNotifyMin(prefs) + 2) * 60_000L
+        val actOcc = prefs.getString(ACTIVE_OCC_KEY, null)
+        val actRelId = prefs.getString(ACTIVE_REL_ID_KEY, null)
+        var changed = false
+        val skippedTodayIds = mutableSetOf<String>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if (o.optString("occurrenceDate") != iso) continue
+            val st = o.optString("state")
+            if (st == "SKIPPED_TODAY" || st == "EXPIRED" || st == "EXPIRED_NO_DEPARTURE") continue
+            if (st == "CONSUMED" && o.optLong("completedAtEpochMs", 0L) > 0L) continue
+            val oKey = o.optString("occurrenceKey")
+            val rId = o.optString("ruleId")
+            val rType = o.optString("ruleType", "RECURRING")
+            val sMs = o.optLong("effectiveStartEpochMs")
+            val eMs = o.optLong("effectiveEndEpochMs")
+            val matchesActive = (!actOcc.isNullOrBlank() && oKey == actOcc) ||
+                (!actRelId.isNullOrBlank() && rId == actRelId) ||
+                (st == "CONSUMED" && o.optLong("completedAtEpochMs", 0L) <= 0L) ||
+                (nowMs in (sMs - preLeadMs)..eMs) ||
+                ((st == "WINDOW_ACTIVE" || st == "CONFIRMED" || st == "PRE_NOTIFIED" || st == "NOTIFIED") && nowMs <= eMs && nowMs >= (sMs - 45 * 60_000L))
+            if (matchesActive) {
+                o.put("state", "SKIPPED_TODAY")
+                if (rType == "TODAY") skippedTodayIds.add(rId)
+                changed = true
+            }
+        }
+        if (skippedTodayIds.isNotEmpty()) {
+            val tArr = root.optJSONArray("todayRules") ?: JSONArray()
+            val nextToday = JSONArray()
+            for (i in 0 until tArr.length()) {
+                val r = tArr.optJSONObject(i) ?: continue
+                if (skippedTodayIds.contains(r.optString("id"))) {
                     changed = true
                     continue
                 }

@@ -508,6 +508,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        cancelPendingHomeExitMacroCheck()
         if (instance === this) instance = null
         stopNoStepGpsWindow()
         stopGeofenceApproachMonitor()
@@ -849,7 +850,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 isBetaAutoLeavingSoon = false
                 isScheduledLeavingSoon = false
                 clearScheduledStageOneState()
-                ScheduledReleaseEngine.consumeActiveWindowForManualRelease(this, prefs)
+                ScheduledReleaseEngine.cancelActiveWindowForToday(this, prefs)
                 schedRollbackWatchdogRunnable?.let { handler.removeCallbacks(it) }
                 schedRollbackWatchdogRunnable = null
                 resetBetaApproachState()
@@ -1091,7 +1092,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     @Volatile private var isSyncingSchedPinWallClock: Boolean = false
 
     private fun checkWallClockScheduledWindowExpiry() {
-        if (isSyncingSchedPinWallClock) return
+        if (isSyncingSchedPinWallClock || isLeavingSoonActive || departureCountdownRemainingSec > 0) return
         if (isScheduledWindowPinActive && schedActiveWindowEndMs > 0L && System.currentTimeMillis() >= schedActiveWindowEndMs) {
             isSyncingSchedPinWallClock = true
             try {
@@ -1214,6 +1215,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 handler.postDelayed(secondPhase, 1_750L)
             }
         }
+        handler.postDelayed({ if (urgentDelayedStartRunnable != null) triggerStrongUrgentVibration() }, 95L)
         urgentDelayedStartRunnable = checkRun
         handler.postDelayed(checkRun, 240L)
     }
@@ -1359,6 +1361,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         awaitingGeofenceExitBeforeTrigger2 = false
         wasOutsideGeofenceAfterHomeExit = false
         pendingHomeExitFirstFixCheck = false
+        cancelPendingHomeExitMacroCheck()
     }
 
     fun isEligibleLocationForPreNotify(macroRadiusM: Float): Boolean {
@@ -1373,6 +1376,13 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         fun onAppForegroundChanged(inForeground: Boolean) {
         checkWallClockScheduledWindowExpiry()
         isAppInForeground = inForeground
+        if (inForeground && isScheduledWindowPinActive && schedActiveWindowEndMs > System.currentTimeMillis()) {
+            schedWindowExpiryRunnable?.let { handler.removeCallbacks(it) }
+            val expRun = Runnable { syncScheduledWindowEmptyPin(); persistAndBroadcastState(forceNotification = false) }
+            schedWindowExpiryRunnable = expRun
+            val remMs = (schedActiveWindowEndMs - System.currentTimeMillis()).coerceAtLeast(500L) + 500L
+            handler.postDelayed(expRun, remMs)
+        }
         if (inForeground) {
             handler.postDelayed({
                 if (isAppInForeground) {
@@ -1456,7 +1466,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             clearScheduledStageOneState()
             return
         }
-        if (isLeavingSoonActive) return
+        if (isLeavingSoonActive || departureCountdownRemainingSec > 0) return
         val winHit = ScheduledReleaseEngine.getActiveWindowOccurrence(this, prefs)
         if (winHit != null) {
             if (isOnFixedWifi()) {
@@ -1507,6 +1517,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 .remove(ScheduledReleaseEngine.ACTIVE_OCC_KEY)
                 .apply()
             cancelServerRelease("SCHEDULED_WINDOW_EXPIRED_NO_MOVEMENT")
+            if (!isSyncingSchedPinWallClock) persistAndBroadcastState(forceNotification = false)
         }
     }
 
@@ -1623,48 +1634,98 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             .remove(ScheduledReleaseEngine.ACTIVE_RULE_TYPE_KEY)
             .remove(ScheduledReleaseEngine.ACTIVE_OCC_KEY)
             .apply()
-        ScheduledReleaseEngine.consumeActiveWindowForManualRelease(this, prefs)
+        ScheduledReleaseEngine.cancelActiveWindowForToday(this, prefs)
         cancelServerRelease(reason)
         persistAndBroadcastState(forceNotification = false)
     }
 
-    private fun triggerHomeExitReleasePrompt() {
-        if (isOnFixedWifi() || !hasActiveParking() || isLeavingSoonActive) return
-        if (ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs)) {
-            val macroR = ScheduledReleaseEngine.getMacroRadiusM(prefs)
-            val freshDist = getFreshDistanceFromCarMeters(30L)
-            if (freshDist != null) {
-                if (freshDist <= macroR) {
-                    val schedHit = ScheduledReleaseEngine.tryConsumeEligibleOccurrence(this, prefs)
-                    if (schedHit != null) {
-                        handleScheduledAutoConfirmRelease(schedHit, "SCHEDULED_HOME_EXIT", freshDist)
-                        return
-                    }
-                } else if (isScheduledWindowPinActive) {
-                    return
-                }
-            } else {
-                schedHomeExitReadyForMacro = true
-                homeExitPromptShownForSession = true
-                applyApproachLocationRequest(2)
-                updateGeofenceApproachMonitor(triggerImmediateCheck = true)
-                return
+    private var homeExitMacroCheckRunnable: Runnable? = null
+    private var homeExitMacroWakeLock: android.os.PowerManager.WakeLock? = null
+
+    private fun releaseHomeExitMacroWakeLock() {
+        try {
+            val wl = homeExitMacroWakeLock
+            homeExitMacroWakeLock = null
+            if (wl != null && wl.isHeld) wl.release()
+        } catch (_: Exception) {}
+    }
+
+    private fun cancelPendingHomeExitMacroCheck() {
+        homeExitMacroCheckRunnable?.let { handler.removeCallbacks(it) }
+        homeExitMacroCheckRunnable = null
+        releaseHomeExitMacroWakeLock()
+    }
+
+    private fun getEffectiveMacroRadiusM(): Float {
+        val schedMacro = ScheduledReleaseEngine.getMacroRadiusM(prefs)
+        val minCoherent = getGeofenceRadiusMeters().toFloat() + getDeltaGpsMeters().toFloat()
+        return kotlin.math.max(schedMacro, minCoherent)
+    }
+
+    /**
+     * Valuta la compatibilita' con la macro-geofence parametrica:
+     * - Fix fresco (<= 5 min, acc <= 350m): false se chiaramente fuori (dist - acc > macroR e dist > macroR + 100m), altrimenti true.
+     * - Fix medio in cache (5..45 min, acc <= 500m): false se cinematicamente impossibile rientrare anche a 35 m/s (126 km/h), altrimenti null.
+     * - Fix assente/vecchio/impreciso: null (richiede lettura rapida).
+     */
+    private fun evaluateMacroGeofenceForHomeExit(
+        loc: Location?,
+        coords: Pair<Double, Double>,
+        macroR: Float
+    ): Boolean? {
+        if (loc == null) return null
+        val ageNs = SystemClock.elapsedRealtimeNanos() - loc.elapsedRealtimeNanos
+        if (ageNs < -5_000_000_000L) return null
+        val ageSec = (ageNs.coerceAtLeast(0L)) / 1_000_000_000f
+        val dist = distanceMetersBetween(loc.latitude, loc.longitude, coords.first, coords.second)
+        if (ageSec <= 300f && loc.accuracy <= 350f) {
+            if (lastKnownUserLocation == null || loc.elapsedRealtimeNanos >= lastKnownUserLocation!!.elapsedRealtimeNanos) {
+                lastKnownUserLocation = loc
+                lastDistanceFromCarMeters = dist
             }
-        } else if (ScheduledReleaseEngine.hasImminentOrActiveOccurrence(this, prefs)) {
-            schedHomeExitReadyForMacro = true
-            homeExitPromptShownForSession = true
-            prefs.edit().putBoolean("prompt_release", false).apply()
-            cancelPromptNotification()
-            applyApproachLocationRequest(2)
-            updateGeofenceApproachMonitor(triggerImmediateCheck = true)
-            return
+            val clearlyOutside = (dist - loc.accuracy) > macroR && dist > (macroR + 100f)
+            return !clearlyOutside
         }
-        if (isScheduledWindowPinActive) return
+        if (ageSec <= 2_700f && loc.accuracy <= 500f) {
+            val maxClosingM = ageSec * 35f
+            if ((dist - loc.accuracy - maxClosingM) > (macroR + 250f)) {
+                if (lastKnownUserLocation == null || loc.elapsedRealtimeNanos >= lastKnownUserLocation!!.elapsedRealtimeNanos) {
+                    lastKnownUserLocation = loc
+                    lastDistanceFromCarMeters = dist
+                }
+                return false
+            }
+        }
+        return null
+    }
+
+    private fun suppressHomeExitPromptOutsideMacro() {
+        schedHomeExitReadyForMacro = false
+        resetHomeExitSessionFlags()
+        prefs.edit().putBoolean("prompt_release", false).apply()
+        if (userActivityState == STATE_MOVING && !isOnFixedWifi()) {
+            updateGeofenceApproachMonitor(triggerImmediateCheck = false)
+        }
+        persistAndBroadcastState(forceNotification = false)
+    }
+
+    private fun dispatchHomeExitReleasePromptNow(checkedLoc: Location?) {
+        if (isOnFixedWifi() || !hasActiveParking() || isLeavingSoonActive || isScheduledWindowPinActive) return
+        cancelGracePeriodRearm()
+        promptShownForCurrentSession = false
         homeExitPromptShownForSession = true
         lastHomeExitPromptMs = System.currentTimeMillis()
-        val d = lastDistanceFromCarMeters
-        val locFresh = isLocationFresh(lastKnownUserLocation, 20L)
-        if (locFresh && d != null) {
+        val refLoc = checkedLoc ?: lastKnownUserLocation
+        val coords = getParkedLatLon()
+        val d = if (refLoc != null && coords != null) {
+            distanceMetersBetween(refLoc.latitude, refLoc.longitude, coords.first, coords.second).also {
+                lastDistanceFromCarMeters = it
+            }
+        } else {
+            lastDistanceFromCarMeters
+        }
+        val locFreshAndAccurate = isLocationFresh(refLoc, 20L) && (refLoc == null || refLoc.accuracy <= 65f)
+        if (locFreshAndAccurate && d != null) {
             pendingHomeExitFirstFixCheck = false
             if (d <= getGeofenceRadiusMeters() + 10f) {
                 awaitingGeofenceExitBeforeTrigger2 = true
@@ -1683,6 +1744,132 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         cancelPromptNotification()
         showReleasePromptNotification(isHomeExit = true)
         persistAndBroadcastState(forceNotification = true)
+    }
+
+    private fun proceedAfterHomeExitMacroPass(checkedLoc: Location?) {
+        if (isOnFixedWifi() || !hasActiveParking() || isLeavingSoonActive) return
+        val schedMacroR = ScheduledReleaseEngine.getMacroRadiusM(prefs)
+        if (ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs)) {
+            val coords = getParkedLatLon()
+            val freshDist = getFreshDistanceFromCarMeters(30L) ?: run {
+                if (checkedLoc != null && coords != null && isLocationFresh(checkedLoc, 30L) && checkedLoc.accuracy <= 65f) {
+                    distanceMetersBetween(checkedLoc.latitude, checkedLoc.longitude, coords.first, coords.second)
+                } else null
+            }
+            if (freshDist != null) {
+                if (freshDist <= schedMacroR) {
+                    val schedHit = ScheduledReleaseEngine.tryConsumeEligibleOccurrence(this, prefs)
+                    if (schedHit != null) {
+                        handleScheduledAutoConfirmRelease(schedHit, "SCHEDULED_HOME_EXIT", freshDist)
+                        return
+                    }
+                } else if (isScheduledWindowPinActive) {
+                    resetHomeExitSessionFlags()
+                    return
+                }
+            } else {
+                cancelGracePeriodRearm()
+                schedHomeExitReadyForMacro = true
+                homeExitPromptShownForSession = true
+                applyApproachLocationRequest(2)
+                updateGeofenceApproachMonitor(triggerImmediateCheck = true)
+                return
+            }
+        } else if (ScheduledReleaseEngine.hasImminentOrActiveOccurrence(this, prefs)) {
+            cancelGracePeriodRearm()
+            schedHomeExitReadyForMacro = true
+            homeExitPromptShownForSession = true
+            prefs.edit().putBoolean("prompt_release", false).apply()
+            cancelPromptNotification()
+            applyApproachLocationRequest(2)
+            updateGeofenceApproachMonitor(triggerImmediateCheck = true)
+            return
+        }
+        if (isScheduledWindowPinActive) return
+        dispatchHomeExitReleasePromptNow(checkedLoc)
+    }
+
+    private fun triggerHomeExitReleasePrompt() {
+        cancelPendingHomeExitMacroCheck()
+        if (isOnFixedWifi() || !hasActiveParking() || isLeavingSoonActive) return
+        val coords = getParkedLatLon()
+        if (coords == null) {
+            proceedAfterHomeExitMacroPass(lastKnownUserLocation)
+            return
+        }
+        val effectiveMacroR = getEffectiveMacroRadiusM()
+
+        // 1. Verifica istantanea su lastKnownUserLocation in memoria
+        when (evaluateMacroGeofenceForHomeExit(lastKnownUserLocation, coords, effectiveMacroR)) {
+            true -> {
+                proceedAfterHomeExitMacroPass(lastKnownUserLocation)
+                return
+            }
+            false -> {
+                suppressHomeExitPromptOutsideMacro()
+                return
+            }
+            null -> {}
+        }
+
+        // 2. Verifica asincrona protetta da PARTIAL_WAKE_LOCK 5s: prima lastLocation (2ms, 0 batteria), poi BALANCED (max 3.5s, fail-open)
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+            homeExitMacroWakeLock = pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "parknow:home_exit_macro_wl")?.apply {
+                setReferenceCounted(false)
+                acquire(5_000L)
+            }
+        } catch (_: Exception) {}
+
+        var resolved = false
+
+        fun finishMacroCheck(loc: Location?) {
+            if (resolved) return
+            resolved = true
+            homeExitMacroCheckRunnable?.let { handler.removeCallbacks(it) }
+            homeExitMacroCheckRunnable = null
+            releaseHomeExitMacroWakeLock()
+            if (isOnFixedWifi() || !hasActiveParking() || isLeavingSoonActive) return
+            val verdict = evaluateMacroGeofenceForHomeExit(loc, coords, effectiveMacroR)
+            if (verdict == false) {
+                suppressHomeExitPromptOutsideMacro()
+            } else {
+                proceedAfterHomeExitMacroPass(loc)
+            }
+        }
+
+        val timeoutRun = Runnable { finishMacroCheck(null) }
+        homeExitMacroCheckRunnable = timeoutRun
+        handler.postDelayed(timeoutRun, 3_500L)
+
+        fun requestActiveBalancedFix() {
+            if (resolved) return
+            try {
+                fusedLocationClient.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, null)
+                    .addOnSuccessListener { loc -> handler.post { finishMacroCheck(loc) } }
+                    .addOnFailureListener { handler.post { finishMacroCheck(null) } }
+            } catch (_: Exception) {
+                finishMacroCheck(null)
+            }
+        }
+
+        try {
+            fusedLocationClient.lastLocation
+                .addOnSuccessListener { cachedLoc ->
+                    handler.post {
+                        if (resolved) return@post
+                        val cachedVerdict = evaluateMacroGeofenceForHomeExit(cachedLoc, coords, effectiveMacroR)
+                        if (cachedVerdict != null) {
+                            finishMacroCheck(cachedLoc)
+                        } else {
+                            requestActiveBalancedFix()
+                        }
+                    }
+                }
+                .addOnFailureListener { handler.post { requestActiveBalancedFix() } }
+        } catch (_: Exception) {
+            requestActiveBalancedFix()
+        }
     }
 
     private fun scheduleGracePeriodRearm(initiallyInsideGeofence: Boolean = true) {
@@ -1931,8 +2118,6 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 recentWindowSteps = threshold
                 isWalking = true
                 if (shouldTriggerHomeExit) {
-                    cancelGracePeriodRearm()
-                    promptShownForCurrentSession = false
                     homeExitPromptShownForSession = true
                     lastHomeExitPromptMs = now
                 }
@@ -4528,9 +4713,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             "https://parknow-api.onrender.com/api/parking/confirm-release"
         }
         val body = if (minutes <= 0) {
-            val actId = prefs.getString(ScheduledReleaseEngine.ACTIVE_REL_ID_KEY, null)
-            val actType = prefs.getString(ScheduledReleaseEngine.ACTIVE_RULE_TYPE_KEY, null)
-            val actOcc = prefs.getString(ScheduledReleaseEngine.ACTIVE_OCC_KEY, null)
+            val fallbackHit = if (prefs.getString(ScheduledReleaseEngine.ACTIVE_REL_ID_KEY, null).isNullOrBlank()) {
+                ScheduledReleaseEngine.tryConsumeEligibleOccurrence(this, prefs)
+            } else null
+            val actId = prefs.getString(ScheduledReleaseEngine.ACTIVE_REL_ID_KEY, null) ?: fallbackHit?.ruleId
+            val actType = prefs.getString(ScheduledReleaseEngine.ACTIVE_RULE_TYPE_KEY, null) ?: fallbackHit?.ruleType
+            val actOcc = prefs.getString(ScheduledReleaseEngine.ACTIVE_OCC_KEY, null) ?: fallbackHit?.occurrenceKey
             if (!actId.isNullOrBlank()) {
                 isScheduledLeavingSoon = false
                 prefs.edit().remove(ScheduledReleaseEngine.ACTIVE_REL_ID_KEY).remove(ScheduledReleaseEngine.ACTIVE_RULE_TYPE_KEY).remove(ScheduledReleaseEngine.ACTIVE_OCC_KEY).apply()
