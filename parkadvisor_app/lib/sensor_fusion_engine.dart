@@ -36,6 +36,15 @@ class SensorFusionEngine extends ChangeNotifier {
   double? currentUserLon;
   double? parkedLat;
   double? parkedLon;
+  double? parkedLatP2;
+  double? parkedLonP2;
+  bool isP2LeavingSoon = false;
+  int? p2EtaMinutes;
+  bool p2HiddenByPrivacy = false;
+  String? p2PrivacyReason;
+  String primaryCarLabel = 'Auto 1 (P1)';
+  String secondaryCarLabel = 'Auto 2 (P2)';
+  int activeCarSlot = 1;
   double? distanceFromCarMeters;
 
   bool autoShareEnabled = true;
@@ -111,6 +120,14 @@ class SensorFusionEngine extends ChangeNotifier {
   late AutoReleaseManager _autoReleaseManager;
 
   bool get isCarParked => parkedLat != null && parkedLon != null;
+  bool get isP2CarParked => parkedLatP2 != null && parkedLonP2 != null;
+
+  void selectActiveCarSlot(int slot) {
+    final nextSlot = slot == 2 ? 2 : 1;
+    if (activeCarSlot == nextSlot) return;
+    activeCarSlot = nextSlot;
+    notifyListeners();
+  }
   bool get isManualReleaseConfirmed => _manualReleaseConfirmed;
 
   String get userActivityLabel {
@@ -483,6 +500,11 @@ class SensorFusionEngine extends ChangeNotifier {
       await prefs.reload();
       parkedLat = prefs.getDouble('parked_lat');
       parkedLon = prefs.getDouble('parked_lon');
+      parkedLatP2 = prefs.getDouble('parked_lat_p2');
+      parkedLonP2 = prefs.getDouble('parked_lon_p2');
+      p2HiddenByPrivacy = prefs.getBool('p2_hidden_by_privacy') ?? false;
+      primaryCarLabel = prefs.getString('car_p1_label') ?? 'Auto 1 (P1)';
+      secondaryCarLabel = prefs.getString('car_p2_label') ?? 'Auto 2 (P2)';
       autoShareEnabled = prefs.getBool('auto_share_enabled') ?? true;
       targetCarBluetoothMac = prefs.getString('car_bt_mac');
       targetCarBluetoothName = prefs.getString('car_bt_name');

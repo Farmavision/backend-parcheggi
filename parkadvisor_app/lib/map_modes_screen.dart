@@ -830,16 +830,44 @@ class FindMyCarScreen extends StatefulWidget {
 class _FindMyCarScreenState extends State<FindMyCarScreen> {
   final MapController _mapController = MapController();
   LatLng? _carPos;
+  LatLng? _carPosP1;
+  LatLng? _carPosP2;
   LatLng? _userPos;
   bool _loadingRemote = false;
+  bool _hasSecondaryCar = false;
+  bool _p2PrivacyHidden = false;
+  String _p1Label = 'P1';
+  String _p2Label = 'P2';
+  int _selectedSlot = 1;
+  bool _p1LeavingSoon = false;
+  int? _p1EtaMin;
+  bool _p2LeavingSoon = false;
+  int? _p2EtaMin;
   StreamSubscription<Position>? _findCarPosSub;
+
+  LatLng? get _activeSlotCarPos {
+    if (_selectedSlot == 2 && _hasSecondaryCar) return _carPosP2;
+    return _carPosP1 ?? _carPos;
+  }
+
+  void _syncActiveCarPos() {
+    _carPos = _activeSlotCarPos;
+  }
 
   @override
   void initState() {
     super.initState();
     final pLat = widget.sensorEngine.parkedLat;
     final pLon = widget.sensorEngine.parkedLon;
-    _carPos = (pLat != null && pLon != null) ? LatLng(pLat, pLon) : null;
+    _carPosP1 = (pLat != null && pLon != null) ? LatLng(pLat, pLon) : null;
+    final p2Lat = widget.sensorEngine.parkedLatP2;
+    final p2Lon = widget.sensorEngine.parkedLonP2;
+    _carPosP2 = (p2Lat != null && p2Lon != null) ? LatLng(p2Lat, p2Lon) : null;
+    _p2PrivacyHidden = widget.sensorEngine.p2HiddenByPrivacy;
+    _p1Label = widget.sensorEngine.primaryCarLabel;
+    _p2Label = widget.sensorEngine.secondaryCarLabel;
+    _selectedSlot = widget.sensorEngine.activeCarSlot;
+    _syncActiveCarPos();
     final uLat = widget.sensorEngine.currentUserLat;
     final uLon = widget.sensorEngine.currentUserLon;
     if (uLat != null && uLon != null) _userPos = LatLng(uLat, uLon);
@@ -851,12 +879,94 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
     if (!mounted) return;
     final pLat = widget.sensorEngine.parkedLat;
     final pLon = widget.sensorEngine.parkedLon;
-    if (pLat != null && pLon != null) _carPos = LatLng(pLat, pLon);
-    else _carPos = null;
+    _carPosP1 = (pLat != null && pLon != null) ? LatLng(pLat, pLon) : null;
+    final p2Lat = widget.sensorEngine.parkedLatP2;
+    final p2Lon = widget.sensorEngine.parkedLonP2;
+    _carPosP2 = (p2Lat != null && p2Lon != null) ? LatLng(p2Lat, p2Lon) : null;
+    _p2PrivacyHidden = widget.sensorEngine.p2HiddenByPrivacy;
+    _syncActiveCarPos();
     final uLat = widget.sensorEngine.currentUserLat;
     final uLon = widget.sensorEngine.currentUserLon;
     if (uLat != null && uLon != null) _userPos = LatLng(uLat, uLon);
     setState(() {});
+  }
+
+  Future<void> _fetchMultiSpots({double? lat, double? lon, bool showSpinner = false}) async {
+    if (showSpinner && mounted) setState(() => _loadingRemote = true);
+    try {
+      final qLat = lat ?? _userPos?.latitude;
+      final qLon = lon ?? _userPos?.longitude;
+      final locQuery = (qLat != null && qLon != null) ? '&lat=$qLat&lon=$qLon' : '';
+      final res = await http.get(
+        Uri.parse('${widget.backendBaseUrl}/api/parking/my-spot?userId=${Uri.encodeComponent(widget.userId)}$locQuery'),
+      ).timeout(const Duration(seconds: 8));
+      if (res.statusCode == 200 && mounted) {
+        final decoded = json.decode(res.body);
+        if (decoded is Map) {
+          final s1 = decoded['spotP1'] ?? decoded['spot'];
+          final s2 = decoded['spotP2'];
+          final sec = decoded['secondaryVehicle'] as Map?;
+          final pri = decoded['primaryVehicle'] as Map?;
+          final priv = decoded['p2Privacy'] as Map?;
+
+          LatLng? nextP1;
+          bool nextP1Leaving = false;
+          int? nextP1Eta;
+          if (s1 is Map && s1['latitude'] != null && s1['longitude'] != null) {
+            final st1 = (s1['status'] ?? '').toString().toUpperCase();
+            if (st1 == 'OCCUPIED' || st1 == 'LEAVING_SOON') {
+              nextP1 = LatLng((s1['latitude'] as num).toDouble(), (s1['longitude'] as num).toDouble());
+              nextP1Leaving = st1 == 'LEAVING_SOON';
+              nextP1Eta = (s1['available_in_minutes'] as num?)?.toInt();
+            }
+          }
+
+          LatLng? nextP2;
+          bool nextP2Leaving = false;
+          int? nextP2Eta;
+          if (s2 is Map && s2['latitude'] != null && s2['longitude'] != null) {
+            final st2 = (s2['status'] ?? '').toString().toUpperCase();
+            if (st2 == 'OCCUPIED' || st2 == 'LEAVING_SOON') {
+              nextP2 = LatLng((s2['latitude'] as num).toDouble(), (s2['longitude'] as num).toDouble());
+              nextP2Leaving = st2 == 'LEAVING_SOON';
+              nextP2Eta = (s2['available_in_minutes'] as num?)?.toInt();
+            }
+          }
+
+          setState(() {
+            if (nextP1 != null) _carPosP1 = nextP1;
+            else if (decoded.containsKey('spotP1')) _carPosP1 = null;
+            _p1LeavingSoon = nextP1Leaving;
+            _p1EtaMin = nextP1Eta;
+
+            _hasSecondaryCar = sec != null && (sec['status'] == 'ACTIVE' || sec['status'] == 'SUSPENDED');
+            _carPosP2 = nextP2;
+            _p2LeavingSoon = nextP2Leaving;
+            _p2EtaMin = nextP2Eta;
+            _p2PrivacyHidden = priv != null && priv['reason'] == 'OUTSIDE_MACRO';
+
+            if (pri != null) {
+              final b = (pri['brand'] ?? '').toString().trim();
+              final m = (pri['model'] ?? '').toString().trim();
+              _p1Label = [b, m].where((e) => e.isNotEmpty).join(' ');
+              if (_p1Label.isEmpty) _p1Label = 'Auto P1';
+            }
+            if (sec != null) {
+              final b2 = (sec['brand'] ?? '').toString().trim();
+              final m2 = (sec['model'] ?? '').toString().trim();
+              _p2Label = [b2, m2].where((e) => e.isNotEmpty).join(' ');
+              if (_p2Label.isEmpty) _p2Label = 'Auto P2';
+            }
+            if (!_hasSecondaryCar && _selectedSlot == 2) {
+              _selectedSlot = 1;
+              widget.sensorEngine.selectActiveCarSlot(1);
+            }
+            _syncActiveCarPos();
+          });
+        }
+      }
+    } catch (_) {}
+    if (showSpinner && mounted) setState(() => _loadingRemote = false);
   }
 
   Future<void> _initPositions() async {
@@ -865,28 +975,18 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
       if (mounted) setState(() => _userPos = LatLng(pos.latitude, pos.longitude));
     } catch (_) {}
     _findCarPosSub ??= Geolocator.getPositionStream(
-      locationSettings: const LocationSettings(accuracy: LocationAccuracy.high, distanceFilter: 5),
+      locationSettings: const LocationSettings(accuracy: LocationAccuracy.high, distanceFilter: 15),
     ).listen((pos) {
       if (!mounted) return;
       setState(() => _userPos = LatLng(pos.latitude, pos.longitude));
+      if (_hasSecondaryCar) {
+        _fetchMultiSpots(lat: pos.latitude, lon: pos.longitude, showSpinner: false);
+      }
     });
-    if (_carPos == null) {
-      setState(() => _loadingRemote = true);
-      try {
-        final res = await http.get(Uri.parse('${widget.backendBaseUrl}/api/parking/my-spot?userId=${widget.userId}')).timeout(const Duration(seconds: 8));
-        if (res.statusCode == 200 && mounted) {
-          final spot = json.decode(res.body)['spot'];
-          final st = (spot?['status'] ?? '').toString().toUpperCase();
-          if (spot != null && (st == 'OCCUPIED' || st == 'LEAVING_SOON') && spot['latitude'] != null && spot['longitude'] != null) {
-            _carPos = LatLng((spot['latitude'] as num).toDouble(), (spot['longitude'] as num).toDouble());
-          }
-        }
-      } catch (_) {}
-      if (mounted) setState(() => _loadingRemote = false);
-    }
+    await _fetchMultiSpots(lat: _userPos?.latitude, lon: _userPos?.longitude, showSpinner: _carPos == null);
     if (_carPos != null && mounted) {
       Future.delayed(const Duration(milliseconds: 200), () {
-        if (mounted) _mapController.move(_carPos!, 17.5);
+        if (mounted && _carPos != null) _mapController.move(_carPos!, 17.5);
       });
     }
   }
@@ -1132,6 +1232,7 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
         headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
         body: json.encode({
           'userId': widget.userId,
+          'vehicleSlot': _selectedSlot,
           'cancelReason': 'USER_MANUAL_CANCEL',
         }),
       ).timeout(const Duration(seconds: 10));
@@ -1211,84 +1312,181 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
     super.dispose();
   }
 
+  Widget _buildSlotPinWidget(int slot, LatLng pos) {
+    final bool isP1 = slot == 1;
+    final bool leaving = isP1
+        ? (widget.sensorEngine.isManualReleaseConfirmed || widget.sensorEngine.currentState == VehicleState.leavingSoon || _p1LeavingSoon)
+        : _p2LeavingSoon;
+    final int? mins = isP1
+        ? (widget.sensorEngine.isManualReleaseConfirmed || widget.sensorEngine.currentState == VehicleState.leavingSoon
+            ? widget.sensorEngine.estimatedMinutesToRelease
+            : _p1EtaMin)
+        : _p2EtaMin;
+    final bool isWindowPin = isP1 && widget.sensorEngine.isScheduledWindowPinActive;
+    final bool isWindowConfirmed = isP1 && widget.sensorEngine.isScheduledWindowPinConfirmed;
+    final bool isSelected = _selectedSlot == slot;
+
+    Widget badge;
+    if (leaving) {
+      badge = buildMapSpotBadge(Colors.orange.shade600, mins: mins);
+    } else if (isWindowPin && !isWindowConfirmed) {
+      badge = buildMapSpotBadge(Colors.orange.shade600, customSymbol: '?');
+    } else if (isWindowPin) {
+      badge = buildMapSpotBadge(Colors.orange.shade600, emptyBadge: true);
+    } else {
+      badge = buildMapSpotBadge(
+        isP1 ? Colors.indigo.shade700 : Colors.teal.shade700,
+        customSymbol: _hasSecondaryCar ? (isP1 ? 'P1' : 'P2') : 'P',
+      );
+    }
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () {
+        if (_hasSecondaryCar && _selectedSlot != slot) {
+          setState(() {
+            _selectedSlot = slot;
+            widget.sensorEngine.selectActiveCarSlot(slot);
+            _syncActiveCarPos();
+          });
+          _mapController.move(pos, 17.5);
+        } else {
+          _openParkingPinSheet(context);
+        }
+      },
+      child: Transform.scale(
+        scale: isSelected ? 1.06 : 0.94,
+        child: Tooltip(
+          message: _hasSecondaryCar ? 'Auto ${isP1 ? "P1" : "P2"}: tocca per selezionare o condividere' : 'Tocca per condividere la posizione del parcheggio',
+          child: badge,
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final double? distMeters = (_carPos != null && _userPos != null)
         ? Geolocator.distanceBetween(_userPos!.latitude, _userPos!.longitude, _carPos!.latitude, _carPos!.longitude)
-        : widget.sensorEngine.distanceFromCarMeters;
-    final bool showMins = widget.sensorEngine.isManualReleaseConfirmed || widget.sensorEngine.currentState == VehicleState.leavingSoon;
-    final bool isWindowPin = widget.sensorEngine.isScheduledWindowPinActive;
-    final bool isWindowConfirmed = widget.sensorEngine.isScheduledWindowPinConfirmed;
+        : (_selectedSlot == 1 ? widget.sensorEngine.distanceFromCarMeters : null);
+    final bool showMins = _selectedSlot == 1
+        ? (widget.sensorEngine.isManualReleaseConfirmed || widget.sensorEngine.currentState == VehicleState.leavingSoon || _p1LeavingSoon)
+        : _p2LeavingSoon;
+    final bool isWindowPin = _selectedSlot == 1 && widget.sensorEngine.isScheduledWindowPinActive;
+    final bool isWindowConfirmed = _selectedSlot == 1 && widget.sensorEngine.isScheduledWindowPinConfirmed;
     final int? walkMin = distMeters != null ? (distMeters / 75.0).ceil().clamp(1, 99) : null;
 
-    Widget carPinBadge;
-    if (showMins) {
-      carPinBadge = buildMapSpotBadge(Colors.orange.shade600, mins: widget.sensorEngine.estimatedMinutesToRelease);
-    } else if (isWindowPin && !isWindowConfirmed) {
-      carPinBadge = buildMapSpotBadge(Colors.orange.shade600, customSymbol: '?');
-    } else if (isWindowPin) {
-      carPinBadge = buildMapSpotBadge(Colors.orange.shade600, emptyBadge: true);
-    } else {
-      carPinBadge = buildMapSpotBadge(Colors.indigo);
-    }
+    final LatLng? fallbackCenter = _carPos ?? _carPosP1 ?? _carPosP2;
+    final bool showPrivacyBanner = _hasSecondaryCar && _selectedSlot == 2 && _carPosP2 == null && _p2PrivacyHidden;
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Trova la mia auto'), backgroundColor: Colors.indigo.shade800, foregroundColor: Colors.white),
+      appBar: AppBar(
+        title: Text(_hasSecondaryCar ? 'Trova le mie auto (P1 / P2)' : 'Trova la mia auto'),
+        backgroundColor: Colors.indigo.shade800,
+        foregroundColor: Colors.white,
+      ),
       body: _loadingRemote
           ? const Center(child: CircularProgressIndicator())
-          : _carPos == null
+          : (fallbackCenter == null && !showPrivacyBanner)
               ? const Center(child: Text('Nessun parcheggio attivo', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)))
               : Stack(
                   children: [
-                    FlutterMap(
-                      mapController: _mapController,
-                      options: MapOptions(initialCenter: _carPos!, initialZoom: 17.5),
-                      children: [
-                        TileLayer(urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', userAgentPackageName: 'com.example.parkadvisor_app'),
-                        if (_navMode && _userPos != null)
-                          PolylineLayer(polylines: [Polyline(points: [_userPos!, _carPos!], color: Colors.blue.shade600, strokeWidth: 4.5)]),
-                        MarkerLayer(markers: [
-                          if (_userPos != null) Marker(point: _userPos!, width: 36, height: 36, child: const Icon(Icons.my_location, color: Colors.blue, size: 26)),
-                          Marker(
-                            point: _carPos!,
-                            width: 52,
-                            height: 52,
-                            child: GestureDetector(
-                              behavior: HitTestBehavior.opaque,
-                              onTap: () => _openParkingPinSheet(context),
-                              child: Tooltip(
-                                message: 'Tocca per condividere la posizione del parcheggio',
-                                child: carPinBadge,
+                    if (fallbackCenter != null)
+                      FlutterMap(
+                        mapController: _mapController,
+                        options: MapOptions(initialCenter: fallbackCenter, initialZoom: 17.5),
+                        children: [
+                          TileLayer(urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', userAgentPackageName: 'com.example.parkadvisor_app'),
+                          if (_navMode && _userPos != null && _carPos != null)
+                            PolylineLayer(polylines: [Polyline(points: [_userPos!, _carPos!], color: Colors.blue.shade600, strokeWidth: 4.5)]),
+                          MarkerLayer(markers: [
+                            if (_userPos != null) Marker(point: _userPos!, width: 36, height: 36, child: const Icon(Icons.my_location, color: Colors.blue, size: 26)),
+                            if (_carPosP1 != null)
+                              Marker(
+                                point: _carPosP1!,
+                                width: 54,
+                                height: 54,
+                                child: _buildSlotPinWidget(1, _carPosP1!),
                               ),
-                            ),
-                          ),
-                        ]),
-                      ],
-                    ),
+                            if (_carPosP2 != null)
+                              Marker(
+                                point: _carPosP2!,
+                                width: 54,
+                                height: 54,
+                                child: _buildSlotPinWidget(2, _carPosP2!),
+                              ),
+                            if (_carPosP1 == null && _carPosP2 == null && _carPos != null)
+                              Marker(
+                                point: _carPos!,
+                                width: 54,
+                                height: 54,
+                                child: _buildSlotPinWidget(_selectedSlot, _carPos!),
+                              ),
+                          ]),
+                        ],
+                      ),
                     Positioned(
                       top: 12, left: 14, right: 14,
-                      child: Center(
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                          decoration: BoxDecoration(color: _navMode ? Colors.blue.shade700 : Colors.white.withOpacity(0.95), borderRadius: BorderRadius.circular(24), boxShadow: const [BoxShadow(color: Colors.black12, blurRadius: 8, offset: Offset(0, 2))]),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(_navMode ? Icons.directions_walk_rounded : Icons.directions_car_rounded, size: 18, color: _navMode ? Colors.white : Colors.indigo.shade700),
-                              const SizedBox(width: 8),
-                              Text(
-                                distMeters != null ? (_navMode ? "Verso l'auto: ${distMeters.round()} m (~$walkMin min)" : "Distanza dall'auto: ${distMeters.round()} m") : 'Posizione auto registrata',
-                                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5, color: _navMode ? Colors.white : const Color(0xFF0F172A)),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (_hasSecondaryCar)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 8),
+                              child: SegmentedButton<int>(
+                                segments: [
+                                  ButtonSegment<int>(value: 1, label: Text('P1 • $_p1Label', overflow: TextOverflow.ellipsis), icon: const Icon(Icons.directions_car, size: 16)),
+                                  ButtonSegment<int>(value: 2, label: Text('P2 • $_p2Label', overflow: TextOverflow.ellipsis), icon: const Icon(Icons.directions_car_filled, size: 16)),
+                                ],
+                                selected: {_selectedSlot},
+                                onSelectionChanged: (sel) {
+                                  final next = sel.first;
+                                  setState(() {
+                                    _selectedSlot = next;
+                                    widget.sensorEngine.selectActiveCarSlot(next);
+                                    _syncActiveCarPos();
+                                  });
+                                  if (_carPos != null) _mapController.move(_carPos!, 17.5);
+                                },
                               ),
-                              if (_navMode) ...[
-                                const SizedBox(width: 10),
-                                GestureDetector(onTap: () => _launchExternalNav('gmaps'), child: const Icon(Icons.open_in_new_rounded, size: 18, color: Colors.white)),
-                                const SizedBox(width: 8),
-                                GestureDetector(onTap: () => setState(() => _navMode = false), child: const Icon(Icons.close_rounded, size: 18, color: Colors.white)),
-                              ],
-                            ],
-                          ),
-                        ),
+                            ),
+                          if (showPrivacyBanner)
+                            Container(
+                              padding: const EdgeInsets.all(14),
+                              decoration: BoxDecoration(color: Colors.amber.shade50, borderRadius: BorderRadius.circular(14), border: Border.all(color: Colors.amber.shade400)),
+                              child: const Text(
+                                'Posizione auto secondaria (P2) protetta per privacy: visibile solo quando sei entro il perimetro macro-geofence di P2.',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                              ),
+                            )
+                          else
+                            Center(
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                                decoration: BoxDecoration(color: _navMode ? Colors.blue.shade700 : Colors.white.withOpacity(0.95), borderRadius: BorderRadius.circular(24), boxShadow: const [BoxShadow(color: Colors.black12, blurRadius: 8, offset: Offset(0, 2))]),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(_navMode ? Icons.directions_walk_rounded : Icons.directions_car_rounded, size: 18, color: _navMode ? Colors.white : Colors.indigo.shade700),
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      _carPos == null
+                                          ? 'Nessun parcheggio attivo su ${_selectedSlot == 2 ? "P2" : "P1"}'
+                                          : (distMeters != null ? (_navMode ? "Verso l'auto: ${distMeters.round()} m (~$walkMin min)" : "Distanza dall'auto: ${distMeters.round()} m") : 'Posizione auto registrata'),
+                                      style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5, color: _navMode ? Colors.white : const Color(0xFF0F172A)),
+                                    ),
+                                    if (_navMode) ...[
+                                      const SizedBox(width: 10),
+                                      GestureDetector(onTap: () => _launchExternalNav('gmaps'), child: const Icon(Icons.open_in_new_rounded, size: 18, color: Colors.white)),
+                                      const SizedBox(width: 8),
+                                      GestureDetector(onTap: () => setState(() => _navMode = false), child: const Icon(Icons.close_rounded, size: 18, color: Colors.white)),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
                     ),
                     Positioned(

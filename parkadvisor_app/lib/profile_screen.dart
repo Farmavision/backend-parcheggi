@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'my_cars_screen.dart';
 import 'admin_screen.dart';
 import 'admin_hub_screen.dart';
 import 'scheduled_release_screen.dart';
@@ -780,6 +781,29 @@ class _ProfileScreenState extends State<ProfileScreen> {
                   ),
                 ],
               ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            color: Colors.indigo.shade50,
+            child: ListTile(
+              leading: CircleAvatar(
+                backgroundColor: Colors.indigo.shade800,
+                child: const Icon(Icons.directions_car, color: Colors.white),
+              ),
+              title: const Text('Le mie Auto (P1 Principale & P2 Aggiuntiva)', style: TextStyle(fontWeight: FontWeight.bold)),
+              subtitle: const Text('Gestisci targhe, Bluetooth e ricarica per auto, condivisioni e privacy'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () async {
+                if (_userId.isEmpty) return;
+                await Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => MyCarsScreen(backendBaseUrl: _backendBaseUrl, userId: _userId),
+                  ),
+                );
+                if (mounted) _loadProfileAndPrefs();
+              },
             ),
           ),
           const SizedBox(height: 12),
