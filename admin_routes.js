@@ -988,6 +988,133 @@ async function adjustUserCredits(){
   if (root) obs.observe(root, { childList: true, subtree: true });
 })();
 </script>
+<script>
+(function(){
+  if (window.__multiCarAdminInjectedV1) return;
+  window.__multiCarAdminInjectedV1 = true;
+  var MC_FIELDS = [
+    ['monthly_credits_primary_car', 'Canone Mensile Auto Principale P1 (crediti/mese)', 0, 500, 0],
+    ['monthly_credits_secondary_car', 'Canone Mensile Auto Aggiuntiva P2 (crediti/mese)', 0, 500, 10],
+    ['p_errata_auto', 'Penalità Perrata_auto — ripartenza con auto diversa (crediti)', 0, 200, 10]
+  ];
+  var latestVals = { monthly_credits_primary_car: 0, monthly_credits_secondary_car: 10, p_errata_auto: 10 };
+
+  function clampVal(v, min, max, def) {
+    var n = parseInt(String(v == null ? def : v), 10);
+    if (isNaN(n)) n = def;
+    return Math.max(min, Math.min(max, n));
+  }
+
+  function applyValuesToDom() {
+    MC_FIELDS.forEach(function(f) {
+      var el = document.getElementById('mc_' + f[0]);
+      if (el && document.activeElement !== el) {
+        el.value = String(latestVals[f[0]]);
+      }
+    });
+  }
+
+  function readValuesFromDom() {
+    var out = {};
+    MC_FIELDS.forEach(function(f) {
+      var el = document.getElementById('mc_' + f[0]);
+      var v = el ? clampVal(el.value, f[2], f[3], f[4]) : latestVals[f[0]];
+      latestVals[f[0]] = v;
+      out[f[0]] = v;
+    });
+    return out;
+  }
+
+  var origFetch = window.fetch ? window.fetch.bind(window) : null;
+  if (origFetch) {
+    window.fetch = function(input, init) {
+      var url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+      var method = ((init && init.method) ? init.method : 'GET').toUpperCase();
+      if (method === 'POST' && (url.indexOf('/api/admin/config') !== -1 || url.indexOf('/api/admin/settings') !== -1) && init && typeof init.body === 'string') {
+        try {
+          var parsed = JSON.parse(init.body);
+          var mc = readValuesFromDom();
+          if (parsed && typeof parsed === 'object') {
+            if (parsed.params && typeof parsed.params === 'object') {
+              Object.assign(parsed.params, mc);
+            } else {
+              Object.assign(parsed, mc);
+            }
+            init = Object.assign({}, init, { body: JSON.stringify(parsed) });
+          }
+        } catch (_) {}
+      }
+      return origFetch(input, init).then(function(res) {
+        if (method === 'GET' && (url.indexOf('/api/admin/config') !== -1 || url.indexOf('/api/admin/settings') !== -1)) {
+          res.clone().json().then(function(data) {
+            var src = (data && data.params) ? data.params : (data || {});
+            MC_FIELDS.forEach(function(f) {
+              if (src[f[0]] !== undefined && src[f[0]] !== null) {
+                latestVals[f[0]] = clampVal(src[f[0]], f[2], f[3], f[4]);
+              }
+            });
+            applyValuesToDom();
+          }).catch(function(){});
+        }
+        return res;
+      });
+    };
+  }
+
+  function ensureMultiCarAdminCard() {
+    if (document.getElementById('parknow-multicar-admin-card')) return;
+    var schedCard = document.querySelector('[id*="sched"], [class*="card"], form, main, body');
+    var container = (schedCard && schedCard.parentElement && schedCard.tagName !== 'BODY') ? schedCard.parentElement : document.body;
+    if (!container) return;
+
+    var card = document.createElement('div');
+    card.id = 'parknow-multicar-admin-card';
+    card.style.cssText = 'background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:18px;margin:16px 0;box-shadow:0 2px 8px rgba(15,23,42,0.05);font-family:system-ui,-apple-system,sans-serif;';
+    var html = '<h3 style="margin:0 0 6px 0;font-size:17px;color:#0f172a;">Gestione 2 Auto (Famiglia P1 / P2) & Penalità Errata Auto</h3>' +
+      '<p style="margin:0 0 14px 0;font-size:13px;color:#64748b;">Canone mensile in crediti per Auto Principale (P1) e Auto Aggiuntiva (P2) + penalità Perrata_auto.</p>' +
+      '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;">';
+    MC_FIELDS.forEach(function(f) {
+      html += '<div><label style="display:block;font-size:12px;font-weight:600;color:#334155;margin-bottom:4px;">' + f[1] + '</label>' +
+        '<input type="number" id="mc_' + f[0] + '" name="' + f[0] + '" data-key="' + f[0] + '" min="' + f[2] + '" max="' + f[3] + '" value="' + latestVals[f[0]] + '" ' +
+        'style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;" /></div>';
+    });
+    html += '</div><div style="margin-top:12px;display:flex;align-items:center;gap:12px;">' +
+      '<button type="button" id="mc_save_btn" style="background:#1e3a8a;color:#fff;border:none;border-radius:8px;padding:8px 16px;font-weight:600;cursor:pointer;">Salva Parametri 2 Auto</button>' +
+      '<span id="mc_save_status" style="font-size:13px;color:#15803d;"></span></div>';
+    card.innerHTML = html;
+    container.appendChild(card);
+
+    fetch('/api/admin/settings').then(function(r){ return r.json(); }).then(function(d){
+      MC_FIELDS.forEach(function(f){
+        if (d && d[f[0]] !== undefined) latestVals[f[0]] = clampVal(d[f[0]], f[2], f[3], f[4]);
+      });
+      applyValuesToDom();
+    }).catch(function(){});
+
+    var btn = document.getElementById('mc_save_btn');
+    if (btn) {
+      btn.addEventListener('click', function() {
+        var payload = readValuesFromDom();
+        var st = document.getElementById('mc_save_status');
+        if (st) { st.style.color = '#475569'; st.textContent = 'Salvataggio...'; }
+        fetch('/api/admin/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        }).then(function(r){
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          if (st) { st.style.color = '#15803d'; st.textContent = 'Salvato!'; setTimeout(function(){ st.textContent = ''; }, 3000); }
+        }).catch(function(){
+          if (st) { st.style.color = '#b91c1c'; st.textContent = 'Errore salvataggio'; }
+        });
+      });
+    }
+  }
+
+  document.addEventListener('DOMContentLoaded', function(){ setTimeout(ensureMultiCarAdminCard, 600); });
+  setInterval(ensureMultiCarAdminCard, 2500);
+})();
+</script>
 </body></html>`);
   });
 };

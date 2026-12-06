@@ -33,6 +33,9 @@ class _AdminScreenState extends State<AdminScreen> {
   final _rewardCtrl = TextEditingController(text: '10');
   final _feeCtrl = TextEditingController(text: '5');
   final _penaltyCtrl = TextEditingController(text: '15');
+  final _monthlyPrimaryCarCtrl = TextEditingController(text: '0');
+  final _monthlySecondaryCarCtrl = TextEditingController(text: '10');
+  final _pErrataAutoCtrl = TextEditingController(text: '10');
   final _xtRitNotSecCtrl = TextEditingController(text: '15');
   final _xtGpsAttivoSecCtrl = TextEditingController(text: '10');
   final _xtGpsMaxAttivoMinCtrl = TextEditingController(text: '5');
@@ -145,6 +148,9 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
     final geoRad = (int.tryParse(_geofenceRadiusMCtrl.text) ?? 100).clamp(20, 2000);
     SharedPreferences.getInstance().then((s){s.setInt('xt_rit_not_sec',ritNot);s.setInt('xt_gps_attivo_sec',gpsAtt);s.setInt('xt_gps_max_attivo_min',gpsMax);s.setInt('xt_gps_disattivo_sec',gpsDis);s.setInt('tgps_senzapasso_sec',(int.tryParse(_tGpsSenzaPassoCtrl.text)??30).clamp(10,180));s.setInt('geofence_radius_m',geoRad);});
           if (data['penalty_false_release'] != null) _penaltyCtrl.text = data['penalty_false_release'].toString();
+          _monthlyPrimaryCarCtrl.text = (data['monthly_credits_primary_car'] ?? 0).toString();
+          _monthlySecondaryCarCtrl.text = (data['monthly_credits_secondary_car'] ?? 10).toString();
+          _pErrataAutoCtrl.text = (data['p_errata_auto'] ?? 10).toString();
           if (data['release_delta_minutes'] != null) _deltaCtrl.text = data['release_delta_minutes'].toString();
       SharedPreferences.getInstance().then((spLoad) { _xtRitNotSecCtrl.text = (data['xt_rit_not_sec'] ?? spLoad.getInt('xt_rit_not_sec') ?? 15).toString(); _xtGpsAttivoSecCtrl.text = (data['xt_gps_attivo_sec'] ?? spLoad.getInt('xt_gps_attivo_sec') ?? 10).toString(); _xtGpsMaxAttivoMinCtrl.text = (data['xt_gps_max_attivo_min'] ?? spLoad.getInt('xt_gps_max_attivo_min') ?? 5).toString(); _xtGpsDisattivoSecCtrl.text = (data['xt_gps_disattivo_sec'] ?? spLoad.getInt('xt_gps_disattivo_sec') ?? 15).toString(); _tGpsSenzaPassoCtrl.text = (data['tgps_senzapasso_sec'] ?? spLoad.getInt('tgps_senzapasso_sec') ?? 30).toString();
           _nPassiCtrl.text = (data['n_passi'] ?? spLoad.getInt('n_passi') ?? 50).toString();
@@ -276,6 +282,9 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
         'reward_release': int.tryParse(_rewardCtrl.text) ?? 10,
         'fee_search': int.tryParse(_feeCtrl.text) ?? 5,
         'penalty_false_release': int.tryParse(_penaltyCtrl.text) ?? 15,
+        'monthly_credits_primary_car': (int.tryParse(_monthlyPrimaryCarCtrl.text) ?? 0).clamp(0, 500),
+        'monthly_credits_secondary_car': (int.tryParse(_monthlySecondaryCarCtrl.text) ?? 10).clamp(0, 500),
+        'p_errata_auto': (int.tryParse(_pErrataAutoCtrl.text) ?? 10).clamp(0, 200),
         'wifi_exit_timeout_sec': int.tryParse(_xtRitNotSecCtrl.text) ?? 15,
       'gps_idle_timeout_min': int.tryParse(_xtGpsMaxAttivoMinCtrl.text) ?? 5,
       'xt_rit_not_sec': int.tryParse(_xtRitNotSecCtrl.text) ?? 15,
@@ -377,6 +386,9 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
     _rewardCtrl.dispose();
     _feeCtrl.dispose();
     _penaltyCtrl.dispose();
+    _monthlyPrimaryCarCtrl.dispose();
+    _monthlySecondaryCarCtrl.dispose();
+    _pErrataAutoCtrl.dispose();
     _tGpsSenzaPassoCtrl.dispose();
     _nPassiCtrl.dispose();
     _t0PassiSecCtrl.dispose();
@@ -474,6 +486,44 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
                     helperText: 'Crediti detratti se l\'auto non lascia lo stallo entro il tempo limite.',
                     border: OutlineInputBorder(),
                   ),
+                ),
+                const SizedBox(height: 14),
+                TextField(
+                  controller: _pErrataAutoCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'Penalità Errata Auto — Perrata_auto (crediti, default 10)',
+                    helperText: 'Detratta se si dichiara il rilascio di un\'auto (es. P1) ma si riparte con l\'altra (P2).',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _monthlyPrimaryCarCtrl,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: 'Canone Auto P1 (cr/mese)',
+                          helperText: 'Default: 0 crediti/mese',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: TextField(
+                        controller: _monthlySecondaryCarCtrl,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: 'Canone Auto P2 (cr/mese)',
+                          helperText: 'Default: 10 crediti/mese',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
                 const SizedBox(height: 14),
                 TextField(

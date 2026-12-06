@@ -133,7 +133,7 @@ async function saveNotificationTemplates(raw) {
 async function getSystemSettings() {
   // [K_RETRO_PARKING_V1]
   const defaults = { reward_release: 10, fee_search: 5, penalty_false_release: 15, wifi_exit_timeout_sec: 35, gps_idle_timeout_min: 12, release_delta_minutes: 5, auto_release_delay_s: 60, t_grazia_min: 5, t_countdown_sec: 30, t_stallo_libero_sec: 60, t_stallo_forselibero_sec: 120, k_retro_proiezione_parcheggio: 1.0, v_min_ripartenza_kmh: 10.0, n_misure_ripartenza: 3, d_min_ripartenza_m: 25 }; // [GPS_SOLO_DEPARTURE_V9]
-  Object.assign(defaults, { fin_rilascio_min: 30, r_geofence_rilascioprogrammato_m: 1000, sched_pre_notify_min: 15, sched_postpone_step_min: 15, sched_max_eta_cancel_min: 20, sched_eta_alert_delta_min: 4, reward_sched_today: 5, reward_sched_recurring: 5 });
+  Object.assign(defaults, { fin_rilascio_min: 30, r_geofence_rilascioprogrammato_m: 1000, sched_pre_notify_min: 15, sched_postpone_step_min: 15, sched_max_eta_cancel_min: 20, sched_eta_alert_delta_min: 4, reward_sched_today: 5, reward_sched_recurring: 5, monthly_credits_primary_car: 0, monthly_credits_secondary_car: 10, p_errata_auto: 10 });
   if (useSupabase) {
     const { data: sRows } = await supabase.from('system_settings').select('setting_key, setting_value');
     if (sRows) sRows.forEach(r => { defaults[r.setting_key] = Number(r.setting_value); });
@@ -192,7 +192,7 @@ async function ensureAndAdjustUserCredits(externalUserId, deltaAmount, transacti
 
   // 1. Beta Tester: i costi (delta negativo) sono annullati.
   let amountToApply = deltaAmount;
-  if (user.is_beta_tester && deltaAmount < 0 && transactionType !== 'PENALTY_FALSE_RELEASE' && transactionType !== 'PENALTY_CANCEL_RESERVED') { 
+  if (user.is_beta_tester && deltaAmount < 0 && !['PENALTY_FALSE_RELEASE', 'PENALTY_CANCEL_RESERVED', 'PENALTY_WRONG_CAR', 'MONTHLY_CAR_PRIMARY', 'MONTHLY_CAR_SECONDARY'].includes(transactionType)) { 
     // Opzionale: puoi lasciare le penalità ai beta tester se vuoi. Se invece vuoi abbonarli a tutto, togli `&& transactionType !== 'PENALTY_FALSE_RELEASE'`
      amountToApply = 0; 
   }
@@ -207,6 +207,17 @@ async function ensureAndAdjustUserCredits(externalUserId, deltaAmount, transacti
 
 const activeApproachTracker = new Map();
 const finalGraceGrantedSpots = new Set();
+
+const vehiclesManager = require('./vehicles_routes')(app, {
+  useSupabase,
+  supabase,
+  getSystemSettings,
+  getDistanceMeters,
+  ensureAndAdjustUserCredits,
+  logCreditLedger,
+  logAuditEvent,
+});
+app.locals.vehiclesManager = vehiclesManager;
 
 function parseDbUtcMs(ts) {
   if (!ts) return Date.now();
@@ -274,24 +285,30 @@ async function processExpiredReleaseVerifications() {
     }
 
     finalGraceGrantedSpots.delete(spot.id);
-    activeScheduledReleases.delete(spot.user_id);
-    activeApproachTracker.delete(spot.user_id);
-    await supabase.from('parking_spots').update({
+    const penaltyTargetUser = spot.releasing_user_id || spot.user_id;
+    activeScheduledReleases.delete(spot.id);
+    activeScheduledReleases.delete(penaltyTargetUser);
+    activeApproachTracker.delete(spot.id);
+    activeApproachTracker.delete(penaltyTargetUser);
+    const revertFields = {
       status: 'OCCUPIED', available_in_minutes: 0, confirmed_at: null, verification_deadline: null, updated_at: nowIso
-    }).eq('id', spot.id);
-    if (spot.available_in_minutes !== null) {
-      const newBal = await ensureAndAdjustUserCredits(spot.user_id, -penalty, 'PENALTY_FALSE_RELEASE', spot.id);
-      await logCreditLedger(spot.user_id, -penalty, newBal, 'PENALTY_FALSE_RELEASE', {
+    };
+    if ('releasing_user_id' in spot) revertFields.releasing_user_id = null;
+    await supabase.from('parking_spots').update(revertFields).eq('id', spot.id);
+    if (spot.available_in_minutes !== null && penaltyTargetUser) {
+      const newBal = await ensureAndAdjustUserCredits(penaltyTargetUser, -penalty, 'PENALTY_FALSE_RELEASE', spot.id);
+      await logCreditLedger(penaltyTargetUser, -penalty, newBal, 'PENALTY_FALSE_RELEASE', {
         spotId: spot.id,
         note: 'Penalità mancato rilascio entro scadenza verifica'
       });
-      await logAuditEvent(spot.user_id, 'PENALTY_APPLIED', {
+      await logAuditEvent(penaltyTargetUser, 'PENALTY_APPLIED', {
         triggerSource: 'VERIFICATION_DEADLINE_EXPIRED',
         spotId: spot.id,
-        meta: { penalty: -penalty, newBalance: newBal, lastEta: spot.available_in_minutes }
+        meta: { penalty: -penalty, newBalance: newBal, lastEta: spot.available_in_minutes, vehicleId: spot.vehicle_id || null }
       });
     }
   }
+  await vehiclesManager.processMonthlyVehicleBilling(null);
 }
 setInterval(() => processExpiredReleaseVerifications().catch(() => {}), 30000);
 
@@ -303,11 +320,20 @@ app.get('/', async (req, res) => {
 app.get('/api/parking/my-spot', async (req, res) => {
   try {
     await processExpiredReleaseVerifications();
-    const { userId } = req.query;
+    const { userId, lat, lon } = req.query;
     if (!userId) return res.status(400).json({ error: 'userId richiesto' });
-    if (!useSupabase) return res.json({ spot: null });
-    const { data } = await supabase.from('parking_spots').select('*').eq('user_id', userId).in('status', ['OCCUPIED', 'LEAVING_SOON', 'RESERVED']).order('updated_at', { ascending: false }).limit(1).maybeSingle();
-    res.json({ spot: data || null });
+    if (!useSupabase) return res.json({ spot: null, spotP1: null, spotP2: null });
+    const multi = await vehiclesManager.getUserVehicleSpotsWithPrivacy(String(userId).trim(), lat, lon);
+    res.json({
+      spot: multi.spotP1 || null,
+      spotP1: multi.spotP1 || null,
+      spotP2: multi.spotP2 || null,
+      p2Privacy: multi.p2Privacy,
+      primaryVehicle: multi.primaryVehicle,
+      secondaryVehicle: multi.secondaryVehicle,
+      fees: multi.fees,
+      creditsBalance: multi.creditsBalance,
+    });
   } catch (err) {
     res.status(500).json({ error: 'Errore controllo stallo utente' });
   }
@@ -390,19 +416,37 @@ app.get('/api/parking/nearby', async (req, res) => {
 
 app.post('/api/parking/park', async (req, res) => {
   try {
-    const { userId, latitude, longitude, detectionMethod = 'SENSOR_FUSION', accuracyM = null, telemetry = null } = req.body;
+    const { userId, latitude, longitude, detectionMethod = 'SENSOR_FUSION', accuracyM = null, telemetry = null, vehicleId = null, vehicleSlot = 1 } = req.body;
     if (!userId || latitude == null || longitude == null) return res.status(400).json({ error: 'Parametri mancanti' });
-    const spotId = `SPOT-${userId}-${Date.now()}`;
+    const resolved = await vehiclesManager.resolveVehicleForAction(userId, { vehicleId, vehicleSlot });
+    if (!resolved.allowed) return res.status(403).json({ error: resolved.error || 'Veicolo non autorizzato' });
+    const effVehId = resolved.vehicleId || null;
+    const effSlot = resolved.slot || 1;
+    const spotId = `SPOT-${userId}-S${effSlot}-${Date.now()}`;
     const nowIso = new Date().toISOString();
     if (useSupabase) {
-      await supabase.from('parking_spots').delete().eq('user_id', userId);
-      const { error } = await supabase.from('parking_spots').insert({
-        id: spotId, user_id: userId, latitude, longitude, status: 'OCCUPIED',
-        available_in_minutes: 0, detection_method: detectionMethod, created_at: nowIso, updated_at: nowIso
-      });
-      if (error) throw error;
+      if (resolved.schemaReady && effVehId) {
+        await supabase.from('parking_spots').delete().eq('vehicle_id', effVehId);
+        if (effSlot === 1) {
+          await supabase.from('parking_spots').delete().eq('user_id', userId).is('vehicle_id', null);
+        }
+        const { error } = await supabase.from('parking_spots').insert({
+          id: spotId, user_id: userId, vehicle_id: effVehId, latitude, longitude, status: 'OCCUPIED',
+          available_in_minutes: 0, detection_method: detectionMethod, created_at: nowIso, updated_at: nowIso
+        });
+        if (error) throw error;
+      } else {
+        await supabase.from('parking_spots').delete().eq('user_id', userId);
+        const { error } = await supabase.from('parking_spots').insert({
+          id: spotId, user_id: userId, latitude, longitude, status: 'OCCUPIED',
+          available_in_minutes: 0, detection_method: detectionMethod, created_at: nowIso, updated_at: nowIso
+        });
+        if (error) throw error;
+      }
     }
-    const cleanMeta = (telemetry && typeof telemetry === 'object') ? telemetry : {};
+    const cleanMeta = (telemetry && typeof telemetry === 'object') ? { ...telemetry } : {};
+    if (effVehId) cleanMeta.vehicleId = effVehId;
+    cleanMeta.vehicleSlot = effSlot;
     const resolvedAcc = accuracyM != null ? Number(accuracyM) : (cleanMeta.accuracy_m != null ? Number(cleanMeta.accuracy_m) : null);
     const resolvedDist = cleanMeta.d_back_m != null ? Number(cleanMeta.d_back_m) : null;
     await logAuditEvent(userId, 'PARKED', {
@@ -414,7 +458,7 @@ app.post('/api/parking/park', async (req, res) => {
       spotId,
       meta: cleanMeta,
     });
-    res.status(201).json({ success: true, spotId, status: 'OCCUPIED' });
+    res.status(201).json({ success: true, spotId, vehicleId: effVehId, vehicleSlot: effSlot, status: 'OCCUPIED' });
   } catch (err) {
     res.status(500).json({ error: 'Errore registrazione parcheggio' });
   }
@@ -422,8 +466,23 @@ app.post('/api/parking/park', async (req, res) => {
 
 app.post('/api/parking/confirm-release', async (req, res) => {
   try {
-    const { userId, triggerSource = 'USER_CONFIRM', ruleId = null, ruleType = null, occurrenceKey = null, idempotencyKey = null, windowRemainingMinutes = null } = req.body;
+    const {
+      userId,
+      triggerSource = 'USER_CONFIRM',
+      ruleId = null,
+      ruleType = null,
+      occurrenceKey = null,
+      idempotencyKey = null,
+      windowRemainingMinutes = null,
+      vehicleId = null,
+      vehicleSlot = 1,
+    } = req.body;
     if (!userId) return res.status(400).json({ error: 'userId richiesto' });
+    const resolved = await vehiclesManager.resolveVehicleForAction(userId, { vehicleId, vehicleSlot });
+    if (!resolved.allowed) return res.status(403).json({ error: resolved.error || 'Veicolo non autorizzato' });
+    const effVehId = resolved.vehicleId || null;
+    const effSlot = resolved.slot || 1;
+
     const settings = await getSystemSettings();
     const baseDelta = settings.release_delta_minutes || 5;
     const isSched = String(triggerSource || '').startsWith('SCHEDULED_');
@@ -442,59 +501,69 @@ app.post('/api/parking/confirm-release', async (req, res) => {
     const deadline = isWindowOpenOnly
       ? new Date(stageOneEndMs).toISOString()
       : new Date(now.getTime() + deltaMinutes * 60 * 1000).toISOString();
+
+    let targetSpotId = null;
     if (useSupabase) {
+      const curSpot = await vehiclesManager.findActiveSpotForVehicleOrUser(userId, effVehId, effSlot, ['OCCUPIED', 'LEAVING_SOON', 'RESERVED']);
+      if (!curSpot) return res.status(404).json({ error: 'Nessuna auto parcheggiata' });
+      targetSpotId = curSpot.id;
+
+      if (curSpot.status === 'RESERVED') {
+        if (availableInMinutes != null) {
+          await supabase.from('parking_spots').update({ available_in_minutes: availableInMinutes, updated_at: now.toISOString() }).eq('id', curSpot.id);
+        }
+        return res.json({ success: true, spotId: curSpot.id, vehicleId: effVehId, vehicleSlot: effSlot, status: 'RESERVED', deltaMinutes, verificationDeadline: deadline });
+      }
       if (isWindowOpenOnly) {
-        const { data: curSpots } = await supabase.from('parking_spots')
-          .select('id, status, available_in_minutes, confirmed_at')
-          .eq('user_id', userId).in('status', ['OCCUPIED', 'LEAVING_SOON'])
-          .order('updated_at', { ascending: false }).limit(1);
-        const curSpot = curSpots && curSpots[0];
-        if (!curSpot) return res.status(404).json({ error: 'Nessuna auto parcheggiata' });
         if (curSpot.status === 'LEAVING_SOON' && curSpot.available_in_minutes != null) {
-          return res.json({ success: true, status: 'LEAVING_SOON', keptDynamicEta: true });
+          return res.json({ success: true, spotId: curSpot.id, status: 'LEAVING_SOON', keptDynamicEta: true });
         }
         if (isUnconfirmedWindow && curSpot.status === 'LEAVING_SOON' && curSpot.confirmed_at != null) {
-          return res.json({ success: true, status: 'LEAVING_SOON', keptConfirmedWindow: true });
+          return res.json({ success: true, spotId: curSpot.id, status: 'LEAVING_SOON', keptConfirmedWindow: true });
         }
       }
-      const { data, error } = await supabase.from('parking_spots').update({
-        status: 'LEAVING_SOON', available_in_minutes: availableInMinutes,
-        confirmed_at: isUnconfirmedWindow ? null : now.toISOString(), verification_deadline: deadline, updated_at: now.toISOString()
-      }).eq('user_id', userId).in('status', ['OCCUPIED', 'LEAVING_SOON']).select();
+      const updFields = {
+        status: 'LEAVING_SOON',
+        available_in_minutes: availableInMinutes,
+        confirmed_at: isUnconfirmedWindow ? null : now.toISOString(),
+        verification_deadline: deadline,
+        updated_at: now.toISOString(),
+      };
+      if (resolved.schemaReady) updFields.releasing_user_id = userId;
+      const { error } = await supabase.from('parking_spots').update(updFields).eq('id', curSpot.id);
       if (error) throw error;
-      if (!data || data.length === 0) {
-        const { data: resSpot } = await supabase.from('parking_spots').select('id').eq('user_id', userId).eq('status', 'RESERVED').limit(1);
-        if (resSpot && resSpot.length > 0) {
-          if (availableInMinutes != null) {
-            await supabase.from('parking_spots').update({ available_in_minutes: availableInMinutes, updated_at: now.toISOString() }).eq('id', resSpot[0].id);
-          }
-          return res.json({ success: true, status: 'RESERVED', deltaMinutes, verificationDeadline: deadline });
-        }
-        return res.status(404).json({ error: 'Nessuna auto parcheggiata' });
-      }
     }
+
+    const trackKey = targetSpotId || userId;
     if (isSched) {
-      activeScheduledReleases.set(userId, {
+      const schedEntry = {
         ruleType: ruleType === 'TODAY' ? 'TODAY' : 'RECURRING',
         ruleId,
         occurrenceKey: occurrenceKey || idempotencyKey || `${new Date().toISOString().slice(0, 10)}_${ruleId || 'sched'}`,
-        triggerSource
-      });
+        triggerSource,
+      };
+      activeScheduledReleases.set(trackKey, schedEntry);
+      activeScheduledReleases.set(userId, schedEntry);
     } else {
-      activeScheduledReleases.delete(userId);
+      activeScheduledReleases.delete(trackKey);
+      if (effSlot === 1) activeScheduledReleases.delete(userId);
     }
     if (isWindowOpenOnly || availableInMinutes === null) {
-      activeApproachTracker.delete(userId);
+      activeApproachTracker.delete(trackKey);
     } else {
-      activeApproachTracker.set(userId, {
+      activeApproachTracker.set(trackKey, {
         startedAtMs: now.getTime(),
         minEtaSeen: availableInMinutes,
         isSched,
-        extensionsCount: 0
+        extensionsCount: 0,
       });
     }
-    await logAuditEvent(userId, 'PROMPT_ACCEPTED', { triggerSource, meta: { availableInMinutes, deltaMinutes, ruleId, ruleType, occurrenceKey } });
-    res.json({ success: true, status: 'LEAVING_SOON', deltaMinutes, verificationDeadline: deadline });
+    await logAuditEvent(userId, 'PROMPT_ACCEPTED', {
+      triggerSource,
+      spotId: targetSpotId,
+      meta: { availableInMinutes, deltaMinutes, ruleId, ruleType, occurrenceKey, vehicleId: effVehId, vehicleSlot: effSlot },
+    });
+    res.json({ success: true, spotId: targetSpotId, vehicleId: effVehId, vehicleSlot: effSlot, status: 'LEAVING_SOON', deltaMinutes, verificationDeadline: deadline });
   } catch (err) {
     res.status(500).json({ error: 'Errore conferma rilascio' });
   }
@@ -502,39 +571,65 @@ app.post('/api/parking/confirm-release', async (req, res) => {
 
 app.post('/api/parking/cancel-release', async (req, res) => {
   try {
-    const { userId, cancelReason } = req.body;
+    const { userId, cancelReason, vehicleId = null, vehicleSlot = null, spotId: reqSpotId = null } = req.body;
     const triggerSource = cancelReason || req.body.triggerSource || 'BETA_AUTO_REVOKE';
-    if (userId) { activeScheduledReleases.delete(userId); activeApproachTracker.delete(userId); }
-    if (useSupabase && userId && triggerSource === 'SCHEDULED_WINDOW_EXPIRED_NO_MOVEMENT') {
-      const { data: stillActive } = await supabase.from('parking_spots')
-        .select('id').eq('user_id', userId).in('status', ['LEAVING_SOON', 'RESERVED']).limit(1);
-      if (!stillActive || stillActive.length === 0) {
-        return res.json({ success: true, reverted: false, alreadyExpiredStageOne: true, penaltyApplied: 0 });
-      }
-    }
     if (!userId) return res.status(400).json({ error: 'userId richiesto' });
+
+    const resolved = (vehicleId || vehicleSlot)
+      ? await vehiclesManager.resolveVehicleForAction(userId, { vehicleId, vehicleSlot })
+      : { schemaReady: await vehiclesManager.isMultiCarSchemaReady(), vehicleId: null, slot: 1, allowed: true };
+
     let reverted = false;
     let wasReserved = false;
     let penaltyApplied = 0;
     let newBalance = null;
     let spotId = null;
+
     if (useSupabase) {
-      const { data: prevRows, error: prevErr } = await supabase.from('parking_spots')
-        .select('id, status')
-        .eq('user_id', userId)
-        .in('status', ['LEAVING_SOON', 'RESERVED'])
-        .order('updated_at', { ascending: false });
-      if (prevErr) throw prevErr;
-      if (prevRows && prevRows.length > 0) {
-        wasReserved = prevRows.some(r => r.status === 'RESERVED');
-        const ids = prevRows.map(r => r.id);
-        const { data, error } = await supabase.from('parking_spots').update({
+      let prevRows = [];
+      if (reqSpotId) {
+        const { data } = await supabase.from('parking_spots').select('*').eq('id', reqSpotId).in('status', ['LEAVING_SOON', 'RESERVED']);
+        prevRows = data || [];
+      } else if (resolved.vehicleId) {
+        const { data } = await supabase.from('parking_spots').select('*').eq('vehicle_id', resolved.vehicleId).in('status', ['LEAVING_SOON', 'RESERVED']);
+        prevRows = data || [];
+      } else if (resolved.schemaReady) {
+        const { data } = await supabase.from('parking_spots').select('*').or(`releasing_user_id.eq.${userId},user_id.eq.${userId}`).in('status', ['LEAVING_SOON', 'RESERVED']).order('updated_at', { ascending: false });
+        prevRows = data || [];
+      } else {
+        const { data } = await supabase.from('parking_spots').select('*').eq('user_id', userId).in('status', ['LEAVING_SOON', 'RESERVED']).order('updated_at', { ascending: false });
+        prevRows = data || [];
+      }
+
+      if (triggerSource === 'SCHEDULED_WINDOW_EXPIRED_NO_MOVEMENT' && (!prevRows || prevRows.length === 0)) {
+        return res.json({ success: true, reverted: false, alreadyExpiredStageOne: true, penaltyApplied: 0 });
+      }
+
+      // Protezione multi-utente famiglia: un rifiuto passivo locale non annulla il rilascio avviato da un altro familiare
+      const passiveCancel = ['USER_DENY', 'BETA_AUTO_REVOKE'].includes(triggerSource);
+      const filteredRows = (prevRows || []).filter((r) => {
+        if (passiveCancel && r.releasing_user_id && String(r.releasing_user_id) !== String(userId)) {
+          return false;
+        }
+        return true;
+      });
+
+      if (filteredRows.length > 0) {
+        wasReserved = filteredRows.some((r) => r.status === 'RESERVED');
+        const ids = filteredRows.map((r) => r.id);
+        ids.forEach((id) => { activeScheduledReleases.delete(id); activeApproachTracker.delete(id); });
+        activeScheduledReleases.delete(userId);
+        activeApproachTracker.delete(userId);
+
+        const updFields = {
           status: 'OCCUPIED',
           available_in_minutes: null,
           confirmed_at: null,
           verification_deadline: null,
-          updated_at: new Date().toISOString()
-        }).in('id', ids).select();
+          updated_at: new Date().toISOString(),
+        };
+        if (resolved.schemaReady) updFields.releasing_user_id = null;
+        const { data, error } = await supabase.from('parking_spots').update(updFields).in('id', ids).select();
         if (error) throw error;
         if (data && data.length > 0) {
           reverted = true;
@@ -542,20 +637,21 @@ app.post('/api/parking/cancel-release', async (req, res) => {
         }
       }
     }
+
     if (reverted && wasReserved) {
       const settings = await getSystemSettings();
       penaltyApplied = Math.abs(settings.penalty_false_release || 15);
       newBalance = await ensureAndAdjustUserCredits(userId, -penaltyApplied, 'PENALTY_CANCEL_RESERVED', spotId);
       await logCreditLedger(userId, -penaltyApplied, newBalance, 'PENALTY_CANCEL_RESERVED', {
         spotId,
-        note: 'Penalità annullamento rilascio già prenotato'
+        note: 'Penalità annullamento rilascio già prenotato',
       });
     }
     if (reverted) {
       await logAuditEvent(userId, 'RELEASE_CANCELLED', {
         triggerSource,
         spotId,
-        meta: { reverted: true, wasReserved, penaltyApplied, newBalance }
+        meta: { reverted: true, wasReserved, penaltyApplied, newBalance },
       });
     }
     res.json({ success: true, status: 'OCCUPIED', reverted, wasReserved, penaltyApplied, newBalance });
@@ -566,7 +662,7 @@ app.post('/api/parking/cancel-release', async (req, res) => {
 
 app.post('/api/parking/leaving', async (req, res) => {
   try {
-    const { userId } = req.body;
+    const { userId, vehicleId = null, vehicleSlot = null, spotId: reqSpotId = null } = req.body;
     const cleanEta = Math.max(1, Math.round(Number(req.body?.availableInMinutes) || 2));
     let deadlineExtended = false;
     let effectiveDeadline = null;
@@ -575,23 +671,34 @@ app.post('/api/parking/leaving', async (req, res) => {
       const nowMs = now.getTime();
       const nowIso = now.toISOString();
       if (useSupabase) {
-        const { data: spots } = await supabase.from('parking_spots')
-          .select('id, status, available_in_minutes, confirmed_at, verification_deadline')
-          .eq('user_id', userId).in('status', ['LEAVING_SOON', 'RESERVED'])
-          .order('updated_at', { ascending: false }).limit(1);
-        const spot = spots && spots[0];
+        let spot = null;
+        const schemaReady = await vehiclesManager.isMultiCarSchemaReady();
+        if (reqSpotId) {
+          const { data } = await supabase.from('parking_spots').select('*').eq('id', reqSpotId).in('status', ['LEAVING_SOON', 'RESERVED']).limit(1);
+          spot = data && data[0];
+        } else if (vehicleId || vehicleSlot) {
+          const resolved = await vehiclesManager.resolveVehicleForAction(userId, { vehicleId, vehicleSlot });
+          spot = await vehiclesManager.findActiveSpotForVehicleOrUser(userId, resolved.vehicleId, resolved.slot, ['LEAVING_SOON', 'RESERVED']);
+        } else if (schemaReady) {
+          const { data } = await supabase.from('parking_spots').select('*').or(`releasing_user_id.eq.${userId},user_id.eq.${userId}`).in('status', ['LEAVING_SOON', 'RESERVED']).order('updated_at', { ascending: false }).limit(1);
+          spot = data && data[0];
+        } else {
+          const { data } = await supabase.from('parking_spots').select('*').eq('user_id', userId).in('status', ['LEAVING_SOON', 'RESERVED']).order('updated_at', { ascending: false }).limit(1);
+          spot = data && data[0];
+        }
         if (spot) {
+          const trackKey = spot.id;
           const prevEta = spot.available_in_minutes != null ? Number(spot.available_in_minutes) : null;
-          const isSched = activeScheduledReleases.has(userId);
-          let tracker = activeApproachTracker.get(userId);
+          const isSched = activeScheduledReleases.has(trackKey) || activeScheduledReleases.has(userId);
+          let tracker = activeApproachTracker.get(trackKey) || activeApproachTracker.get(userId);
           if (!tracker) {
             tracker = {
               startedAtMs: spot.confirmed_at ? parseDbUtcMs(spot.confirmed_at) : nowMs,
               minEtaSeen: (prevEta != null && prevEta > 0) ? prevEta : cleanEta,
               isSched,
-              extensionsCount: 0
+              extensionsCount: 0,
             };
-            activeApproachTracker.set(userId, tracker);
+            activeApproachTracker.set(trackKey, tracker);
           }
           const updatePayload = { available_in_minutes: cleanEta, updated_at: nowIso };
           effectiveDeadline = spot.verification_deadline;
@@ -618,7 +725,7 @@ app.post('/api/parking/leaving', async (req, res) => {
             await logAuditEvent(userId, 'APPROACH_DEADLINE_EXTENDED', {
               triggerSource: (isSched || tracker.isSched) ? 'SCHEDULED_GPS_APPROACH' : 'GPS_APPROACH',
               spotId: spot.id,
-              meta: { prevEta, newEta: cleanEta, verificationDeadline: effectiveDeadline, extensionsCount: tracker.extensionsCount }
+              meta: { prevEta, newEta: cleanEta, verificationDeadline: effectiveDeadline, extensionsCount: tracker.extensionsCount },
             });
           }
         }
@@ -635,29 +742,160 @@ app.post('/api/parking/leaving', async (req, res) => {
 app.post('/api/parking/release', async (req, res) => {
   try {
     await processExpiredReleaseVerifications();
-    const { userId } = req.body;
+    const {
+      userId,
+      vehicleId = null,
+      vehicleSlot = 1,
+      declaredVehicleId = null,
+      declaredVehicleSlot = null,
+      wrongCarTaken = false,
+    } = req.body;
     if (!userId) return res.status(400).json({ error: 'userId richiesto' });
     const settings = await getSystemSettings();
     const reward = Math.abs(settings.reward_release || 10);
+    const wrongCarPenalty = Math.abs(Number(settings.p_errata_auto ?? 10));
+    const nowIso = new Date().toISOString();
+
+    const resolvedActual = await vehiclesManager.resolveVehicleForAction(userId, { vehicleId, vehicleSlot });
+    const actualVehId = resolvedActual.vehicleId || null;
+    const actualSlot = resolvedActual.slot || 1;
+
+    let isWrongCar = Boolean(wrongCarTaken);
+    let revertedDeclaredSpotId = null;
+
+    if (useSupabase && resolvedActual.schemaReady) {
+      let declVehId = declaredVehicleId ? String(declaredVehicleId).trim() : null;
+      if (!declVehId && declaredVehicleSlot && Number(declaredVehicleSlot) !== actualSlot) {
+        const resDecl = await vehiclesManager.resolveVehicleForAction(userId, { vehicleSlot: Number(declaredVehicleSlot) });
+        declVehId = resDecl.vehicleId || null;
+      }
+      // Rilevamento automatico lato server: se l'utente aveva confermato il rilascio su un'ALTRA auto (releasing_user_id = userId)
+      if (!declVehId && actualVehId) {
+        const { data: otherLeaving } = await supabase
+          .from('parking_spots')
+          .select('id, vehicle_id')
+          .eq('releasing_user_id', userId)
+          .in('status', ['LEAVING_SOON', 'RESERVED'])
+          .neq('vehicle_id', actualVehId)
+          .limit(1);
+        if (otherLeaving && otherLeaving[0] && otherLeaving[0].vehicle_id) {
+          declVehId = otherLeaving[0].vehicle_id;
+          isWrongCar = true;
+        }
+      } else if (declVehId && actualVehId && declVehId !== actualVehId) {
+        isWrongCar = true;
+      }
+
+      if (isWrongCar && declVehId) {
+        const { data: revRows } = await supabase
+          .from('parking_spots')
+          .update({
+            status: 'OCCUPIED',
+            available_in_minutes: 0,
+            confirmed_at: null,
+            verification_deadline: null,
+            releasing_user_id: null,
+            updated_at: nowIso,
+          })
+          .eq('vehicle_id', declVehId)
+          .in('status', ['LEAVING_SOON', 'RESERVED'])
+          .select('id');
+        if (revRows && revRows[0]) {
+          revertedDeclaredSpotId = revRows[0].id;
+          activeScheduledReleases.delete(revertedDeclaredSpotId);
+          activeApproachTracker.delete(revertedDeclaredSpotId);
+          finalGraceGrantedSpots.delete(revertedDeclaredSpotId);
+        }
+      }
+    }
+
     let spotId = null;
     if (useSupabase) {
-      const { data, error } = await supabase.from('parking_spots').update({
-        status: 'FREE', available_in_minutes: 0, confirmed_at: null, verification_deadline: null, updated_at: new Date().toISOString()
-      }).eq('user_id', userId).in('status', ['OCCUPIED', 'LEAVING_SOON', 'RESERVED']).select();
-      if (error) throw error;
-      if (!data || data.length === 0) {
+      const targetSpot = await vehiclesManager.findActiveSpotForVehicleOrUser(
+        userId,
+        actualVehId,
+        actualSlot,
+        ['OCCUPIED', 'LEAVING_SOON', 'RESERVED']
+      );
+      if (targetSpot) {
+        const freeFields = {
+          status: 'FREE',
+          available_in_minutes: 0,
+          confirmed_at: null,
+          verification_deadline: null,
+          updated_at: nowIso,
+        };
+        if (resolvedActual.schemaReady) freeFields.releasing_user_id = null;
+        const { data, error } = await supabase
+          .from('parking_spots')
+          .update(freeFields)
+          .eq('id', targetSpot.id)
+          .in('status', ['OCCUPIED', 'LEAVING_SOON', 'RESERVED'])
+          .select();
+        if (error) throw error;
+        if (data && data[0]) spotId = data[0].id;
+      }
+      if (!spotId && !isWrongCar) {
         const { data: uRow } = await supabase.from('users').select('credits_balance').eq('external_user_id', userId).maybeSingle();
         return res.json({ success: true, status: 'FREE', alreadyFree: true, creditsAwarded: 0, newBalance: uRow ? uRow.credits_balance : null });
       }
-      spotId = data[0].id;
     }
+
+    if (isWrongCar) {
+      activeScheduledReleases.delete(userId);
+      activeApproachTracker.delete(userId);
+      if (spotId) {
+        activeScheduledReleases.delete(spotId);
+        activeApproachTracker.delete(spotId);
+        finalGraceGrantedSpots.delete(spotId);
+      }
+      let newBalance = null;
+      if (wrongCarPenalty > 0) {
+        newBalance = await ensureAndAdjustUserCredits(userId, -wrongCarPenalty, 'PENALTY_WRONG_CAR', spotId || revertedDeclaredSpotId);
+        await logCreditLedger(userId, -wrongCarPenalty, newBalance, 'PENALTY_WRONG_CAR', {
+          spotId: spotId || revertedDeclaredSpotId,
+          note: 'Penalità ripartenza con auto diversa da quella dichiarata in rilascio',
+        });
+      }
+      await logAuditEvent(userId, 'PENALTY_WRONG_CAR', {
+        triggerSource: req.body?.triggerSource || 'WRONG_CAR_DEPARTURE',
+        spotId: spotId || revertedDeclaredSpotId,
+        meta: {
+          wrongCarPenaltyApplied: wrongCarPenalty,
+          revertedDeclaredSpotId,
+          releasedActualSpotId: spotId,
+          actualVehicleId: actualVehId,
+          actualSlot,
+          newBalance,
+        },
+      });
+      return res.json({
+        success: true,
+        status: 'FREE',
+        wrongCarDetected: true,
+        wrongCarPenaltyApplied: wrongCarPenalty,
+        revertedDeclaredSpotId,
+        creditsAwarded: 0,
+        newBalance,
+      });
+    }
+
     let newBalance = await ensureAndAdjustUserCredits(userId, reward, 'RELEASE_REWARD', spotId);
     let schedBonus = 0;
     let schedRuleType = null;
-    const schedInfo = activeScheduledReleases.get(userId) || (String(req.body?.triggerSource || '').startsWith('SCHEDULED_') ? { ruleType: req.body?.ruleType === 'TODAY' ? 'TODAY' : 'RECURRING', occurrenceKey: req.body?.occurrenceKey || spotId } : null);
+    const schedInfo = (spotId && activeScheduledReleases.get(spotId))
+      || activeScheduledReleases.get(userId)
+      || (String(req.body?.triggerSource || '').startsWith('SCHEDULED_')
+        ? { ruleType: req.body?.ruleType === 'TODAY' ? 'TODAY' : 'RECURRING', occurrenceKey: req.body?.occurrenceKey || spotId }
+        : null);
+    if (spotId) {
+      activeScheduledReleases.delete(spotId);
+      activeApproachTracker.delete(spotId);
+      finalGraceGrantedSpots.delete(spotId);
+    }
     activeScheduledReleases.delete(userId);
     activeApproachTracker.delete(userId);
-    if (spotId) finalGraceGrantedSpots.delete(spotId);
+
     if (schedInfo) {
       const dedupK = `${userId}_${schedInfo.occurrenceKey || spotId}`;
       if (!rewardedScheduledOccurrences.has(dedupK)) {
@@ -667,12 +905,19 @@ app.post('/api/parking/release', async (req, res) => {
         if (schedBonus > 0) {
           const reasonCode = schedRuleType === 'TODAY' ? 'REWARD_SCHED_TODAY' : 'REWARD_SCHED_RECURRING';
           newBalance = await ensureAndAdjustUserCredits(userId, schedBonus, reasonCode, spotId);
-          await logCreditLedger(userId, schedBonus, newBalance, reasonCode, { spotId, note: schedRuleType === 'TODAY' ? 'Premio Rilascio Programmato Oggi' : 'Premio Rilascio Programmato Ricorrente' });
+          await logCreditLedger(userId, schedBonus, newBalance, reasonCode, {
+            spotId,
+            note: schedRuleType === 'TODAY' ? 'Premio Rilascio Programmato Oggi' : 'Premio Rilascio Programmato Ricorrente',
+          });
         }
       }
     }
-    await logAuditEvent(userId, 'SPOT_RELEASED', { triggerSource: req.body?.triggerSource || 'APP_RELEASE', spotId, meta: { reward, schedBonus, schedRuleType, newBalance } });
-    res.json({ success: true, status: 'FREE', creditsAwarded: reward + schedBonus, schedBonusAwarded: schedBonus, schedRuleType, newBalance });
+    await logAuditEvent(userId, 'SPOT_RELEASED', {
+      triggerSource: req.body?.triggerSource || 'APP_RELEASE',
+      spotId,
+      meta: { reward, schedBonus, schedRuleType, newBalance, vehicleId: actualVehId, vehicleSlot: actualSlot },
+    });
+    res.json({ success: true, status: 'FREE', spotId, vehicleId: actualVehId, vehicleSlot: actualSlot, creditsAwarded: reward + schedBonus, schedBonusAwarded: schedBonus, schedRuleType, newBalance });
   } catch (err) {
     res.status(500).json({ error: 'Errore rilascio stallo' });
   }
@@ -725,6 +970,11 @@ app.post('/api/user/profile', async (req, res) => {
       error = retry.error;
     }
     if (error) throw error;
+    try {
+      if (cleanPlate && cleanPlate.replace(/[^A-Z0-9]/g, '').length >= 4) {
+        await vehiclesManager.ensurePrimaryVehicleForUser(userId);
+      }
+    } catch (_) {}
     res.json({ success: true, profile: data });
   } catch (err) {
     res.status(500).json({ error: 'Errore salvataggio profilo' });
@@ -764,6 +1014,8 @@ app.post('/api/admin/settings', async (req, res) => {
         else if (k === 'sched_pre_notify_min' || k === 'sched_postpone_step_min' || k === 'sched_max_eta_cancel_min') cleanVal = Math.round(Math.max(5, Math.min(60, rawNum)));
         else if (k === 'sched_eta_alert_delta_min') cleanVal = Math.round(Math.max(2, Math.min(15, rawNum)));
         else if (k === 'reward_sched_today' || k === 'reward_sched_recurring') cleanVal = Math.round(Math.max(0, Math.min(100, rawNum)));
+        else if (k === 'monthly_credits_primary_car' || k === 'monthly_credits_secondary_car') cleanVal = Math.round(Math.max(0, Math.min(500, rawNum)));
+        else if (k === 'p_errata_auto') cleanVal = Math.round(Math.max(0, Math.min(200, rawNum)));
         await supabase.from('system_settings').upsert({ setting_key: k, setting_value: cleanVal }, { onConflict: 'setting_key' });
       }
     }
@@ -777,8 +1029,9 @@ app.post('/api/admin/settings', async (req, res) => {
 const recentReleasePromises = new Map();
 app.use('/api/parking/release', (req, res, next) => {
   if (req.method !== 'POST') return next();
-  const uid = String((req.body && req.body.userId) || '').trim();
-  if (!uid) return next();
+  const rawUid = String((req.body && req.body.userId) || '').trim();
+  if (!rawUid) return next();
+  const uid = `${rawUid}_${(req.body && (req.body.vehicleId || req.body.vehicleSlot)) || '1'}`;
   const now = Date.now();
   const prev = recentReleasePromises.get(uid);
   if (prev && (now - prev.ts) < 6000) {

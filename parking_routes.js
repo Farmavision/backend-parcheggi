@@ -152,8 +152,10 @@ module.exports = function registerParkingRoutes(app, { useSupabase, supabase, db
       if (!spot) return res.status(404).json({ error: 'Stallo non trovato' });
       if (app.locals.adminConfig) {
         const cfg = await app.locals.adminConfig.getFullConfig();
-        if (Number(cfg.params.self_booking_block_enabled) === 1 && String(spot.user_id) === String(userId)) {
-          return res.status(400).json({ error: 'Non puoi prenotare il tuo stesso stallo' });
+        const vm = app.locals.vehiclesManager;
+        const isSameFamilyVehicle = Boolean(spot.vehicle_id && vm && (await vm.userOwnsOrSharesVehicle(userId, spot.vehicle_id)));
+        if (Number(cfg.params.self_booking_block_enabled) === 1 && (String(spot.user_id) === String(userId) || isSameFamilyVehicle)) {
+          return res.status(400).json({ error: 'Non puoi prenotare il tuo stesso stallo o un veicolo condiviso con te' });
         }
         const geo = await app.locals.adminConfig.isPointAllowed(Number(spot.latitude), Number(spot.longitude));
         if (!geo.allowed) {
@@ -192,9 +194,16 @@ module.exports = function registerParkingRoutes(app, { useSupabase, supabase, db
           .run(spotId);
       }
 
+      let vehRow = null;
+      if (useSupabase && spot.vehicle_id) {
+        try {
+          const { data: vRows } = await supabase.from('vehicles').select('*').eq('id', spot.vehicle_id).limit(1);
+          vehRow = vRows && vRows[0];
+        } catch (_) {}
+      }
       const foundOwner = await findUser(spot.user_id);
       const owner = foundOwner ? foundOwner.row : null;
-      const visRaw = String(owner?.car_plate_visible || owner?.license_plate || owner?.plate || '')
+      const visRaw = String(vehRow?.plate_visible || owner?.car_plate_visible || owner?.license_plate || owner?.plate || '')
         .replace(/\*/g, '')
         .replace(/\s+/g, '');
       const { isFreeNow, rem } = computeWait(spot);
@@ -211,9 +220,9 @@ module.exports = function registerParkingRoutes(app, { useSupabase, supabase, db
           availableInMinutes: rem,
           address,
           ownerCar: {
-            brand: String(owner?.car_brand || owner?.brand || ''),
-            model: String(owner?.car_model || owner?.model || ''),
-            color: String(owner?.car_color || owner?.color || ''),
+            brand: String(vehRow?.brand || owner?.car_brand || owner?.brand || ''),
+            model: String(vehRow?.model || owner?.car_model || owner?.model || ''),
+            color: String(vehRow?.color || owner?.car_color || owner?.color || ''),
             plateVisible: visRaw.length >= 2 ? visRaw.slice(-2) : visRaw,
           },
         },
