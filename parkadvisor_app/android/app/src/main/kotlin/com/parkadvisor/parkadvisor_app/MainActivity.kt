@@ -118,6 +118,16 @@ class MainActivity : FlutterActivity() {
         (args["carBtMac"] as? String)?.trim()?.let {
             if (it.isNotEmpty()) ed.putString("car_bt_mac", it.uppercase())
         }
+        if (args.containsKey("carBtMacP1")) {
+            val m1 = (args["carBtMacP1"] as? String)?.trim()?.uppercase() ?: ""
+            if (m1.isNotEmpty()) ed.putString("car_bt_mac_p1", m1) else ed.remove("car_bt_mac_p1")
+        }
+        if (args.containsKey("carBtMacP2")) {
+            val m2 = (args["carBtMacP2"] as? String)?.trim()?.uppercase() ?: ""
+            if (m2.isNotEmpty()) ed.putString("car_bt_mac_p2", m2) else ed.remove("car_bt_mac_p2")
+        }
+        if (args.containsKey("p1UseCharging")) ed.putBoolean("car_p1_use_charging", args["p1UseCharging"] != false)
+        if (args.containsKey("p2UseCharging")) ed.putBoolean("car_p2_use_charging", args["p2UseCharging"] != false)
         (args["tGpsNoStepSec"] as? Number)?.let {
             ed.putInt("tgps_senzapasso_sec", it.toInt().coerceIn(10, 180))
         }

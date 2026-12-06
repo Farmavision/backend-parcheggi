@@ -376,6 +376,37 @@ class SensorFusionEngine extends ChangeNotifier {
       userActivityState = _parseNativeState(nativeState);
     }
 
+    if (snap.containsKey('hasParkedP2')) {
+      final hasP2 = snap['hasParkedP2'] == true;
+      p2HiddenByPrivacy = snap['p2HiddenByPrivacy'] == true;
+      isP2LeavingSoon = snap['p2LeavingSoon'] == true;
+      final lbl1 = (snap['primaryCarLabel'] as String?)?.trim();
+      final lbl2 = (snap['secondaryCarLabel'] as String?)?.trim();
+      if (lbl1 != null && lbl1.isNotEmpty) primaryCarLabel = lbl1;
+      if (lbl2 != null && lbl2.isNotEmpty) secondaryCarLabel = lbl2;
+      if (hasP2) {
+        final newLat2 = (snap['parkedLatP2'] as num?)?.toDouble();
+        final newLon2 = (snap['parkedLonP2'] as num?)?.toDouble();
+        if (newLat2 != null && newLon2 != null && (parkedLatP2 != newLat2 || parkedLonP2 != newLon2)) {
+          parkedLatP2 = newLat2;
+          parkedLonP2 = newLon2;
+          SharedPreferences.getInstance().then((p) {
+            p.setDouble('parked_lat_p2', newLat2);
+            p.setDouble('parked_lon_p2', newLon2);
+            p.setBool('p2_hidden_by_privacy', p2HiddenByPrivacy);
+          });
+        }
+      } else if (parkedLatP2 != null || parkedLonP2 != null) {
+        parkedLatP2 = null;
+        parkedLonP2 = null;
+        SharedPreferences.getInstance().then((p) {
+          p.remove('parked_lat_p2');
+          p.remove('parked_lon_p2');
+          p.setBool('p2_hidden_by_privacy', p2HiddenByPrivacy);
+        });
+      }
+    }
+
     final hasParked = snap['hasParked'] == true;
     if (hasParked) {
       final newLat = (snap['parkedLat'] as num?)?.toDouble();
@@ -617,6 +648,7 @@ class SensorFusionEngine extends ChangeNotifier {
       await _bgServiceChannel.invokeMethod('syncConfigToNative', {
         'confirmLeavingSoon': true,
         'manualReleaseConfirmed': true,
+        'vehicleSlot': activeCarSlot,
         'etaMinutes': eta,
       });
     } catch (_) {}
