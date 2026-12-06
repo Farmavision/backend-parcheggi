@@ -4,6 +4,8 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
+typedef _JsonMap = Map<String, dynamic>;
+
 class MyCarsScreen extends StatefulWidget {
   final String backendBaseUrl;
   final String userId;
@@ -41,8 +43,8 @@ class _MyCarsScreenState extends State<MyCarsScreen> {
   bool _p1UseCharging = true;
   String _p1BillingStatus = 'ACTIVE';
   String? _p1NextBillingAt;
-  List> _pendingRequests = [];
-  List> _sharedWith = [];
+  List<_JsonMap> _pendingRequests = [];
+  List<_JsonMap> _sharedWith = [];
 
   Map<String, dynamic>? _secondaryCar;
   final _p2PlateCtrl = TextEditingController();

@@ -802,7 +802,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     builder: (_) => MyCarsScreen(backendBaseUrl: _backendBaseUrl, userId: _userId),
                   ),
                 );
-                if (mounted) _loadProfileAndPrefs();
+                if (mounted) _loadProfileData();
               },
             ),
           ),
