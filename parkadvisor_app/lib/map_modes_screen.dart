@@ -1392,7 +1392,7 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
                         children: [
                           TileLayer(urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', userAgentPackageName: 'com.example.parkadvisor_app'),
                           if (_navMode && _userPos != null && _carPos != null)
-                            PolylineLayer(polylines: [Polyline(points: [_userPos!, _carPos!], color: Colors.blue.shade600, strokeWidth: 4.5)]),
+                            PolylineLayer(polylines: [Polyline(points: [_userPos!, _carPos!], color: (_hasSecondaryCar && _selectedSlot == 2) ? Colors.teal.shade600 : Colors.indigo.shade600, strokeWidth: 4.5)]),
                           MarkerLayer(markers: [
                             if (_userPos != null) Marker(point: _userPos!, width: 36, height: 36, child: const Icon(Icons.my_location, color: Colors.blue, size: 26)),
                             if (_carPosP1 != null)
@@ -1462,12 +1462,16 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
                                 child: Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
-                                    Icon(_navMode ? Icons.directions_walk_rounded : Icons.directions_car_rounded, size: 18, color: _navMode ? Colors.white : Colors.indigo.shade700),
+                                    Icon(_navMode ? Icons.directions_walk_rounded : Icons.directions_car_rounded, size: 18, color: _navMode ? Colors.white : ((_hasSecondaryCar && _selectedSlot == 2) ? Colors.teal.shade700 : Colors.indigo.shade700)),
                                     const SizedBox(width: 8),
                                     Text(
                                       _carPos == null
                                           ? 'Nessun parcheggio attivo su ${_selectedSlot == 2 ? "P2" : "P1"}'
-                                          : (distMeters != null ? (_navMode ? "Verso l'auto: ${distMeters.round()} m (~$walkMin min)" : "Distanza dall'auto: ${distMeters.round()} m") : 'Posizione auto registrata'),
+                                          : (distMeters != null
+                                              ? (_navMode
+                                                  ? "${_hasSecondaryCar ? 'Verso P$_selectedSlot' : "Verso l'auto"}: ${distMeters.round()} m (~$walkMin min)"
+                                                  : "${_hasSecondaryCar ? 'Distanza da P$_selectedSlot' : "Distanza dall'auto"}: ${distMeters.round()} m")
+                                              : (_hasSecondaryCar ? 'Posizione P$_selectedSlot registrata' : 'Posizione auto registrata')),
                                       style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5, color: _navMode ? Colors.white : const Color(0xFF0F172A)),
                                     ),
                                     if (_navMode) ...[
