@@ -1180,20 +1180,21 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
                   if (hasActiveRelease) {
                     await _confirmAndCancelRelease();
                   } else {
-                    await widget.sensorEngine.confirmManualReleaseIntent();
+                    await widget.sensorEngine.confirmManualReleaseIntent(_selectedSlot);
+                    await _fetchMultiSpots(showSpinner: false);
                   }
                 },
               ),
               const SizedBox(height: 10),
               _buildMeterActionTile(
                 icon: Icons.schedule_rounded, iconColor: Colors.indigo.shade700, bgColor: Colors.indigo.shade50,
-                title: 'Programma rilascio oggi', subtitle: 'Imposta un orario di partenza valido per oggi',
+                title: 'Programma rilascio oggi', subtitle: _selectedSlot == 1 ? 'Imposta un orario di partenza valido per oggi' : 'Disponibile solo su auto principale (P1)', enabled: _selectedSlot == 1,
                 onTap: () { Navigator.pop(ctx); Navigator.push(context, MaterialPageRoute(builder: (_) => const ScheduledReleaseScreen(initialTabIndex: 0))); },
               ),
               const SizedBox(height: 10),
               _buildMeterActionTile(
                 icon: Icons.event_repeat_rounded, iconColor: Colors.teal.shade700, bgColor: Colors.teal.shade50,
-                title: 'Programmazione rilascio ricorrente', subtitle: 'Configura giorni e orari abituali della settimana',
+                title: 'Programmazione rilascio ricorrente', subtitle: _selectedSlot == 1 ? 'Configura giorni e orari abituali della settimana' : 'Disponibile solo su auto principale (P1)', enabled: _selectedSlot == 1,
                 onTap: () { Navigator.pop(ctx); Navigator.push(context, MaterialPageRoute(builder: (_) => const ScheduledReleaseScreen(initialTabIndex: 1))); },
               ),
             ],
@@ -1314,14 +1315,9 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
 
   Widget _buildSlotPinWidget(int slot, LatLng pos) {
     final bool isP1 = slot == 1;
-    final bool leaving = isP1
-        ? (widget.sensorEngine.isManualReleaseConfirmed || widget.sensorEngine.currentState == VehicleState.leavingSoon || _p1LeavingSoon)
-        : _p2LeavingSoon;
-    final int? mins = isP1
-        ? (widget.sensorEngine.isManualReleaseConfirmed || widget.sensorEngine.currentState == VehicleState.leavingSoon
-            ? widget.sensorEngine.estimatedMinutesToRelease
-            : _p1EtaMin)
-        : _p2EtaMin;
+    final bool engLeaving = widget.sensorEngine.isSlotLeavingSoon(slot);
+    final bool leaving = engLeaving || (isP1 ? _p1LeavingSoon : _p2LeavingSoon);
+    final int? mins = engLeaving ? widget.sensorEngine.estimatedMinutesToRelease : (isP1 ? _p1EtaMin : _p2EtaMin);
     final bool isWindowPin = isP1 && widget.sensorEngine.isScheduledWindowPinActive;
     final bool isWindowConfirmed = isP1 && widget.sensorEngine.isScheduledWindowPinConfirmed;
     final bool isSelected = _selectedSlot == slot;
@@ -1369,9 +1365,7 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
     final double? distMeters = (_carPos != null && _userPos != null)
         ? Geolocator.distanceBetween(_userPos!.latitude, _userPos!.longitude, _carPos!.latitude, _carPos!.longitude)
         : (_selectedSlot == 1 ? widget.sensorEngine.distanceFromCarMeters : null);
-    final bool showMins = _selectedSlot == 1
-        ? (widget.sensorEngine.isManualReleaseConfirmed || widget.sensorEngine.currentState == VehicleState.leavingSoon || _p1LeavingSoon)
-        : _p2LeavingSoon;
+    final bool showMins = widget.sensorEngine.isSlotLeavingSoon(_selectedSlot) || (_selectedSlot == 1 ? _p1LeavingSoon : _p2LeavingSoon);
     final bool isWindowPin = _selectedSlot == 1 && widget.sensorEngine.isScheduledWindowPinActive;
     final bool isWindowConfirmed = _selectedSlot == 1 && widget.sensorEngine.isScheduledWindowPinConfirmed;
     final int? walkMin = distMeters != null ? (distMeters / 75.0).ceil().clamp(1, 99) : null;

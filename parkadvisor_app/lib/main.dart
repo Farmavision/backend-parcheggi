@@ -127,11 +127,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _checkPendingReleaseExpiration() async {
     if (!mounted || !_sensorEngine.isManualReleaseConfirmed || _sensorEngine.isScheduledWindowPinActive) return;
     try {
+      final relSlot = _sensorEngine.manualReleaseSlot;
+      final uLat = _sensorEngine.currentUserLat;
+      final uLon = _sensorEngine.currentUserLon;
+      final locQ = (uLat != null && uLon != null) ? '&lat=$uLat&lon=$uLon' : '';
       final res = await http
-          .get(Uri.parse('$_backendBaseUrl/api/parking/my-spot?userId=$_userId'))
+          .get(Uri.parse('$_backendBaseUrl/api/parking/my-spot?userId=$_userId$locQ'))
           .timeout(const Duration(seconds: 8));
       if (res.statusCode == 200 && mounted) {
-        final spot = json.decode(res.body)['spot'];
+        final decoded = json.decode(res.body);
+        if (relSlot == 2 && decoded['p2Privacy'] is Map && decoded['p2Privacy']['reason'] == 'LOCATION_REQUIRED') return;
+        final spot = relSlot == 2 ? decoded['spotP2'] : (decoded['spotP1'] ?? decoded['spot']);
         if (spot == null) {
           _sensorEngine.resetExpiredReleaseConfirmation();
           await _loadLocalAndRemoteUser();
@@ -428,7 +434,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       await http.post(
         Uri.parse('$_backendBaseUrl/api/parking/park'),
         headers: _headers,
-        body: json.encode({'userId': _userId, 'latitude': lat, 'longitude': lon, 'detectionMethod': method}),
+        body: json.encode({'userId': _userId, 'vehicleSlot': _sensorEngine.activeCarSlot, 'latitude': lat, 'longitude': lon, 'detectionMethod': method}),
       );
     } catch (_) {}
   }
@@ -439,7 +445,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   void _syncReleaseAlertDismissal() {
     if (!_isReleaseAlertOpen) return;
-    if (!_sensorEngine.isCarParked ||
+    if (!_sensorEngine.hasAnyCarParked ||
         _sensorEngine.isManualReleaseConfirmed ||
         _sensorEngine.departureCountdownActive ||
         _sensorEngine.nativeGraceRearmActive) {
@@ -484,7 +490,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             ElevatedButton(
               onPressed: () {
                 actionChosen = true;
-                _sensorEngine.confirmManualRelease(estimatedMinutes);
+                _sensorEngine.confirmManualRelease(estimatedMinutes, _sensorEngine.isCarParked ? 1 : 2);
                 Navigator.pop(ctx);
               },
               child: const Text('Conferma Rilascio'),
@@ -506,7 +512,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       await http.post(
         Uri.parse('$_backendBaseUrl/api/parking/confirm-release'),
         headers: _headers,
-        body: json.encode({'userId': _userId, 'availableInMinutes': minutes}),
+        body: json.encode({'userId': _userId, 'vehicleSlot': _sensorEngine.releasingOrActiveCarSlot, 'availableInMinutes': minutes}),
       );
     } catch (_) {}
   }
@@ -516,7 +522,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       await http.post(
         Uri.parse('$_backendBaseUrl/api/parking/leaving'),
         headers: _headers,
-        body: json.encode({'userId': _userId, 'availableInMinutes': minutes}),
+        body: json.encode({'userId': _userId, 'vehicleSlot': _sensorEngine.releasingOrActiveCarSlot, 'availableInMinutes': minutes}),
       );
     } catch (_) {}
   }
@@ -549,7 +555,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       final res = await http.post(
         Uri.parse('$_backendBaseUrl/api/parking/release'),
         headers: _headers,
-        body: json.encode({'userId': _userId}),
+        body: json.encode({'userId': _userId, 'vehicleSlot': _sensorEngine.releasingOrActiveCarSlot}),
       );
       if (res.statusCode == 200 && mounted) {
         final data = json.decode(res.body);

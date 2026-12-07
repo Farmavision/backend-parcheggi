@@ -250,6 +250,8 @@ async function processExpiredReleaseVerifications() {
         verification_deadline: null,
         updated_at: nowIso
       }).eq('id', spot.id).eq('status', 'LEAVING_SOON').is('available_in_minutes', null).select('id');
+      activeScheduledReleases.delete(spot.id);
+      activeApproachTracker.delete(spot.id);
       if (spot.user_id) {
         activeScheduledReleases.delete(spot.user_id);
         activeApproachTracker.delete(spot.user_id);
@@ -773,14 +775,24 @@ app.post('/api/parking/release', async (req, res) => {
       if (!declVehId && actualVehId) {
         const { data: otherLeaving } = await supabase
           .from('parking_spots')
-          .select('id, vehicle_id')
+          .select('id, vehicle_id, status, available_in_minutes')
           .eq('releasing_user_id', userId)
           .in('status', ['LEAVING_SOON', 'RESERVED'])
           .neq('vehicle_id', actualVehId)
           .limit(1);
-        if (otherLeaving && otherLeaving[0] && otherLeaving[0].vehicle_id) {
-          declVehId = otherLeaving[0].vehicle_id;
-          isWrongCar = true;
+        const oth = otherLeaving && otherLeaving[0];
+        if (oth && oth.vehicle_id) {
+          if (oth.status === 'LEAVING_SOON' && oth.available_in_minutes == null && !wrongCarTaken) {
+            await supabase.from('parking_spots').update({
+              status: 'OCCUPIED', available_in_minutes: null, confirmed_at: null,
+              verification_deadline: null, releasing_user_id: null, updated_at: nowIso
+            }).eq('id', oth.id);
+            activeScheduledReleases.delete(oth.id);
+            activeApproachTracker.delete(oth.id);
+          } else {
+            declVehId = oth.vehicle_id;
+            isWrongCar = true;
+          }
         }
       } else if (declVehId && actualVehId && declVehId !== actualVehId) {
         isWrongCar = true;
@@ -972,7 +984,7 @@ app.post('/api/user/profile', async (req, res) => {
     if (error) throw error;
     try {
       if (cleanPlate && cleanPlate.replace(/[^A-Z0-9]/g, '').length >= 4) {
-        await vehiclesManager.ensurePrimaryVehicleForUser(userId);
+        await vehiclesManager.syncPrimaryVehicleFromLegacyProfile(userId, { brand: carBrand, model: carModel, color: carColor, plate: cleanPlate, btMac: carBluetoothMac });
       }
     } catch (_) {}
     res.json({ success: true, profile: data });

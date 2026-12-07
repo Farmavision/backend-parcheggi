@@ -45,6 +45,7 @@ class SensorFusionEngine extends ChangeNotifier {
   String primaryCarLabel = 'Auto 1 (P1)';
   String secondaryCarLabel = 'Auto 2 (P2)';
   int activeCarSlot = 1;
+  int manualReleaseSlot = 1;
   double? distanceFromCarMeters;
 
   bool autoShareEnabled = true;
@@ -121,6 +122,11 @@ class SensorFusionEngine extends ChangeNotifier {
 
   bool get isCarParked => parkedLat != null && parkedLon != null;
   bool get isP2CarParked => parkedLatP2 != null && parkedLonP2 != null;
+  bool get hasAnyCarParked => isCarParked || isP2CarParked;
+  int get releasingOrActiveCarSlot => _manualReleaseConfirmed ? manualReleaseSlot : activeCarSlot;
+  bool isSlotLeavingSoon(int slot) => slot == 2
+      ? (isP2LeavingSoon || (_manualReleaseConfirmed && manualReleaseSlot == 2))
+      : ((_manualReleaseConfirmed && manualReleaseSlot == 1) || (currentState == VehicleState.leavingSoon && manualReleaseSlot == 1));
 
   void selectActiveCarSlot(int slot) {
     final nextSlot = slot == 2 ? 2 : 1;
@@ -407,6 +413,27 @@ class SensorFusionEngine extends ChangeNotifier {
       }
     }
 
+    final declSlot = (snap['declaredLeavingSlot'] as num?)?.toInt() ?? 0;
+    if (declSlot == 1 || declSlot == 2) {
+      manualReleaseSlot = declSlot;
+    } else if (snap['isLeavingSoon'] != true && !isP2LeavingSoon) {
+      manualReleaseSlot = 1;
+    }
+    if (snap['hasParked'] == true) {
+      final p2RelMs = (snap['lastNativeServerReleaseMs'] as num?)?.toInt() ?? 0;
+      if (p2RelMs > 0 && p2RelMs != _lastHandledNativeReleaseMs) {
+        _lastHandledNativeReleaseMs = p2RelMs;
+        if (manualReleaseSlot == 2) {
+          _manualReleaseConfirmed = false;
+          isP2LeavingSoon = false;
+          manualReleaseSlot = 1;
+        }
+        if (onNativeParkingCleared != null) {
+          unawaited(onNativeParkingCleared!(isNativeAutoRelease: true));
+        }
+      }
+    }
+
     final hasParked = snap['hasParked'] == true;
     if (hasParked) {
       final newLat = (snap['parkedLat'] as num?)?.toDouble();
@@ -431,18 +458,19 @@ class SensorFusionEngine extends ChangeNotifier {
       final isNewNativeAutoRel = nativeRelMs > 0 && nativeRelMs != _lastHandledNativeReleaseMs;
       if (nativeRelMs > 0) _lastHandledNativeReleaseMs = nativeRelMs;
 
-      final hadLocalParked = parkedLat != null || parkedLon != null || _manualReleaseConfirmed;
+      final keepP2Leaving = manualReleaseSlot == 2 && (isP2LeavingSoon || snap['isLeavingSoon'] == true);
+      final hadLocalParked = parkedLat != null || parkedLon != null || (_manualReleaseConfirmed && !keepP2Leaving);
       parkedLat = null;
       parkedLon = null;
-      distanceFromCarMeters = null;
-      _manualReleaseConfirmed = false;
+      if (!keepP2Leaving) distanceFromCarMeters = null;
+      _manualReleaseConfirmed = keepP2Leaving;
       if (hadLocalParked) {
         SharedPreferences.getInstance().then((p) {
           p.remove('parked_lat');
           p.remove('parked_lon');
         });
       }
-      if (hadLocalParked || currentState == VehicleState.parked || currentState == VehicleState.leavingSoon) {
+      if (!keepP2Leaving && (hadLocalParked || isNewNativeAutoRel || currentState == VehicleState.parked || currentState == VehicleState.leavingSoon)) {
         currentState = isOnKnownPrivateWifi ? VehicleState.stayAtHome : VehicleState.driving;
         if (onNativeParkingCleared != null) {
           unawaited(onNativeParkingCleared!(isNativeAutoRelease: isNewNativeAutoRel));
@@ -636,19 +664,29 @@ class SensorFusionEngine extends ChangeNotifier {
     }
   }
 
-  Future<void> confirmManualReleaseIntent() => confirmManualRelease();
+  Future<void> confirmManualReleaseIntent([int? slotOverride]) => confirmManualRelease(null, slotOverride);
 
-  Future<void> confirmManualRelease([int? customMinutes]) async {
+  Future<void> confirmManualRelease([int? customMinutes, int? slotOverride]) async {
+    if (slotOverride == 1 || slotOverride == 2) {
+      activeCarSlot = slotOverride!;
+    } else if (!isCarParked && isP2CarParked) {
+      activeCarSlot = 2;
+    }
+    manualReleaseSlot = activeCarSlot;
+    if (manualReleaseSlot == 2) {
+      isP2LeavingSoon = true;
+    } else {
+      _isScheduledWindowPinActive = false;
+      _isScheduledWindowPinConfirmed = true;
+    }
     _manualReleaseConfirmed = true;
-    _isScheduledWindowPinActive = false;
-    _isScheduledWindowPinConfirmed = true;
     currentState = VehicleState.leavingSoon;
     final eta = customMinutes ?? estimatedMinutesToRelease;
     try {
       await _bgServiceChannel.invokeMethod('syncConfigToNative', {
         'confirmLeavingSoon': true,
         'manualReleaseConfirmed': true,
-        'vehicleSlot': activeCarSlot,
+        'vehicleSlot': manualReleaseSlot,
         'etaMinutes': eta,
       });
     } catch (_) {}
@@ -658,6 +696,8 @@ class SensorFusionEngine extends ChangeNotifier {
 
   Future<void> cancelManualReleaseLocal() async {
     _manualReleaseConfirmed = false;
+    isP2LeavingSoon = false;
+    manualReleaseSlot = 1;
     _isScheduledWindowPinActive = false;
     _isScheduledWindowPinConfirmed = false;
     currentState = isCarParked ? VehicleState.parked : VehicleState.driving;
@@ -692,6 +732,10 @@ class SensorFusionEngine extends ChangeNotifier {
 
   void resetExpiredReleaseConfirmation() {
     _manualReleaseConfirmed = false;
+    isP2LeavingSoon = false;
+    manualReleaseSlot = 1;
+    isP2LeavingSoon = false;
+    manualReleaseSlot = 1;
     currentState = isCarParked ? VehicleState.parked : VehicleState.driving;
     notifyListeners();
   }

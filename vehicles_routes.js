@@ -1001,8 +1001,40 @@ module.exports = function registerVehiclesModule(app, deps) {
     }
   });
 
+  async function syncPrimaryVehicleFromLegacyProfile(externalUserId, fields = {}) {
+    if (!useSupabase || !externalUserId || !(await isMultiCarSchemaReady())) return null;
+    const norm = normalizePlate(fields.plate || '');
+    if (norm.length < 4) return await ensurePrimaryVehicleForUser(externalUserId);
+    const { data: conflict } = await supabase.from('vehicles').select('id, owner_user_id').eq('plate_normalized', norm).limit(1);
+    if (conflict && conflict[0] && conflict[0].owner_user_id !== externalUserId) return null;
+    const { data: existingRows } = await supabase.from('vehicles').select('*').eq('owner_user_id', externalUserId).limit(1);
+    const existing = existingRows && existingRows[0];
+    if (!existing) return await ensurePrimaryVehicleForUser(externalUserId);
+    const nowIso = new Date().toISOString();
+    const cleanBt = String(fields.btMac || '').trim().toUpperCase();
+    const upd = {
+      brand: String(fields.brand || '').trim() || existing.brand || null,
+      model: String(fields.model || '').trim() || existing.model || null,
+      color: String(fields.color || '').trim() || existing.color || null,
+      plate_normalized: norm,
+      plate_encrypted: Buffer.from(norm).toString('base64'),
+      plate_visible: visiblePlate(norm),
+      updated_at: nowIso,
+    };
+    if (cleanBt) upd.owner_bt_mac = cleanBt.split(',')[0].trim() || existing.owner_bt_mac || null;
+    await supabase.from('vehicles').update(upd).eq('id', existing.id);
+    if (existing.plate_normalized !== norm) {
+      await supabase.from('vehicle_shares')
+        .update({ status: 'REVOKED', revoked_at: nowIso, next_billing_at: null, updated_at: nowIso })
+        .eq('vehicle_id', existing.id)
+        .in('status', ['PENDING', 'ACTIVE', 'SUSPENDED']);
+    }
+    return existing;
+  }
+
   return {
     normalizePlate,
+    syncPrimaryVehicleFromLegacyProfile,
     maskPlate,
     visiblePlate,
     isMultiCarSchemaReady,
