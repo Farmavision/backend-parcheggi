@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'user_identity.dart';
 import 'my_cars_screen.dart';
 import 'admin_screen.dart';
 import 'admin_hub_screen.dart';
@@ -16,7 +17,7 @@ class ProfileScreen extends StatefulWidget {
 
 class _ProfileScreenState extends State<ProfileScreen> {
   static const String _backendBaseUrl = 'https://parknow-api.onrender.com';
-  static const String _userId = 'USER-001';
+  String _userId = UserIdentity.currentUserId;
 
   bool _autoShare = true;
   bool _isBetaTester = false;
@@ -190,6 +191,132 @@ class _ProfileScreenState extends State<ProfileScreen> {
     child: Text(text, style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: color)),
   );
 
+  Future<void> _confirmResetToNewVirginUser() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Inizializza come Nuovo Utente?'),
+        content: Text(
+          "Questo smartphone verrà scollegato dall'account $_userId e riceverà un nuovo ID vergine completamente pulito.\n\n"
+          "I dati salvati sul server dell'account precedente NON verranno cancellati.",
+          style: const TextStyle(fontSize: 13.5),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Annulla')),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.deepOrange.shade700, foregroundColor: Colors.white),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Crea Profilo Vergine'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    final freshId = await UserIdentity.resetToNewVirginAccount();
+    if (!mounted) return;
+    setState(() => _userId = freshId);
+    await _loadProfileData();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        backgroundColor: Colors.indigo.shade800,
+        content: Text('Nuovo profilo vergine inizializzato: $freshId'),
+      ),
+    );
+  }
+
+  Widget _buildAccountIdentityCard() {
+    final hasRecoveryEmail = _emailController.text.trim().contains('@');
+    return Card(
+      color: Colors.blueGrey.shade50,
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.badge_outlined, color: Colors.blueGrey.shade800),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text('Il tuo ID Account ParkNow!', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+                ),
+                TextButton.icon(
+                  onPressed: _userId.isEmpty
+                      ? null
+                      : () async {
+                          await Clipboard.setData(ClipboardData(text: _userId));
+                          if (mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(content: Text('ID utente $_userId copiato negli appunti')),
+                            );
+                          }
+                        },
+                  icon: const Icon(Icons.copy, size: 16),
+                  label: const Text('Copia'),
+                ),
+              ],
+            ),
+            SelectableText(
+              _userId.isEmpty ? 'Generazione ID...' : _userId,
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: Colors.indigo.shade900, letterSpacing: 0.8),
+            ),
+            const SizedBox(height: 6),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+              decoration: BoxDecoration(
+                color: hasRecoveryEmail ? Colors.green.shade100 : Colors.amber.shade100,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(
+                hasRecoveryEmail
+                    ? 'Email di recupero attiva (${_emailController.text.trim()})'
+                    : "Salva la tua email qui sotto per poter recuperare l'account se cambi telefono",
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                  color: hasRecoveryEmail ? Colors.green.shade900 : Colors.amber.shade900,
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                onPressed: () async {
+                  final recId = await UserIdentity.showEmailRecoveryDialog(context, _backendBaseUrl);
+                  if (recId != null && mounted) {
+                    setState(() => _userId = recId);
+                    await _loadProfileData();
+                    if (mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(backgroundColor: Colors.green.shade700, content: Text('Account $recId recuperato con successo!')),
+                      );
+                    }
+                  }
+                },
+                icon: const Icon(Icons.mail_lock_outlined, size: 18),
+                label: const Text('Recupera un account esistente (via Email)'),
+              ),
+            ),
+            const SizedBox(height: 6),
+            SizedBox(
+              width: double.infinity,
+              child: TextButton.icon(
+                onPressed: _confirmResetToNewVirginUser,
+                icon: Icon(Icons.person_add_alt_1_outlined, size: 17, color: Colors.blueGrey.shade700),
+                label: Text(
+                  'Inizializza questo dispositivo come nuovo utente vergine',
+                  style: TextStyle(fontSize: 12, color: Colors.blueGrey.shade800),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildMyWifiCard() {
     final items = <Map<String, String>>[
       ..._homeWifis.map((s) => {'ssid': s, 'type': 'home'}),
@@ -313,6 +440,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   Future<void> _loadProfileData() async {
+    _userId = await UserIdentity.getOrCreateUserId();
     final prefs = await SharedPreferences.getInstance();
     setState(() {
       _isBetaTester = prefs.getBool('is_beta_tester') ?? false;
@@ -333,6 +461,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
       _ignoredWifis = prefs.getStringList('ignored_wifis') ?? [];
       _carBtMacs = _parseCsv(prefs.getString('car_bt_mac')).map((m) => m.toUpperCase()).toList();
       _ignoredBtMacs = (prefs.getStringList('ignored_bt_macs') ?? []).map((m) => m.toUpperCase()).toList();
+      _btNames = {};
       try {
         final rawNames = prefs.getString('car_bt_names_json');
         if (rawNames != null && rawNames.isNotEmpty) {
@@ -382,12 +511,12 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
         setState(() {
           if (remoteCredits != null) _creditsBalance = remoteCredits;
-          if (remoteEmail != null) _emailController.text = remoteEmail;
-          if (remotePhone != null) _phoneController.text = remotePhone;
-          if (remoteBrand != null) _brandController.text = remoteBrand;
-          if (remoteModel != null) _modelController.text = remoteModel;
-          if (remoteColor != null) _colorController.text = remoteColor;
-          if (decodedPlate.isNotEmpty) _plateController.text = decodedPlate;
+          _emailController.text = remoteEmail ?? (prefs.getString('user_email') ?? '');
+          _phoneController.text = remotePhone ?? (prefs.getString('user_phone') ?? '');
+          _brandController.text = remoteBrand ?? (prefs.getString('car_brand') ?? '');
+          _modelController.text = remoteModel ?? (prefs.getString('car_model') ?? '');
+          _colorController.text = remoteColor ?? (prefs.getString('car_color') ?? '');
+          _plateController.text = decodedPlate.isNotEmpty ? decodedPlate : (prefs.getString('car_plate') ?? '');
           if (remoteBetaTester != null) _isBetaTester = remoteBetaTester;
           _autoShare = _isBetaTester ? true : (remoteAutoShare ?? _autoShare);
           if (remoteRadius != null && _allowedRadii.contains(remoteRadius)) _searchRadius = remoteRadius;
@@ -783,6 +912,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
               ),
             ),
           ),
+          const SizedBox(height: 12),
+          _buildAccountIdentityCard(),
           const SizedBox(height: 12),
           Card(
             color: Colors.indigo.shade50,

@@ -8,9 +8,11 @@ import 'map_modes_screen.dart';
 import 'profile_screen.dart';
 import 'sensor_fusion_engine.dart';
 import 'notification_service.dart';
+import 'user_identity.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await UserIdentity.getOrCreateUserId();
   await NotificationService().init();
   runApp(const ParkNowApp());
 }
@@ -36,7 +38,7 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   static const String _backendBaseUrl = 'https://parknow-api.onrender.com';
-  static const String _userId = 'USER-001';
+  String _userId = UserIdentity.currentUserId;
 
   late SensorFusionEngine _sensorEngine;
   int _searchRadiusM = 500;
@@ -68,6 +70,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _syncDepartureFullScreenAlert();
       _syncReleaseAlertDismissal();
     });
+    UserIdentity.notifier.addListener(_onIdentityChanged);
     _initApp();
     _antiFraudWatchTimer = Timer.periodic(const Duration(seconds: 15), (_) => _checkPendingReleaseExpiration());
   }
@@ -82,6 +85,58 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _onIdentityChanged() async {
+    final nextId = UserIdentity.notifier.value;
+    if (nextId.isNotEmpty && nextId != _userId && mounted) {
+      setState(() {
+        _userId = nextId;
+        _creditsBalance = 50;
+      });
+      await _sensorEngine.resetForAccountSwitch(nextId);
+      await _loadLocalAndRemoteUser();
+    }
+  }
+
+  Future<void> _showFirstLaunchWelcomeIfNeeded() async {
+    if (!UserIdentity.needsFirstLaunchChoice || !mounted) return;
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        icon: Icon(Icons.directions_car_filled, color: Colors.indigo.shade800, size: 38),
+        title: const Text('Benvenuto su ParkNow!'),
+        content: Text(
+          "Questo dispositivo è stato inizializzato con il nuovo ID personale:\n\n$_userId\n\n"
+          "Vuoi iniziare come nuovo utente oppure recuperare un account già registrato tramite la tua email?",
+          style: const TextStyle(fontSize: 13.5),
+        ),
+        actions: [
+          OutlinedButton.icon(
+            onPressed: () async {
+              Navigator.pop(ctx);
+              if (!mounted) return;
+              final rec = await UserIdentity.showEmailRecoveryDialog(context, _backendBaseUrl);
+              if (rec == null) {
+                await UserIdentity.confirmStartAsNewUser();
+                await _loadLocalAndRemoteUser();
+              }
+            },
+            icon: const Icon(Icons.mail_lock_outlined, size: 18),
+            label: const Text('Recupera Account via Email'),
+          ),
+          ElevatedButton(
+            onPressed: () async {
+              Navigator.pop(ctx);
+              await UserIdentity.confirmStartAsNewUser();
+              await _loadLocalAndRemoteUser();
+            },
+            child: const Text('Inizia come Nuovo Utente'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _loadLocalAndRemoteUser() async {
     final prefs = await SharedPreferences.getInstance();
     if (mounted) {
@@ -90,6 +145,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         _creditsBalance = prefs.getInt('credits_balance') ?? 50;
       });
     }
+    if (UserIdentity.needsFirstLaunchChoice || _userId.isEmpty) return;
     try {
       final res = await http
           .get(Uri.parse('$_backendBaseUrl/api/user/profile?userId=$_userId'))
@@ -115,6 +171,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     await _sensorEngine.initialize();
     if (mounted) {
       _syncDepartureFullScreenAlert();
+      unawaited(_showFirstLaunchWelcomeIfNeeded());
     }
     try {
       await Future.delayed(const Duration(milliseconds: 500));
@@ -592,6 +649,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void dispose() {
     _antiFraudWatchTimer?.cancel();
     _sensorEngine.dispose();
+    UserIdentity.notifier.removeListener(_onIdentityChanged);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }

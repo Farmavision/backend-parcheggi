@@ -218,6 +218,7 @@ const vehiclesManager = require('./vehicles_routes')(app, {
   logAuditEvent,
 });
 app.locals.vehiclesManager = vehiclesManager;
+require('./account_recovery_routes')(app, { useSupabase, supabase, logAuditEvent });
 
 function parseDbUtcMs(ts) {
   if (!ts) return Date.now();
@@ -974,7 +975,32 @@ app.post('/api/user/profile', async (req, res) => {
       home_wifi_ssid: homeWifiSsid || null, car_bluetooth_mac: carBluetoothMac || null,
       updated_at: new Date().toISOString()
     };
-    const fullPayload = email !== undefined ? { ...basePayload, email: String(email).trim() || null } : basePayload;
+    const normalizedEmail = email !== undefined ? String(email || '').trim().toLowerCase() : '';
+    if (normalizedEmail) {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+        return res.status(400).json({ error: 'Formato email non valido.' });
+      }
+      const escMail = normalizedEmail.replace(/[\\%_]/g, (c) => '\\' + c);
+      const { data: mailOwners } = await supabase
+        .from('users')
+        .select('external_user_id, email')
+        .neq('external_user_id', userId)
+        .ilike('email', escMail)
+        .limit(5);
+      const taken = (mailOwners || []).find(
+        (u) =>
+          u.external_user_id &&
+          !String(u.external_user_id).startsWith('__SYSTEM_ADMIN_') &&
+          String(u.email || '').trim().toLowerCase() === normalizedEmail
+      );
+      if (taken) {
+        return res.status(409).json({
+          code: 'EMAIL_ALREADY_IN_USE_RECOVERY',
+          error: "Questa email è già associata a un altro account ParkNow!. Usa 'Recupera un account esistente' per collegare questo dispositivo.",
+        });
+      }
+    }
+    const fullPayload = email !== undefined ? { ...basePayload, email: normalizedEmail || null } : basePayload;
     let { data, error } = await supabase.from('users').upsert(fullPayload, { onConflict: 'external_user_id' }).select().single();
     if (error && email !== undefined) {
       const retry = await supabase.from('users').upsert(basePayload, { onConflict: 'external_user_id' }).select().single();
@@ -1078,7 +1104,7 @@ app.post("/api/beta/feedback", async (req, res) => {
     if (!message) return res.status(400).json({ error: "Messaggio obbligatorio" });
     const entry = {
       id: Date.now(),
-      userId: userId || "USER-001",
+      userId: userId || "",
       category: category || "Generale",
       message,
       diagnostics: diagnostics || {},

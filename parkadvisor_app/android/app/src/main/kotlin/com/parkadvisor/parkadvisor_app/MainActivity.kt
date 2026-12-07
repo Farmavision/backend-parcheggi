@@ -103,6 +103,9 @@ class MainActivity : FlutterActivity() {
     private fun persistFallbackConfig(args: Map<String, Any?>) {
         val p = getSharedPreferences(FixedWifiMonitorService.PREFS_NAME, Context.MODE_PRIVATE)
         val ed = p.edit()
+        (args["userId"] as? String)?.trim()?.let {
+            if (it.isNotEmpty()) ed.putString("user_id", it)
+        }
         (args["homeWifiSsid"] as? String)?.trim()?.let {
             if (it.isNotEmpty()) ed.putString("home_wifi_ssid", it.replace("\"", ""))
         }

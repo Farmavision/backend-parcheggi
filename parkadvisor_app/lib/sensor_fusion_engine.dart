@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'user_identity.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:network_info_plus/network_info_plus.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
@@ -127,6 +128,33 @@ class SensorFusionEngine extends ChangeNotifier {
   bool isSlotLeavingSoon(int slot) => slot == 2
       ? (isP2LeavingSoon || (_manualReleaseConfirmed && manualReleaseSlot == 2))
       : ((_manualReleaseConfirmed && manualReleaseSlot == 1) || (currentState == VehicleState.leavingSoon && manualReleaseSlot == 1));
+
+  Future<void> resetForAccountSwitch(String newUserId) async {
+    _autoReleaseManager.cancelCountdown();
+    parkedLat = null;
+    parkedLon = null;
+    parkedLatP2 = null;
+    parkedLonP2 = null;
+    distanceFromCarMeters = null;
+    p2HiddenByPrivacy = false;
+    isP2LeavingSoon = false;
+    _manualReleaseConfirmed = false;
+    _isScheduledWindowPinActive = false;
+    _isScheduledWindowPinConfirmed = true;
+    manualReleaseSlot = 1;
+    activeCarSlot = 1;
+    primaryCarLabel = 'Auto 1 (P1)';
+    secondaryCarLabel = 'Auto 2 (P2)';
+    targetCarBluetoothMac = null;
+    targetCarBluetoothName = null;
+    homeWifiSsid = null;
+    workWifiSsid = null;
+    _ignoredWifis = [];
+    _ignoredBtMacs = [];
+    currentState = VehicleState.driving;
+    notifyListeners();
+    await syncFromNativeBackgroundService();
+  }
 
   void selectActiveCarSlot(int slot) {
     final nextSlot = slot == 2 ? 2 : 1;
@@ -505,6 +533,7 @@ class SensorFusionEngine extends ChangeNotifier {
   Future<void> _pushConfigToNative({String? forceUserState, bool isSimulation = false, bool skipRemoteSync = false, bool clearParking = false}) async {
     try {
       final rawRes = await _bgServiceChannel.invokeMethod('syncConfigToNative', {
+        if (UserIdentity.currentUserId.isNotEmpty) 'userId': UserIdentity.currentUserId,
         'homeWifiSsid': homeWifiSsid ?? '',
         'workWifiSsid': workWifiSsid ?? '',
         'uiDetectedWifiSsid': currentConnectedWifiSsid ?? '',

@@ -743,6 +743,43 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             }
         }
 
+        (args["userId"] as? String)?.trim()?.let { nextUid ->
+            if (nextUid.isNotEmpty()) {
+                val prevUid = prefs.getString("user_id", null)?.trim() ?: ""
+                ed.putString("user_id", nextUid)
+                if ((prevUid.isNotEmpty() && prevUid != nextUid) || args["resetAccountCache"] == true) {
+                    ed.remove("parked_lat").remove("parked_lon").remove("parked_source")
+                        .remove("parked_lat_p2").remove("parked_lon_p2").remove("parked_source_p2")
+                        .remove("car_bt_mac").remove("car_bt_mac_p1").remove("car_bt_mac_p2")
+                        .remove("car_p1_label").remove("car_p2_label")
+                        .remove("home_wifi_ssid").remove("work_wifi_ssid")
+                        .remove(ScheduledReleaseEngine.ACTIVE_REL_ID_KEY)
+                        .remove(ScheduledReleaseEngine.ACTIVE_RULE_TYPE_KEY)
+                        .remove(ScheduledReleaseEngine.ACTIVE_OCC_KEY)
+                        .putBoolean("is_beta_tester", false)
+                        .putBoolean("p2_hidden_by_privacy", false)
+                        .putBoolean("p2_leaving_soon", false)
+                        .putBoolean("has_secondary_car_configured", false)
+                        .putBoolean("prompt_release", false)
+                        .putBoolean("prompt_in_car", false)
+                    isLeavingSoonActive = false
+                    isScheduledLeavingSoon = false
+                    isBetaAutoLeavingSoon = false
+                    clearScheduledStageOneState()
+                    declaredLeavingSlot = 0
+                    activeTargetVehicleSlot = 1
+                    connectedCarBtSlot = 0
+                    lastDisconnectedCarBtSlot = 0
+                    lastDrivenVehicleSlot = 0
+                    lastDistanceFromCarMeters = null
+                    lastRemoteSpotSyncMs = 0L
+                    lastBetaProfileSyncMs = 0L
+                    stopGeofenceApproachMonitor()
+                    cancelPromptNotification()
+                    try { geofencingClient.removeGeofences(listOf(GEOFENCE_REQ_ID, GEOFENCE_REQ_ID_P2)) } catch (_: Exception) {}
+                }
+            }
+        }
         (args["carBtMac"] as? String)?.trim()?.let {
             if (it.isNotEmpty()) ed.putString("car_bt_mac", it.uppercase())
         }
@@ -1603,6 +1640,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     private fun triggerScheduledWindowOpenServer(hit: ScheduledReleaseEngine.ConsumedHit, windowRemMin: Int) {
         val uid = resolveActiveUserId()
+        if (uid.isBlank()) return
         val src = if (hit.isConfirmed) "SCHEDULED_WINDOW_OPEN" else "SCHEDULED_WINDOW_UNCONFIRMED"
         val suffix = if (hit.isConfirmed) "open_conf" else "open_unconf"
         val body = JSONObject().apply {
@@ -4275,6 +4313,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         vehicleSlot: Int = 1
     ) {
         val uid = resolveActiveUserId()
+        if (uid.isBlank()) return
         val body = JSONObject().apply {
             put("userId", uid)
             put("vehicleSlot", vehicleSlot)
@@ -4870,6 +4909,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         if (!force && now - lastRemoteSpotSyncMs < 25_000L) return
         lastRemoteSpotSyncMs = now
         val userId = resolveActiveUserId()
+        if (userId.isBlank()) return
         val uLoc = lastKnownUserLocation
         if (uLoc != null && uLoc.accuracy <= 200f) persistUserLocationForPrivacyIfNeeded(uLoc.latitude, uLoc.longitude)
         val qLat = uLoc?.latitude ?: prefs.getString("last_user_lat", null)?.toDoubleOrNull()
@@ -5050,9 +5090,32 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         if (!direct.isNullOrEmpty()) return direct
         return try {
             val fsp = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-            fsp.getString("flutter.user_id", null)?.trim()?.takeIf { it.isNotEmpty() } ?: "USER-001"
+            val flutterUid = fsp.getString("flutter.user_id", null)?.trim()
+            if (!flutterUid.isNullOrEmpty()) {
+                prefs.edit().putString("user_id", flutterUid).apply()
+                return flutterUid
+            }
+            val hasLegacyData =
+                !prefs.getString("home_wifi_ssid", null).isNullOrBlank() ||
+                !prefs.getString("work_wifi_ssid", null).isNullOrBlank() ||
+                !prefs.getString("car_bt_mac", null).isNullOrBlank() ||
+                !prefs.getString("parked_lat", null).isNullOrBlank() ||
+                !fsp.getString("flutter.car_plate", null).isNullOrBlank() ||
+                !fsp.getString("flutter.user_email", null).isNullOrBlank()
+            val resolved = if (hasLegacyData) {
+                "USER-" + "001"
+            } else {
+                val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+                val rnd = java.security.SecureRandom()
+                val p1 = (1..4).map { alphabet[rnd.nextInt(alphabet.length)] }.joinToString("")
+                val p2 = (1..4).map { alphabet[rnd.nextInt(alphabet.length)] }.joinToString("")
+                "PN-$p1-$p2"
+            }
+            prefs.edit().putString("user_id", resolved).apply()
+            fsp.edit().putString("flutter.user_id", resolved).apply()
+            resolved
         } catch (_: Exception) {
-            "USER-001"
+            ""
         }
     }
 
@@ -5087,6 +5150,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     private fun cancelServerRelease(triggerSource: String = "BETA_AUTO_REVOKE") {
         val uid = resolveActiveUserId()
+        if (uid.isBlank()) return
         val body = JSONObject().apply {
             put("userId", uid)
             put("vehicleSlot", getEffectiveActiveSlot())
@@ -5129,6 +5193,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     private fun updateServerLeavingEta(minutes: Int) {
         val uid = resolveActiveUserId()
+        if (uid.isBlank()) return
         Thread {
             try {
                 val url = URL("https://parknow-api.onrender.com/api/parking/leaving")
@@ -5161,6 +5226,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         wrongCarTaken: Boolean = false
     ) {
         val uid = resolveActiveUserId()
+        if (uid.isBlank()) return
         val effSlot = (vehicleSlotOverride ?: getEffectiveActiveSlot()).coerceIn(1, 2)
         val endpoint = if (minutes <= 0) {
             "https://parknow-api.onrender.com/api/parking/release"
