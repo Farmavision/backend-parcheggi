@@ -120,6 +120,144 @@ class SensorFusionEngine extends ChangeNotifier {
   bool _autoShareSkippedNotified = false;
 
   late AutoReleaseManager _autoReleaseManager;
+  int _lastLocalReleaseConfirmMs = 0;
+  int _remoteSpotOverrideUntilMs = 0;
+  bool _nativeHasPendingParkS1 = false;
+  int _nativeLastLocalParkP1Ms = 0;
+  int nativeActiveTargetSlot = 1;
+  bool hasSecondaryCarConfigured = false;
+
+  bool get hasRecentPendingLocalPark =>
+      _nativeHasPendingParkS1 ||
+      (DateTime.now().millisecondsSinceEpoch - _nativeLastLocalParkP1Ms) < 25000;
+
+  bool get canResetExpiredLeavingSoon =>
+      (DateTime.now().millisecondsSinceEpoch - _lastLocalReleaseConfirmMs) > 12000;
+
+  double? _approxMetersBetween(double? lat1, double? lon1, double? lat2, double? lon2) {
+    if (lat1 == null || lon1 == null || lat2 == null || lon2 == null) return null;
+    final double midLatRad = ((lat1 + lat2) * 0.5) * 0.017453292519943295;
+    final double r2 = midLatRad * midLatRad;
+    final double cosLat = 1.0 - (r2 * 0.5) + (r2 * r2 / 24.0);
+    final double dx = (lon2 - lon1) * 111320.0 * cosLat;
+    final double dy = (lat2 - lat1) * 110574.0;
+    final double d2 = dx * dx + dy * dy;
+    if (d2 <= 0.0) return 0.0;
+    double g = d2 > 1.0 ? d2 * 0.5 : 1.0;
+    for (int i = 0; i < 10; i++) {
+      g = 0.5 * (g + d2 / g);
+    }
+    return g;
+  }
+
+  int estimatedMinutesForSlot(int slot) {
+    final double? tLat = slot == 2 ? parkedLatP2 : parkedLat;
+    final double? tLon = slot == 2 ? parkedLonP2 : parkedLon;
+    final double? dist = _approxMetersBetween(currentUserLat, currentUserLon, tLat, tLon);
+    if (dist != null) {
+      if (dist <= 3.0) return 1;
+      return (dist / 75.0).ceil().clamp(1, 99) + 1;
+    }
+    return estimatedMinutesToRelease;
+  }
+
+  Future<void> requestImmediateRemoteSpotSync() async {
+    try {
+      await _bgServiceChannel.invokeMethod('syncConfigToNative', {'syncRemoteSpot': true});
+    } catch (_) {}
+  }
+
+  Future<void> applyAuthoritativeRemoteSpots({
+    required bool hasSpotP1Key,
+    double? p1Lat,
+    double? p1Lon,
+    required bool p1Leaving,
+    double? p2Lat,
+    double? p2Lon,
+    required bool p2Leaving,
+    required bool p2PrivacyHidden,
+    bool? secondaryConfigured,
+    String? p1Label,
+    String? p2Label,
+  }) async {
+    _remoteSpotOverrideUntilMs = DateTime.now().millisecondsSinceEpoch + 8000;
+    p2HiddenByPrivacy = p2PrivacyHidden;
+    isP2LeavingSoon = p2Leaving;
+    if (secondaryConfigured != null) hasSecondaryCarConfigured = secondaryConfigured;
+    if (p1Label != null && p1Label.isNotEmpty) primaryCarLabel = p1Label;
+    if (p2Label != null && p2Label.isNotEmpty) secondaryCarLabel = p2Label;
+
+    if (!hasRecentPendingLocalPark) {
+      if (p1Lat != null && p1Lon != null) {
+        parkedLat = p1Lat;
+        parkedLon = p1Lon;
+        SharedPreferences.getInstance().then((p) {
+          p.setDouble('parked_lat', p1Lat);
+          p.setDouble('parked_lon', p1Lon);
+        });
+      } else if (hasSpotP1Key && autoShareEnabled) {
+        parkedLat = null;
+        parkedLon = null;
+        SharedPreferences.getInstance().then((p) {
+          p.remove('parked_lat');
+          p.remove('parked_lon');
+        });
+      }
+    }
+
+    final bool validP2 = p2Lat != null && p2Lon != null && !p2PrivacyHidden;
+    if (validP2) {
+      parkedLatP2 = p2Lat;
+      parkedLonP2 = p2Lon;
+      SharedPreferences.getInstance().then((p) {
+        p.setDouble('parked_lat_p2', p2Lat!);
+        p.setDouble('parked_lon_p2', p2Lon!);
+        p.setBool('p2_hidden_by_privacy', p2PrivacyHidden);
+      });
+    } else {
+      parkedLatP2 = null;
+      parkedLonP2 = null;
+      SharedPreferences.getInstance().then((p) {
+        p.remove('parked_lat_p2');
+        p.remove('parked_lon_p2');
+        p.setBool('p2_hidden_by_privacy', p2PrivacyHidden);
+      });
+    }
+
+    if (canResetExpiredLeavingSoon) {
+      if (p1Leaving) {
+        _manualReleaseConfirmed = true;
+        manualReleaseSlot = 1;
+        currentState = VehicleState.leavingSoon;
+      } else if (p2Leaving) {
+        _manualReleaseConfirmed = true;
+        manualReleaseSlot = 2;
+        activeCarSlot = 2;
+        currentState = isCarParked ? VehicleState.parked : VehicleState.leavingSoon;
+      } else {
+        if (_manualReleaseConfirmed) {
+          _manualReleaseConfirmed = false;
+          manualReleaseSlot = 1;
+        }
+        currentState = isCarParked ? VehicleState.parked : (isOnKnownPrivateWifi ? VehicleState.stayAtHome : VehicleState.driving);
+      }
+    }
+
+    try {
+      await _bgServiceChannel.invokeMethod('syncConfigToNative', {
+        'syncRemoteP2FromUi': true,
+        'hasSecondaryCarConfigured': hasSecondaryCarConfigured,
+        'p2HiddenByPrivacy': p2PrivacyHidden,
+        'p2LeavingSoon': p2Leaving,
+        if (p1Label != null && p1Label.isNotEmpty) 'carP1Label': p1Label,
+        if (p2Label != null && p2Label.isNotEmpty) 'carP2Label': p2Label,
+        if (validP2) 'parkedLatP2': p2Lat,
+        if (validP2) 'parkedLonP2': p2Lon,
+        if (!validP2) 'clearParkedP2': true,
+        'syncRemoteSpot': true,
+      });
+    } catch (_) {}
+  }
 
   bool get isCarParked => parkedLat != null && parkedLon != null;
   bool get isP2CarParked => parkedLatP2 != null && parkedLonP2 != null;
@@ -282,6 +420,7 @@ class SensorFusionEngine extends ChangeNotifier {
     _isAppInForeground = inForeground;
     if (inForeground) {
       _startFallbackSyncTimer();
+      requestImmediateRemoteSpotSync();
       syncFromNativeBackgroundService();
     } else {
       _nativeSyncFallbackTimer?.cancel();
@@ -594,7 +733,8 @@ class SensorFusionEngine extends ChangeNotifier {
       primaryCarLabel = prefs.getString('car_p1_label') ?? 'Auto 1 (P1)';
       secondaryCarLabel = prefs.getString('car_p2_label') ?? 'Auto 2 (P2)';
       autoShareEnabled = prefs.getBool('auto_share_enabled') ?? true;
-      targetCarBluetoothMac = prefs.getString('car_bt_mac');
+      targetCarBluetoothMac = [prefs.getString('car_bt_mac'), prefs.getString('car_bt_mac_p1'), prefs.getString('car_bt_mac_p2')].whereType<String>().map((s) => s.trim()).where((s) => s.isNotEmpty).join(',');
+      if (targetCarBluetoothMac!.isEmpty) targetCarBluetoothMac = null;
       targetCarBluetoothName = prefs.getString('car_bt_name');
       final savedHome = prefs.getString('home_wifi_ssid');
       if (savedHome != null && savedHome.isNotEmpty) homeWifiSsid = savedHome;
@@ -648,8 +788,8 @@ class SensorFusionEngine extends ChangeNotifier {
     await prefs.reload();
     autoShareEnabled = prefs.getBool('auto_share_enabled') ?? true;
     _autoShareSkippedNotified = false;
-    final btMac = prefs.getString('car_bt_mac');
-    if (btMac != null && btMac.isNotEmpty) targetCarBluetoothMac = btMac.toUpperCase();
+    final mergedBt = [prefs.getString('car_bt_mac'), prefs.getString('car_bt_mac_p1'), prefs.getString('car_bt_mac_p2')].whereType<String>().map((s) => s.trim().toUpperCase()).where((s) => s.isNotEmpty).join(',');
+    if (mergedBt.isNotEmpty) targetCarBluetoothMac = mergedBt;
     final homeWifi = prefs.getString('home_wifi_ssid');
     if (homeWifi != null && homeWifi.isNotEmpty) homeWifiSsid = homeWifi;
     final workWifi = prefs.getString('work_wifi_ssid');
@@ -696,21 +836,31 @@ class SensorFusionEngine extends ChangeNotifier {
   Future<void> confirmManualReleaseIntent([int? slotOverride]) => confirmManualRelease(null, slotOverride);
 
   Future<void> confirmManualRelease([int? customMinutes, int? slotOverride]) async {
-    if (slotOverride == 1 || slotOverride == 2) {
-      activeCarSlot = slotOverride!;
+    _autoReleaseManager.cancelCountdown();
+    final int targetSlot;
+    if (slotOverride == 2 && isP2CarParked) {
+      targetSlot = 2;
+    } else if (slotOverride == 1 && isCarParked) {
+      targetSlot = 1;
+    } else if (nativeActiveTargetSlot == 2 && isP2CarParked) {
+      targetSlot = 2;
     } else if (!isCarParked && isP2CarParked) {
-      activeCarSlot = 2;
-    }
-    manualReleaseSlot = activeCarSlot;
-    if (manualReleaseSlot == 2) {
-      isP2LeavingSoon = true;
+      targetSlot = 2;
     } else {
-      _isScheduledWindowPinActive = false;
-      _isScheduledWindowPinConfirmed = true;
+      targetSlot = 1;
     }
+    activeCarSlot = targetSlot;
+    manualReleaseSlot = targetSlot;
     _manualReleaseConfirmed = true;
-    currentState = VehicleState.leavingSoon;
-    final eta = customMinutes ?? estimatedMinutesToRelease;
+    _lastLocalReleaseConfirmMs = DateTime.now().millisecondsSinceEpoch;
+    if (targetSlot == 2) {
+      isP2LeavingSoon = true;
+      currentState = isCarParked ? VehicleState.parked : VehicleState.leavingSoon;
+    } else {
+      isP2LeavingSoon = false;
+      currentState = VehicleState.leavingSoon;
+    }
+    final int eta = customMinutes ?? estimatedMinutesForSlot(targetSlot);
     try {
       await _bgServiceChannel.invokeMethod('syncConfigToNative', {
         'confirmLeavingSoon': true,
@@ -760,12 +910,19 @@ class SensorFusionEngine extends ChangeNotifier {
   }
 
   void resetExpiredReleaseConfirmation() {
+    _lastLocalReleaseConfirmMs = 0;
+    _remoteSpotOverrideUntilMs = 0;
     _manualReleaseConfirmed = false;
     isP2LeavingSoon = false;
     manualReleaseSlot = 1;
-    isP2LeavingSoon = false;
-    manualReleaseSlot = 1;
+    _isScheduledWindowPinActive = false;
+    _isScheduledWindowPinConfirmed = false;
     currentState = isCarParked ? VehicleState.parked : VehicleState.driving;
+    try {
+      _bgServiceChannel.invokeMethod('syncConfigToNative', {
+        'cancelLeavingSoon': true,
+      });
+    } catch (_) {}
     notifyListeners();
   }
 

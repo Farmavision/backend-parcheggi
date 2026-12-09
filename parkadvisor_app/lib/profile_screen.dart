@@ -507,7 +507,10 @@ class _ProfileScreenState extends State<ProfileScreen> {
         await prefs.setBool('auto_share_enabled', effectiveAutoShare);
         if (remoteRadius != null && _allowedRadii.contains(remoteRadius)) await prefs.setInt('search_radius_m', remoteRadius);
         if (remoteWifi != null) await prefs.setString('home_wifi_ssid', remoteWifi);
-        if (remoteBt != null) await prefs.setString('car_bluetooth_mac', remoteBt);
+        if (remoteBt != null) {
+          await prefs.setString('car_bluetooth_mac', remoteBt);
+          await prefs.setString('car_bt_mac', remoteBt);
+        }
 
         setState(() {
           if (remoteCredits != null) _creditsBalance = remoteCredits;

@@ -527,32 +527,90 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final minLabel = estimatedMinutes == 1 ? '1 minuto' : '$estimatedMinutes minuti';
     final liveTitle = _sensorEngine.releasePromptTitle;
     final liveBody = _sensorEngine.releasePromptBody;
+    final bool p1Available = _sensorEngine.isCarParked;
+    final bool p2Available = _sensorEngine.isP2CarParked && !_sensorEngine.p2HiddenByPrivacy;
+    final bool bothCarsAvailable = p1Available && p2Available;
+    final bool targetIsP2 = _sensorEngine.nativeActiveTargetSlot == 2 && p2Available;
+    final String p1Name = _sensorEngine.primaryCarLabel;
+    final String p2Name = _sensorEngine.secondaryCarLabel;
+    final int etaP1 = _sensorEngine.estimatedMinutesForSlot(1);
+    final int etaP2 = _sensorEngine.estimatedMinutesForSlot(2);
     showDialog(
       context: context,
       builder: (ctx) {
         _releaseAlertCtx = ctx;
         return AlertDialog(
           icon: const Icon(Icons.notifications_active, color: Colors.orange, size: 34),
-          title: Text(liveTitle),
-          content: Text('$liveBody\n\nArrivo stimato all\'auto: $minLabel.'),
-          actions: [
-            TextButton(
-              onPressed: () {
-                actionChosen = true;
-                _sensorEngine.cancelAutoRelease();
-                Navigator.pop(ctx);
-              },
-              child: const Text('Rifiuta / Non parto'),
-            ),
-            ElevatedButton(
-              onPressed: () {
-                actionChosen = true;
-                _sensorEngine.confirmManualRelease(estimatedMinutes, _sensorEngine.isCarParked ? 1 : 2);
-                Navigator.pop(ctx);
-              },
-              child: const Text('Conferma Rilascio'),
-            ),
-          ],
+          title: Text(
+            bothCarsAvailable
+                ? (targetIsP2 ? '$liveTitle (vicino a P2)' : '$liveTitle (P1 o P2)')
+                : ((!p1Available && p2Available) || targetIsP2 ? '$liveTitle (P2)' : liveTitle),
+          ),
+          content: Text(
+            bothCarsAvailable
+                ? '$liveBody\n\nAuto parcheggiate in zona:\n• P1: $p1Name (~$etaP1 min)\n• P2: $p2Name (~$etaP2 min)${targetIsP2 ? "\n\nSei entrato nell'area di P2." : ""}\nQuale parcheggio stai andando a liberare?'
+                : '$liveBody\n\nArrivo stimato all\'auto: $minLabel.',
+          ),
+          actions: bothCarsAvailable
+              ? [
+                  TextButton(
+                    onPressed: () {
+                      actionChosen = true;
+                      _sensorEngine.cancelAutoRelease();
+                      Navigator.pop(ctx);
+                    },
+                    child: const Text('No / Non parto'),
+                  ),
+                  ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.teal.shade700,
+                      foregroundColor: Colors.white,
+                    ),
+                    onPressed: () {
+                      actionChosen = true;
+                      _sensorEngine.confirmManualRelease(etaP2, 2);
+                      Navigator.pop(ctx);
+                    },
+                    icon: const Icon(Icons.directions_car_filled, size: 17),
+                    label: const Text('Libera P2'),
+                  ),
+                  ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.indigo.shade700,
+                      foregroundColor: Colors.white,
+                    ),
+                    onPressed: () {
+                      actionChosen = true;
+                      _sensorEngine.confirmManualRelease(etaP1, 1);
+                      Navigator.pop(ctx);
+                    },
+                    icon: const Icon(Icons.directions_car, size: 17),
+                    label: const Text('Libera P1'),
+                  ),
+                ]
+              : [
+                  TextButton(
+                    onPressed: () {
+                      actionChosen = true;
+                      _sensorEngine.cancelAutoRelease();
+                      Navigator.pop(ctx);
+                    },
+                    child: const Text('Rifiuta / Non parto'),
+                  ),
+                  ElevatedButton(
+                    style: ((!p1Available && p2Available) || targetIsP2)
+                        ? ElevatedButton.styleFrom(backgroundColor: Colors.teal.shade700, foregroundColor: Colors.white)
+                        : null,
+                    onPressed: () {
+                      actionChosen = true;
+                      final int chosenSlot = ((!p1Available && p2Available) || targetIsP2) ? 2 : 1;
+                      final int chosenEta = chosenSlot == 2 ? etaP2 : etaP1;
+                      _sensorEngine.confirmManualRelease(chosenEta, chosenSlot);
+                      Navigator.pop(ctx);
+                    },
+                    child: Text(((!p1Available && p2Available) || targetIsP2) ? 'Libera P2' : 'Conferma Rilascio'),
+                  ),
+                ],
         );
       },
     ).whenComplete(() {

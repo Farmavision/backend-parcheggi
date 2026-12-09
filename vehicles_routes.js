@@ -425,7 +425,7 @@ module.exports = function registerVehiclesModule(app, deps) {
 
     const p1 = await ensurePrimaryVehicleForUser(userId);
     let primaryVehiclePayload = null;
-    let spotP1 = null;
+    let spotP1 = p1 ? null : await findActiveSpotForVehicleOrUser(userId, null, 1);
 
     if (p1) {
       spotP1 = await findActiveSpotForVehicleOrUser(userId, p1.id, 1);

@@ -430,9 +430,8 @@ app.post('/api/parking/park', async (req, res) => {
     if (useSupabase) {
       if (resolved.schemaReady && effVehId) {
         await supabase.from('parking_spots').delete().eq('vehicle_id', effVehId);
-        if (effSlot === 1) {
-          await supabase.from('parking_spots').delete().eq('user_id', userId).is('vehicle_id', null);
-        }
+        const ownerUid = (resolved.vehicle && resolved.vehicle.owner_user_id) ? resolved.vehicle.owner_user_id : userId;
+        await supabase.from('parking_spots').delete().in('user_id', [...new Set([userId, ownerUid])]).is('vehicle_id', null);
         const { error } = await supabase.from('parking_spots').insert({
           id: spotId, user_id: userId, vehicle_id: effVehId, latitude, longitude, status: 'OCCUPIED',
           available_in_minutes: 0, detection_method: detectionMethod, created_at: nowIso, updated_at: nowIso

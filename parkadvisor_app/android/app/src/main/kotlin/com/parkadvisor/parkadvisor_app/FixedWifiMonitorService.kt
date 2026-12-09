@@ -236,6 +236,126 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private var lastMovingStateMs: Long = 0L
     // [RELEASE_CONFLICT_FIX_V1]
     private var lastRemoteSpotSyncMs: Long = 0L
+    private var lastLocalConfirmReleaseMs: Long = 0L
+    private var lastGeofenceCoordsP2: Pair<Double, Double>? = null
+    private var hasSyncedWithLocationOnce: Boolean = false
+    private var fastPromptSyncInFlight: Boolean = false
+
+    private fun recomputeDistanceToSlotIfPossible(slot: Int) {
+        val loc = lastKnownUserLocation ?: return
+        val coords = getParkedLatLonForSlot(slot) ?: return
+        lastDistanceFromCarMeters = distanceMetersBetween(loc.latitude, loc.longitude, coords.first, coords.second)
+    }
+
+    private fun parseIsoUtcMs(raw: String?): Long {
+        val s = raw?.trim() ?: return 0L
+        if (s.length < 19) return 0L
+        return try {
+            val base19 = s.substring(0, 19).replace(' ', 'T')
+            var msPart = 0L
+            if (s.length > 20 && s[19] == '.') {
+                val digits = s.substring(20).takeWhile { it.isDigit() }
+                if (digits.isNotEmpty()) {
+                    msPart = digits.padEnd(3, '0').substring(0, 3).toLongOrNull() ?: 0L
+                }
+            }
+            val sdf = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.US).apply {
+                timeZone = java.util.TimeZone.getTimeZone("UTC")
+            }
+            (sdf.parse(base19)?.time ?: 0L) + msPart
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    private fun flushPendingParkUploadsBlocking() {
+        for (slot in listOf(1, 2)) {
+            val keyBody = "pending_park_body_s$slot"
+            val keyTs = "pending_park_ts_s$slot"
+            val pendingBody = prefs.getString(keyBody, null) ?: continue
+            val ts = prefs.getLong(keyTs, 0L)
+            if (pendingBody.isBlank() || (System.currentTimeMillis() - ts) > 6 * 3600_000L) {
+                prefs.edit().remove(keyBody).remove(keyTs).apply()
+                continue
+            }
+            try {
+                val conn = (URL("https://parknow-api.onrender.com/api/parking/park").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 12000
+                    readTimeout = 12000
+                    setRequestProperty("Content-Type", "application/json")
+                    doOutput = true
+                }
+                conn.outputStream.use { it.write(pendingBody.toByteArray()) }
+                val code = conn.responseCode
+                conn.disconnect()
+                if (code in 200..299 || code in 400..499) {
+                    prefs.edit().remove(keyBody).remove(keyTs).apply()
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun refreshRemoteSpotsBlockingForPrompt(loc: Location) {
+        val userId = resolveActiveUserId()
+        if (userId.isBlank()) return
+        persistUserLocationForPrivacyIfNeeded(loc.latitude, loc.longitude)
+        try {
+            val url = "https://parknow-api.onrender.com/api/parking/my-spot?userId=$userId&lat=${loc.latitude}&lon=${loc.longitude}"
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 2500
+                readTimeout = 2500
+            }
+            if (conn.responseCode == 200) {
+                val root = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                val spotP1 = root.optJSONObject("spotP1") ?: root.optJSONObject("spot")
+                val st1 = spotP1?.optString("status", "") ?: ""
+                val lat1 = when { spotP1 == null -> Double.NaN; !spotP1.isNull("lat") -> spotP1.optDouble("lat", Double.NaN); else -> spotP1.optDouble("latitude", Double.NaN) }
+                val lon1 = when { spotP1 == null -> Double.NaN; !spotP1.isNull("lon") -> spotP1.optDouble("lon", Double.NaN); else -> spotP1.optDouble("longitude", Double.NaN) }
+
+                val spotP2 = root.optJSONObject("spotP2")
+                val st2 = spotP2?.optString("status", "") ?: ""
+                val lat2 = when { spotP2 == null -> Double.NaN; !spotP2.isNull("lat") -> spotP2.optDouble("lat", Double.NaN); else -> spotP2.optDouble("latitude", Double.NaN) }
+                val lon2 = when { spotP2 == null -> Double.NaN; !spotP2.isNull("lon") -> spotP2.optDouble("lon", Double.NaN); else -> spotP2.optDouble("longitude", Double.NaN) }
+                val p2Reason = root.optJSONObject("p2Privacy")?.optString("reason", "") ?: ""
+                val p2Hidden = (p2Reason == "OUTSIDE_MACRO")
+                val p2LocReq = (p2Reason == "LOCATION_REQUIRED")
+                val priVeh = root.optJSONObject("primaryVehicle")
+                val secVeh = root.optJSONObject("secondaryVehicle")
+
+                val ed = prefs.edit()
+                if (!p2LocReq) ed.putBoolean("p2_hidden_by_privacy", p2Hidden)
+                val hasSec = secVeh != null && secVeh.optString("status", "") == "ACTIVE"
+                ed.putBoolean("has_secondary_car_configured", hasSec)
+                if (priVeh != null) {
+                    val l1 = listOf(priVeh.optString("brand", "").trim(), priVeh.optString("model", "").trim()).filter { it.isNotEmpty() }.joinToString(" ").ifEmpty { "Auto P1" }
+                    ed.putString("car_p1_label", l1)
+                }
+                if (secVeh != null) {
+                    val l2 = listOf(secVeh.optString("brand", "").trim(), secVeh.optString("model", "").trim()).filter { it.isNotEmpty() }.joinToString(" ").ifEmpty { "Auto P2" }
+                    ed.putString("car_p2_label", l2)
+                }
+                val hasPendingS1 = !prefs.getString("pending_park_body_s1", null).isNullOrBlank()
+                val recentlyRelP1 = (System.currentTimeMillis() - lastLocalReleaseMs) < 45_000L
+                if (!hasPendingS1 && !recentlyRelP1 && spotP1 != null && (st1 == "OCCUPIED" || st1 == "LEAVING_SOON") && !lat1.isNaN() && !lon1.isNaN()) {
+                    ed.putString("parked_lat", lat1.toString()).putString("parked_lon", lon1.toString()).putString("parked_source", "remote")
+                }
+                val recentlyRelP2 = (System.currentTimeMillis() - lastLocalReleaseP2Ms) < 45_000L
+                val hasPendingS2 = !prefs.getString("pending_park_body_s2", null).isNullOrBlank()
+                if (!p2Hidden && spotP2 != null && (st2 == "OCCUPIED" || st2 == "LEAVING_SOON") && !lat2.isNaN() && !lon2.isNaN() && !recentlyRelP2 && !hasPendingS2) {
+                    ed.putString("parked_lat_p2", lat2.toString()).putString("parked_lon_p2", lon2.toString())
+                        .putString("parked_source_p2", "remote").putBoolean("p2_leaving_soon", st2 == "LEAVING_SOON")
+                } else if (!p2LocReq && !hasPendingS2 && (p2Hidden || spotP2 == null || st2 == "FREE")) {
+                    ed.remove("parked_lat_p2").remove("parked_lon_p2").remove("parked_source_p2").putBoolean("p2_leaving_soon", false)
+                }
+                ed.apply()
+                hasSyncedWithLocationOnce = true
+                lastRemoteSpotSyncMs = System.currentTimeMillis()
+            }
+            conn.disconnect()
+        } catch (_: Exception) {}
+    }
     // [LEAVING_ETA_LIVE_V1]
     private var lastLocalReleaseMs: Long = 0L
     private var isLeavingSoonActive: Boolean = false
@@ -610,6 +730,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             "secondaryCarLabel" to (prefs.getString("car_p2_label", "Auto 2 (P2)") ?: "Auto 2 (P2)"),
             "activeTargetVehicleSlot" to activeTargetVehicleSlot,
             "declaredLeavingSlot" to declaredLeavingSlot,
+            "hasSecondaryCarConfigured" to hasSecondaryCarConfigured(),
+            "pendingParkUploadS1" to !prefs.getString("pending_park_body_s1", null).isNullOrBlank(),
+            "lastLocalParkP1Ms" to lastLocalParkP1Ms,
             "distanceFromCarM" to lastDistanceFromCarMeters?.toDouble(),
             "geofenceRadiusM" to getGeofenceRadiusMeters().toInt(),
             "userLat" to lastKnownUserLocation?.latitude,
@@ -750,6 +873,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 if ((prevUid.isNotEmpty() && prevUid != nextUid) || args["resetAccountCache"] == true) {
                     ed.remove("parked_lat").remove("parked_lon").remove("parked_source")
                         .remove("parked_lat_p2").remove("parked_lon_p2").remove("parked_source_p2")
+                        .remove("pending_park_body_s1").remove("pending_park_ts_s1")
+                        .remove("pending_park_body_s2").remove("pending_park_ts_s2")
+                        .remove("parked_local_epoch_ms").remove("parked_local_epoch_ms_p2")
                         .remove("car_bt_mac").remove("car_bt_mac_p1").remove("car_bt_mac_p2")
                         .remove("car_p1_label").remove("car_p2_label")
                         .remove("home_wifi_ssid").remove("work_wifi_ssid")
@@ -774,6 +900,10 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                     lastDistanceFromCarMeters = null
                     lastRemoteSpotSyncMs = 0L
                     lastBetaProfileSyncMs = 0L
+                    hasSyncedWithLocationOnce = false
+                    lastGeofenceCoords = null
+                    lastGeofenceCoordsP2 = null
+                    lastGeofenceRadiusMeters = -1f
                     stopGeofenceApproachMonitor()
                     cancelPromptNotification()
                     try { geofencingClient.removeGeofences(listOf(GEOFENCE_REQ_ID, GEOFENCE_REQ_ID_P2)) } catch (_: Exception) {}
@@ -907,8 +1037,42 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         if (args["clearPromptRelease"] == true) {
             ed.putBoolean("prompt_release", false)
         }
+        if (args["syncRemoteP2FromUi"] == true) {
+            if (args.containsKey("hasSecondaryCarConfigured")) {
+                ed.putBoolean("has_secondary_car_configured", args["hasSecondaryCarConfigured"] == true)
+            }
+            if (args.containsKey("p2HiddenByPrivacy")) {
+                ed.putBoolean("p2_hidden_by_privacy", args["p2HiddenByPrivacy"] == true)
+            }
+            (args["carP1Label"] as? String)?.trim()?.takeIf { it.isNotEmpty() }?.let { ed.putString("car_p1_label", it) }
+            (args["carP2Label"] as? String)?.trim()?.takeIf { it.isNotEmpty() }?.let { ed.putString("car_p2_label", it) }
+            val p2LatUi = (args["parkedLatP2"] as? Number)?.toDouble()
+            val p2LonUi = (args["parkedLonP2"] as? Number)?.toDouble()
+            val hasPendingS2 = !prefs.getString("pending_park_body_s2", null).isNullOrBlank()
+            val recentlyRelP2 = (System.currentTimeMillis() - lastLocalReleaseP2Ms) < 45_000L
+            if (p2LatUi != null && p2LonUi != null && args["p2HiddenByPrivacy"] != true && !recentlyRelP2 && !hasPendingS2) {
+                ed.putString("parked_lat_p2", p2LatUi.toString())
+                ed.putString("parked_lon_p2", p2LonUi.toString())
+                ed.putString("parked_source_p2", "remote")
+                if (args.containsKey("p2LeavingSoon")) {
+                    ed.putBoolean("p2_leaving_soon", args["p2LeavingSoon"] == true)
+                }
+            } else if (args["clearParkedP2"] == true && !hasPendingS2 && (System.currentTimeMillis() - lastLocalParkP2Ms) >= 25_000L) {
+                ed.remove("parked_lat_p2").remove("parked_lon_p2").remove("parked_source_p2")
+                ed.putBoolean("p2_leaving_soon", false)
+            }
+            handler.post { syncNativeGeofenceWithActiveParking() }
+        }
         if (args["confirmLeavingSoon"] == true) {
-            if (declaredLeavingSlot != 2) declaredLeavingSlot = activeTargetVehicleSlot.coerceIn(1, 2)
+            val reqSlot = (args["vehicleSlot"] as? Number)?.toInt()
+            if (reqSlot == 1 || reqSlot == 2) {
+                activeTargetVehicleSlot = reqSlot
+                declaredLeavingSlot = reqSlot
+            } else if (declaredLeavingSlot != 2) {
+                declaredLeavingSlot = activeTargetVehicleSlot.coerceIn(1, 2)
+            }
+            lastLocalConfirmReleaseMs = System.currentTimeMillis()
+            recomputeDistanceToSlotIfPossible(declaredLeavingSlot)
             ed.putBoolean("p2_leaving_soon", declaredLeavingSlot == 2)
             ed.putBoolean("prompt_release", false)
             ed.remove(ScheduledReleaseEngine.ACTIVE_REL_ID_KEY)
@@ -1711,6 +1875,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun handleScheduledAutoConfirmRelease(hit: ScheduledReleaseEngine.ConsumedHit, source: String, verifiedDistMeters: Float? = null) {
+        lastLocalConfirmReleaseMs = System.currentTimeMillis()
         clearScheduledStageOneState()
         resetBetaApproachState()
         prefs.edit().putBoolean("prompt_release", false).apply()
@@ -1911,33 +2076,69 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     private fun triggerHomeExitReleasePrompt() {
         cancelPendingHomeExitMacroCheck()
-        if (isOnFixedWifi() || !hasActiveParking() || isLeavingSoonActive) return
-        val coords = getParkedLatLon()
-        if (coords == null) {
-            proceedAfterHomeExitMacroPass(lastKnownUserLocation)
-            return
-        }
+        if (isOnFixedWifi() || isLeavingSoonActive) return
+        val canSyncSecondary = !hasSyncedWithLocationOnce ||
+            (hasSecondaryCarConfigured() && (getParkedLatLonForSlot(2) == null || (System.currentTimeMillis() - lastRemoteSpotSyncMs) > 15_000L))
+        if (!hasActiveParking() && !canSyncSecondary) return
         val effectiveMacroR = getEffectiveMacroRadiusM()
 
-        // 1. Verifica istantanea su lastKnownUserLocation in memoria
-        when (evaluateMacroGeofenceForHomeExit(lastKnownUserLocation, coords, effectiveMacroR)) {
-            true -> {
-                proceedAfterHomeExitMacroPass(lastKnownUserLocation)
-                return
-            }
-            false -> {
+        fun evaluateBothSlotsAndProceed(loc: Location?) {
+            if (isOnFixedWifi() || isLeavingSoonActive) return
+            if (!hasActiveParking()) return
+            val c1 = getParkedLatLonForSlot(1)
+            val c2 = if (!prefs.getBoolean("p2_hidden_by_privacy", false)) getParkedLatLonForSlot(2) else null
+            if (c1 == null && c2 == null) return
+            val v1 = if (c1 != null) evaluateMacroGeofenceForHomeExit(loc, c1, effectiveMacroR) else false
+            val v2 = if (c2 != null) evaluateMacroGeofenceForHomeExit(loc, c2, effectiveMacroR) else false
+            if (v1 == false && v2 == false) {
                 suppressHomeExitPromptOutsideMacro()
-                return
+            } else {
+                syncNativeGeofenceWithActiveParking()
+                proceedAfterHomeExitMacroPass(loc)
             }
-            null -> {}
         }
 
-        // 2. Verifica asincrona protetta da PARTIAL_WAKE_LOCK 5s: prima lastLocation (2ms, 0 batteria), poi BALANCED (max 3.5s, fail-open)
+        fun syncIfNeededThenEvaluate(loc: Location?) {
+            val needFastP2Sync = loc != null && (
+                !hasSyncedWithLocationOnce ||
+                (hasSecondaryCarConfigured() && (getParkedLatLonForSlot(2) == null || (System.currentTimeMillis() - lastRemoteSpotSyncMs) > 15_000L))
+            )
+            if (!needFastP2Sync) {
+                evaluateBothSlotsAndProceed(loc)
+                return
+            }
+            Thread {
+                refreshRemoteSpotsBlockingForPrompt(loc!!)
+                handler.post {
+                    releaseHomeExitMacroWakeLock()
+                    evaluateBothSlotsAndProceed(loc)
+                }
+            }.start()
+        }
+
+        val cPrimary = getParkedLatLon()
+        if (cPrimary != null && !canSyncSecondary) {
+            when (evaluateMacroGeofenceForHomeExit(lastKnownUserLocation, cPrimary, effectiveMacroR)) {
+                true -> {
+                    syncIfNeededThenEvaluate(lastKnownUserLocation)
+                    return
+                }
+                false -> {
+                    val cOther = if (!prefs.getBoolean("p2_hidden_by_privacy", false)) getParkedLatLonForSlot(2) else null
+                    if (cOther == null || evaluateMacroGeofenceForHomeExit(lastKnownUserLocation, cOther, effectiveMacroR) == false) {
+                        suppressHomeExitPromptOutsideMacro()
+                        return
+                    }
+                }
+                null -> {}
+            }
+        }
+
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
             homeExitMacroWakeLock = pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "parknow:home_exit_macro_wl")?.apply {
                 setReferenceCounted(false)
-                acquire(5_000L)
+                acquire(6_500L)
             }
         } catch (_: Exception) {}
 
@@ -1948,17 +2149,17 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             resolved = true
             homeExitMacroCheckRunnable?.let { handler.removeCallbacks(it) }
             homeExitMacroCheckRunnable = null
-            releaseHomeExitMacroWakeLock()
-            if (isOnFixedWifi() || !hasActiveParking() || isLeavingSoonActive) return
-            val verdict = evaluateMacroGeofenceForHomeExit(loc, coords, effectiveMacroR)
-            if (verdict == false) {
-                suppressHomeExitPromptOutsideMacro()
-            } else {
-                proceedAfterHomeExitMacroPass(loc)
+            if (loc == null || (!hasSecondaryCarConfigured() && hasSyncedWithLocationOnce)) {
+                releaseHomeExitMacroWakeLock()
             }
+            if (isOnFixedWifi() || isLeavingSoonActive) {
+                releaseHomeExitMacroWakeLock()
+                return
+            }
+            syncIfNeededThenEvaluate(loc)
         }
 
-        val timeoutRun = Runnable { finishMacroCheck(null) }
+        val timeoutRun = Runnable { finishMacroCheck(lastKnownUserLocation) }
         homeExitMacroCheckRunnable = timeoutRun
         handler.postDelayed(timeoutRun, 3_500L)
 
@@ -1967,9 +2168,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             try {
                 fusedLocationClient.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, null)
                     .addOnSuccessListener { loc -> handler.post { finishMacroCheck(loc) } }
-                    .addOnFailureListener { handler.post { finishMacroCheck(null) } }
+                    .addOnFailureListener { handler.post { finishMacroCheck(lastKnownUserLocation) } }
             } catch (_: Exception) {
-                finishMacroCheck(null)
+                finishMacroCheck(lastKnownUserLocation)
             }
         }
 
@@ -1978,7 +2179,14 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 .addOnSuccessListener { cachedLoc ->
                     handler.post {
                         if (resolved) return@post
-                        val cachedVerdict = evaluateMacroGeofenceForHomeExit(cachedLoc, coords, effectiveMacroR)
+                        val refCoords = getParkedLatLon()
+                        val cachedVerdict = if (refCoords != null && cachedLoc != null) {
+                            evaluateMacroGeofenceForHomeExit(cachedLoc, refCoords, effectiveMacroR)
+                        } else if (cachedLoc != null && isLocationFresh(cachedLoc, 300L)) {
+                            true
+                        } else {
+                            null
+                        }
                         if (cachedVerdict != null) {
                             finishMacroCheck(cachedLoc)
                         } else {
@@ -2060,9 +2268,13 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         val coords = getParkedLatLonForSlot(slot) ?: return false
         if (slot == 2 && prefs.getBoolean("p2_hidden_by_privacy", false)) return false
         val uLoc = lastKnownUserLocation ?: return true
-        if (!isLocationFresh(uLoc, 45L) || uLoc.accuracy > 100f) return true
-        val macroR = ScheduledReleaseEngine.getMacroRadiusM(prefs).toFloat() + 50f
-        return distanceMetersBetween(uLoc.latitude, uLoc.longitude, coords.first, coords.second) <= macroR
+        val ageNs = SystemClock.elapsedRealtimeNanos() - uLoc.elapsedRealtimeNanos
+        val ageSec = if (ageNs >= 0L) ageNs / 1_000_000_000f else 9999f
+        if (ageSec > 300f || uLoc.accuracy > 250f) return true
+        val macroR = getEffectiveMacroRadiusM() + 100f
+        val dist = distanceMetersBetween(uLoc.latitude, uLoc.longitude, coords.first, coords.second)
+        val effDist = kotlin.math.max(0f, dist - uLoc.accuracy.coerceAtMost(150f))
+        return effDist <= macroR
     }
 
     private fun getEffectiveActiveSlot(): Int {
@@ -2070,17 +2282,26 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             return declaredLeavingSlot
         }
         val p1 = getParkedLatLonForSlot(1)
-        val p2 = getParkedLatLonForSlot(2)
-        if (p1 == null && p2 != null) return 2
-        if (p1 != null && p2 != null && !prefs.getBoolean("p2_hidden_by_privacy", false)) {
-            if (activeTargetVehicleSlot == 2) return 2
+        val p2 = if (!prefs.getBoolean("p2_hidden_by_privacy", false)) getParkedLatLonForSlot(2) else null
+        if (p1 == null && p2 != null) {
+            activeTargetVehicleSlot = 2
+            return 2
+        }
+        if (p1 != null && p2 != null) {
             val uLoc = lastKnownUserLocation
-            if (uLoc != null && isLocationFresh(uLoc, 45L) && uLoc.accuracy <= 100f) {
-                val macroR = ScheduledReleaseEngine.getMacroRadiusM(prefs).toFloat() + 50f
+            if (uLoc != null && isLocationFresh(uLoc, 120L) && uLoc.accuracy <= 200f) {
                 val d1 = distanceMetersBetween(uLoc.latitude, uLoc.longitude, p1.first, p1.second)
                 val d2 = distanceMetersBetween(uLoc.latitude, uLoc.longitude, p2.first, p2.second)
-                if (d1 > macroR && d2 <= macroR) return 2
+                if (d2 + 12f < d1) {
+                    activeTargetVehicleSlot = 2
+                    return 2
+                }
+                if (d1 + 12f < d2) {
+                    activeTargetVehicleSlot = 1
+                    return 1
+                }
             }
+            if (activeTargetVehicleSlot == 2) return 2
         }
         return 1
     }
@@ -2237,7 +2458,11 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun checkInitialBluetoothConnection() {
-        val savedMacs = splitCsv(prefs.getString("car_bt_mac", null)).map { it.uppercase() }
+        val savedMacs = (
+            splitCsv(prefs.getString("car_bt_mac_p1", null)) +
+            splitCsv(prefs.getString("car_bt_mac_p2", null)) +
+            splitCsv(prefs.getString("car_bt_mac", null))
+        ).map { it.uppercase() }.distinct()
         if (savedMacs.isEmpty()) return
         try {
             val hasBtPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -4314,36 +4539,47 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     ) {
         val uid = resolveActiveUserId()
         if (uid.isBlank()) return
+        val effSlot = if (vehicleSlot == 2) 2 else 1
         val body = JSONObject().apply {
             put("userId", uid)
-            put("vehicleSlot", vehicleSlot)
+            put("vehicleSlot", effSlot)
             put("latitude", safeJsonNum(lat, 7))
             put("longitude", safeJsonNum(lon, 7))
             put("detectionMethod", detectionMethod)
             put("accuracyM", safeJsonNum(accuracyM.toDouble(), 1))
             put("telemetry", telemetry)
         }.toString()
+        val keyBody = "pending_park_body_s$effSlot"
+        val keyTs = "pending_park_ts_s$effSlot"
+        prefs.edit().putString(keyBody, body).putLong(keyTs, System.currentTimeMillis()).apply()
         Thread {
-            val delays = longArrayOf(0L, 2_500L, 4_500L)
+            val delays = longArrayOf(0L, 3_500L, 7_500L, 14_000L, 20_000L)
             for (d in delays) {
                 if (d > 0L) {
                     try { Thread.sleep(d) } catch (_: Exception) {}
                 }
-                var ok = false
+                val curPending = prefs.getString(keyBody, null)
+                if (curPending != null && curPending != body) break
+                var done = false
                 try {
                     val conn = (URL("https://parknow-api.onrender.com/api/parking/park").openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
-                        connectTimeout = 9000
-                        readTimeout = 9000
+                        connectTimeout = 14000
+                        readTimeout = 14000
                         setRequestProperty("Content-Type", "application/json")
                         doOutput = true
                     }
                     conn.outputStream.use { it.write(body.toByteArray()) }
                     val code = conn.responseCode
                     conn.disconnect()
-                    if (code in 200..299) ok = true
+                    if (code in 200..299 || code in 400..499) {
+                        if (prefs.getString(keyBody, null) == body) {
+                            prefs.edit().remove(keyBody).remove(keyTs).apply()
+                        }
+                        done = true
+                    }
                 } catch (_: Exception) {}
-                if (ok) break
+                if (done) break
             }
         }.start()
     }
@@ -4352,6 +4588,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         val event = GeofencingEvent.fromIntent(intent)
         if (event != null && event.hasError()) return
         if (!hasActiveParking() || isOnFixedWifi() || isLeavingSoonActive || userActivityState == STATE_IN_CAR) return
+        selectNearestSlotFromGeofenceIntent(intent)
         val tr = event?.geofenceTransition ?: Geofence.GEOFENCE_TRANSITION_ENTER
         val trigLoc = event?.triggeringLocation
         if (trigLoc != null) {
@@ -4407,24 +4644,56 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             if (userActivityState == STATE_MOVING) applyApproachLocationRequest(2)
             return
         }
-        val wasAlreadyPending = prefs.getBoolean("prompt_release", false)
-        promptShownForCurrentSession = true
-        canSpatialRearmOnExit = true
-        pendingGraceInitialInsideCheck = false
-        outsideRearmStreak = 0
-        lastReleasePromptIsHomeExit = false
-        if (wasAlreadyPending) {
-            prefs.edit().putBoolean("prompt_release", false).apply()
-            persistAndBroadcastState(forceNotification = false)
+        if (fastPromptSyncInFlight) return
+
+        fun deliverGeofencePromptNow() {
+            if (isOnFixedWifi() || isLeavingSoonActive || isScheduledWindowPinActive || userActivityState == STATE_IN_CAR || (isCarBtConnected && !btDeniedUntilDisconnect) || (isDeviceCharging && !chargingIgnoredUntilUnplug) || ScheduledReleaseEngine.hasImminentOrActiveOccurrence(this, prefs)) return
+            val resolvedSlot = getEffectiveActiveSlot()
+            activeTargetVehicleSlot = resolvedSlot
+            recomputeDistanceToSlotIfPossible(resolvedSlot)
+            val wasAlreadyPending = prefs.getBoolean("prompt_release", false)
+            promptShownForCurrentSession = true
+            canSpatialRearmOnExit = true
+            pendingGraceInitialInsideCheck = false
+            outsideRearmStreak = 0
+            lastReleasePromptIsHomeExit = false
+            if (wasAlreadyPending) {
+                prefs.edit().putBoolean("prompt_release", false).apply()
+                persistAndBroadcastState(forceNotification = false)
+            }
+            prefs.edit().putBoolean("prompt_release", true).apply()
+            cancelPromptNotification()
+            showReleasePromptNotification(isHomeExit = false)
+            persistAndBroadcastState(forceNotification = true)
         }
-        prefs.edit().putBoolean("prompt_release", true).apply()
-        cancelPromptNotification()
-        showReleasePromptNotification(isHomeExit = false)
-        persistAndBroadcastState(forceNotification = true)
+
+        val uLoc = lastKnownUserLocation
+        val needFastP2Sync = uLoc != null && (
+            !hasSyncedWithLocationOnce ||
+            (hasSecondaryCarConfigured() && (getParkedLatLonForSlot(2) == null || (System.currentTimeMillis() - lastRemoteSpotSyncMs) > 20_000L))
+        )
+        if (!needFastP2Sync) {
+            deliverGeofencePromptNow()
+            return
+        }
+        fastPromptSyncInFlight = true
+        promptShownForCurrentSession = true
+        Thread {
+            try {
+                refreshRemoteSpotsBlockingForPrompt(uLoc!!)
+            } finally {
+                handler.post {
+                    fastPromptSyncInFlight = false
+                    syncNativeGeofenceWithActiveParking()
+                    deliverGeofencePromptNow()
+                }
+            }
+        }.start()
     }
 
     private fun handleBetaAutoConfirmRelease() {
         if (isScheduledWindowPinActive || ScheduledReleaseEngine.hasImminentOrActiveOccurrence(this, prefs)) return
+        lastLocalConfirmReleaseMs = System.currentTimeMillis()
         prefs.edit().putBoolean("prompt_release", false).apply()
         cancelPromptNotification()
         cancelGracePeriodRearm()
@@ -4465,9 +4734,11 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun handleUserConfirmRelease(selectedSlot: Int = 1) {
-        val effSlot = if (selectedSlot == 2 && getParkedLatLonForSlot(2) != null) 2 else 1
+        lastLocalConfirmReleaseMs = System.currentTimeMillis()
+        val effSlot = if ((selectedSlot == 2 || getParkedLatLonForSlot(1) == null) && getParkedLatLonForSlot(2) != null) 2 else 1
         activeTargetVehicleSlot = effSlot
         declaredLeavingSlot = effSlot
+        recomputeDistanceToSlotIfPossible(effSlot)
         isScheduledLeavingSoon = false
         clearScheduledStageOneState()
         schedRollbackWatchdogRunnable?.let { handler.removeCallbacks(it) }
@@ -4911,21 +5182,35 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         val userId = resolveActiveUserId()
         if (userId.isBlank()) return
         val uLoc = lastKnownUserLocation
-        if (uLoc != null && uLoc.accuracy <= 200f) persistUserLocationForPrivacyIfNeeded(uLoc.latitude, uLoc.longitude)
+        if (uLoc != null && uLoc.accuracy <= 250f) {
+            persistUserLocationForPrivacyIfNeeded(uLoc.latitude, uLoc.longitude)
+        } else if (prefs.getString("last_user_lat", null) == null) {
+            try {
+                fusedLocationClient.lastLocation.addOnSuccessListener { cLoc ->
+                    if (cLoc != null && cLoc.accuracy <= 350f) {
+                        persistUserLocationForPrivacyIfNeeded(cLoc.latitude, cLoc.longitude)
+                        if (!hasSyncedWithLocationOnce) syncRemoteActiveParkingIfNeeded(force = true)
+                    }
+                }
+            } catch (_: Exception) {}
+        }
         val qLat = uLoc?.latitude ?: prefs.getString("last_user_lat", null)?.toDoubleOrNull()
         val qLon = uLoc?.longitude ?: prefs.getString("last_user_lon", null)?.toDoubleOrNull()
-        val locQuery = if (qLat != null && qLon != null) "&lat=$qLat&lon=$qLon" else "" 
+        val locQuery = if (qLat != null && qLon != null) "&lat=$qLat&lon=$qLon" else ""
         Thread {
             try {
+                flushPendingParkUploadsBlocking()
                 val conn = (URL("https://parknow-api.onrender.com/api/parking/my-spot?userId=$userId$locQuery").openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"; connectTimeout = 8000; readTimeout = 8000
+                    requestMethod = "GET"; connectTimeout = 9000; readTimeout = 9000
                 }
                 if (conn.responseCode == 200) {
+                    if (locQuery.isNotEmpty()) hasSyncedWithLocationOnce = true
                     val root = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
                     val spot = root.optJSONObject("spotP1") ?: root.optJSONObject("spot")
                     val status = spot?.optString("status", "") ?: ""
                     val lat = when { spot == null -> Double.NaN; !spot.isNull("lat") -> spot.optDouble("lat", Double.NaN); else -> spot.optDouble("latitude", Double.NaN) }
                     val lon = when { spot == null -> Double.NaN; !spot.isNull("lon") -> spot.optDouble("lon", Double.NaN); else -> spot.optDouble("longitude", Double.NaN) }
+                    val remoteUpdatedMsP1 = parseIsoUtcMs(spot?.optString("updated_at", null))
 
                     val spotP2 = root.optJSONObject("spotP2")
                     val statusP2 = spotP2?.optString("status", "") ?: ""
@@ -4940,6 +5225,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
                     handler.post {
                         var stateChanged = false
+                        val nowPost = System.currentTimeMillis()
+                        val confirmGraceElapsed = (nowPost - lastLocalConfirmReleaseMs) > 12_000L
                         val metaEd = prefs.edit()
                         if (!p2LocReqOnly) metaEd.putBoolean("p2_hidden_by_privacy", p2Hidden)
                         val hasSec = secondaryVeh != null && secondaryVeh.optString("status", "") == "ACTIVE"
@@ -4948,37 +5235,50 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                             val p1Lbl = listOf(primaryVeh.optString("brand", "").trim(), primaryVeh.optString("model", "").trim()).filter { it.isNotEmpty() }.joinToString(" ").ifEmpty { "Auto P1" }
                             metaEd.putString("car_p1_label", p1Lbl)
                             val srvBt1 = primaryVeh.optString("btMac", "").trim().uppercase()
-                            if (srvBt1.isNotEmpty() && prefs.getString("car_bt_mac_p1", null).isNullOrBlank()) {
+                            if (srvBt1.isNotEmpty()) {
                                 metaEd.putString("car_bt_mac_p1", srvBt1)
+                                if (prefs.getString("car_bt_mac", null).isNullOrBlank()) {
+                                    metaEd.putString("car_bt_mac", srvBt1)
+                                }
                             }
                         }
                         if (secondaryVeh != null) {
                             val p2Lbl = listOf(secondaryVeh.optString("brand", "").trim(), secondaryVeh.optString("model", "").trim()).filter { it.isNotEmpty() }.joinToString(" ").ifEmpty { "Auto P2" }
                             metaEd.putString("car_p2_label", p2Lbl)
                             val srvBt2 = secondaryVeh.optString("btMac", "").trim().uppercase()
-                            if (srvBt2.isNotEmpty() && prefs.getString("car_bt_mac_p2", null).isNullOrBlank()) {
+                            if (srvBt2.isNotEmpty()) {
                                 metaEd.putString("car_bt_mac_p2", srvBt2)
                             }
                         }
                         metaEd.apply()
 
-                        // Sync P2 rispettando la privacy macro-geofence lato server
+                        // Sync P2 rispettando privacy macro-geofence e coda upload pendente
                         val prevP2 = getParkedLatLonForSlot(2)
-                        val recentlyRelP2 = (System.currentTimeMillis() - lastLocalReleaseP2Ms) < 45_000L
-                        val recentlyParkP2 = (System.currentTimeMillis() - lastLocalParkP2Ms) < 45_000L
-                        if (!p2Hidden && spotP2 != null && (statusP2 == "OCCUPIED" || statusP2 == "LEAVING_SOON") && !latP2.isNaN() && !lonP2.isNaN() && !recentlyRelP2) {
-                            val ch2 = prevP2 == null || abs(prevP2.first - latP2) > 0.00015 || abs(prevP2.second - lonP2) > 0.00015
-                            if (ch2 || prefs.getBoolean("p2_leaving_soon", false) != (statusP2 == "LEAVING_SOON")) {
+                        val recentlyRelP2 = (nowPost - lastLocalReleaseP2Ms) < 45_000L
+                        val recentlyParkP2 = (nowPost - lastLocalParkP2Ms) < 25_000L
+                        val hasPendingS2 = !prefs.getString("pending_park_body_s2", null).isNullOrBlank()
+                        if (!p2Hidden && spotP2 != null && (statusP2 == "OCCUPIED" || statusP2 == "LEAVING_SOON") && !latP2.isNaN() && !lonP2.isNaN() && !recentlyRelP2 && !hasPendingS2) {
+                            val ch2 = prevP2 == null || abs(prevP2.first - latP2) > 0.000025 || abs(prevP2.second - lonP2) > 0.000025
+                            val p2NowLeaving = (statusP2 == "LEAVING_SOON")
+                            if (ch2 || prefs.getBoolean("p2_leaving_soon", false) != p2NowLeaving) {
                                 prefs.edit()
                                     .putString("parked_lat_p2", latP2.toString())
                                     .putString("parked_lon_p2", lonP2.toString())
                                     .putString("parked_source_p2", "remote")
-                                    .putBoolean("p2_leaving_soon", statusP2 == "LEAVING_SOON")
+                                    .putBoolean("p2_leaving_soon", p2NowLeaving)
                                     .apply()
                                 stateChanged = true
                             }
-                        } else if (!p2LocReqOnly && (p2Hidden || spotP2 == null || statusP2 == "FREE") && !recentlyParkP2) {
-                            if (prevP2 != null) {
+                            if (!p2NowLeaving && isLeavingSoonActive && declaredLeavingSlot == 2 && confirmGraceElapsed) {
+                                isLeavingSoonActive = false
+                                isBetaAutoLeavingSoon = false
+                                declaredLeavingSlot = 0
+                                activeTargetVehicleSlot = 1
+                                lastSentEtaMinutes = -1
+                                stateChanged = true
+                            }
+                        } else if (!p2LocReqOnly && (p2Hidden || spotP2 == null || statusP2 == "FREE") && !recentlyParkP2 && !hasPendingS2) {
+                            if (prevP2 != null || prefs.getBoolean("p2_leaving_soon", false)) {
                                 prefs.edit()
                                     .remove("parked_lat_p2")
                                     .remove("parked_lon_p2")
@@ -4987,16 +5287,29 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                                     .apply()
                                 stateChanged = true
                             }
+                            if (isLeavingSoonActive && declaredLeavingSlot == 2 && confirmGraceElapsed) {
+                                isLeavingSoonActive = false
+                                isBetaAutoLeavingSoon = false
+                                declaredLeavingSlot = 0
+                                activeTargetVehicleSlot = 1
+                                lastSentEtaMinutes = -1
+                                stateChanged = true
+                            }
                         }
 
-                        // Sync P1 (incluso spostamento/rilascio cross-famiglia da P2)
+                        // Sync P1 (incluso spostamento cross-famiglia da P2 e reset scadenza LEAVING_SOON -> OCCUPIED)
                         val src = prefs.getString("parked_source", "") ?: ""
                         val prev = getParkedLatLonForSlot(1)
-                        val recentlyReleased = (System.currentTimeMillis() - lastLocalReleaseMs) < 45_000L
-                        val recentlyParkedP1 = (System.currentTimeMillis() - lastLocalParkP1Ms) < 60_000L
+                        val localEpochP1 = prefs.getLong("parked_local_epoch_ms", 0L)
+                        val hasPendingS1 = !prefs.getString("pending_park_body_s1", null).isNullOrBlank()
+                        val recentlyReleased = (nowPost - lastLocalReleaseMs) < 45_000L
+                        val recentlyParkedP1 = (nowPost - lastLocalParkP1Ms) < 20_000L
                         val busyInCar = (userActivityState == STATE_IN_CAR) || parkingCaptureGpsActive || activeCaptureChannel.isNotEmpty()
-                        val allowRemoteOverwrite = !recentlyReleased && !recentlyParkedP1 && !busyInCar &&
-                            ((prev == null) || (src == "remote") || (isAutoShareEnabled() && src != "sim"))
+                        val remoteIsNewer = remoteUpdatedMsP1 > 0L && (localEpochP1 == 0L || remoteUpdatedMsP1 > (localEpochP1 + 5_000L))
+                        val simProtected = (src == "sim") && !remoteIsNewer && (nowPost - lastLocalParkP1Ms) < 15 * 60_000L
+                        val allowRemoteOverwrite = !recentlyReleased && !recentlyParkedP1 && !busyInCar && !hasPendingS1 && !simProtected &&
+                            ((prev == null) || (src == "remote") || remoteIsNewer || isAutoShareEnabled())
+
                         if (spot != null && (status == "OCCUPIED" || status == "LEAVING_SOON") && !lat.isNaN() && !lon.isNaN()) {
                             if (status == "LEAVING_SOON" && !recentlyReleased && getParkedLatLonForSlot(1) != null && !isLeavingSoonActive) {
                                 isLeavingSoonActive = true
@@ -5004,12 +5317,36 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                                 activeTargetVehicleSlot = 1
                                 promptShownForCurrentSession = true
                                 homeExitPromptShownForSession = true
+                                stateChanged = true
+                            } else if (status == "OCCUPIED" && isLeavingSoonActive && declaredLeavingSlot != 2 && confirmGraceElapsed) {
+                                isLeavingSoonActive = false
+                                isBetaAutoLeavingSoon = false
+                                isScheduledLeavingSoon = false
+                                clearScheduledStageOneState()
+                                declaredLeavingSlot = 0
+                                activeTargetVehicleSlot = 1
+                                lastSentEtaMinutes = -1
+                                prefs.edit()
+                                    .putBoolean("prompt_release", false)
+                                    .remove(ScheduledReleaseEngine.ACTIVE_REL_ID_KEY)
+                                    .remove(ScheduledReleaseEngine.ACTIVE_RULE_TYPE_KEY)
+                                    .remove(ScheduledReleaseEngine.ACTIVE_OCC_KEY)
+                                    .apply()
+                                armedForDeparturePrompt = true
+                                scheduleGracePeriodRearm(initiallyInsideGeofence = true)
+                                stateChanged = true
                             }
+
                             if (allowRemoteOverwrite) {
-                                val ch = prev == null || abs(prev.first - lat) > 0.00015 || abs(prev.second - lon) > 0.00015
+                                val ch = prev == null || abs(prev.first - lat) > 0.000025 || abs(prev.second - lon) > 0.000025
                                 if (ch) {
-                                    prefs.edit().putString("parked_lat", lat.toString()).putString("parked_lon", lon.toString())
-                                        .putString("parked_source", "remote").putBoolean("prompt_release", false).apply()
+                                    val edP1 = prefs.edit()
+                                        .putString("parked_lat", lat.toString())
+                                        .putString("parked_lon", lon.toString())
+                                        .putString("parked_source", "remote")
+                                        .putBoolean("prompt_release", false)
+                                    if (remoteUpdatedMsP1 > 0L) edP1.putLong("parked_local_epoch_ms", remoteUpdatedMsP1)
+                                    edP1.apply()
                                     passedThroughStall = false
                                     if (status == "LEAVING_SOON") {
                                         isLeavingSoonActive = true
@@ -5018,7 +5355,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                                         promptShownForCurrentSession = true
                                         homeExitPromptShownForSession = true
                                         armedForDeparturePrompt = false
-                                    } else {
+                                    } else if (declaredLeavingSlot != 2) {
                                         isLeavingSoonActive = false
                                         armedForDeparturePrompt = true
                                         resetHomeExitSessionFlags()
@@ -5030,15 +5367,15 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                                     stateChanged = true
                                 }
                             }
-                        } else if ((spot == null || status == "FREE") && prev != null && !recentlyReleased && !recentlyParkedP1 && !busyInCar &&
-                            (src == "remote" || (isAutoShareEnabled() && src != "sim"))) {
+                        } else if ((spot == null || status == "FREE") && prev != null && !recentlyReleased && !recentlyParkedP1 && !busyInCar && !hasPendingS1 && !simProtected &&
+                            (src == "remote" || isAutoShareEnabled())) {
                             resetSessionFlagsAndClearParking(slotToClear = 1)
                             if (!hasActiveParking()) { lastDistanceFromCarMeters = null; stopGeofenceApproachMonitor() }
                             syncNativeGeofenceWithActiveParking()
                             stateChanged = true
                         }
+                        syncNativeGeofenceWithActiveParking()
                         if (stateChanged) {
-                            syncNativeGeofenceWithActiveParking()
                             persistAndBroadcastState(forceNotification = false)
                         }
                     }
@@ -5049,40 +5386,62 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun syncNativeGeofenceWithActiveParking() {
-        val coords = getParkedLatLon()
-        if (coords == null) {
-            promptShownForCurrentSession = false; lastGeofenceCoords = null; lastGeofenceRadiusMeters = -1f
-            try { geofencingClient.removeGeofences(listOf(GEOFENCE_REQ_ID)) } catch (_: Exception) {}
+        val leavingLocked = isLeavingSoonActive && (declaredLeavingSlot == 1 || declaredLeavingSlot == 2)
+        val c1 = if (leavingLocked && declaredLeavingSlot == 2) null else getParkedLatLonForSlot(1)
+        val rawC2 = if (!prefs.getBoolean("p2_hidden_by_privacy", false) || (leavingLocked && declaredLeavingSlot == 2)) {
+            getParkedLatLonForSlot(2)
+        } else null
+        val c2 = when {
+            leavingLocked && declaredLeavingSlot == 1 -> null
+            rawC2 != null && c1 != null && distanceMetersBetween(c1.first, c1.second, rawC2.first, rawC2.second) <= 15f -> null
+            else -> rawC2
+        }
+        if (c1 == null && c2 == null) {
+            promptShownForCurrentSession = false
+            lastGeofenceCoords = null
+            lastGeofenceCoordsP2 = null
+            lastGeofenceRadiusMeters = -1f
+            try { geofencingClient.removeGeofences(listOf(GEOFENCE_REQ_ID, GEOFENCE_REQ_ID_P2)) } catch (_: Exception) {}
             return
         }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return
         val r = getGeofenceRadiusMeters()
-        if (lastGeofenceCoords == coords && lastGeofenceRadiusMeters == r) return
-        val extraP2 = if (!isLeavingSoonActive && declaredLeavingSlot == 0 && !prefs.getBoolean("p2_hidden_by_privacy", false)) {
-            val c1 = getParkedLatLonForSlot(1); val c2 = getParkedLatLonForSlot(2)
-            if (c1 != null && c2 != null && coords == c1 && distanceMetersBetween(c1.first, c1.second, c2.first, c2.second) > 25f) c2 else null
-        } else null
+        if (lastGeofenceCoords == c1 && lastGeofenceCoordsP2 == c2 && lastGeofenceRadiusMeters == r) return
         try { geofencingClient.removeGeofences(listOf(GEOFENCE_REQ_ID, GEOFENCE_REQ_ID_P2)) } catch (_: Exception) {}
-        val geo = Geofence.Builder().setRequestId(GEOFENCE_REQ_ID).setCircularRegion(coords.first, coords.second, r)
-            .setExpirationDuration(Geofence.NEVER_EXPIRE).setNotificationResponsiveness(1_000).setLoiteringDelay(3_000)
-            .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_ENTER or Geofence.GEOFENCE_TRANSITION_DWELL or Geofence.GEOFENCE_TRANSITION_EXIT).build()
-        val req = GeofencingRequest.Builder()
+        val reqBuilder = GeofencingRequest.Builder()
             .setInitialTrigger(GeofencingRequest.INITIAL_TRIGGER_ENTER or GeofencingRequest.INITIAL_TRIGGER_DWELL)
-            .addGeofence(geo)
-            .apply {
-                if (extraP2 != null) {
-                    addGeofence(Geofence.Builder().setRequestId(GEOFENCE_REQ_ID_P2).setCircularRegion(extraP2.first, extraP2.second, r)
-                        .setExpirationDuration(Geofence.NEVER_EXPIRE).setNotificationResponsiveness(1_000).setLoiteringDelay(3_000)
-                        .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_ENTER or Geofence.GEOFENCE_TRANSITION_DWELL or Geofence.GEOFENCE_TRANSITION_EXIT).build())
-                }
-            }.build()
+        if (c1 != null) {
+            reqBuilder.addGeofence(
+                Geofence.Builder().setRequestId(GEOFENCE_REQ_ID).setCircularRegion(c1.first, c1.second, r)
+                    .setExpirationDuration(Geofence.NEVER_EXPIRE).setNotificationResponsiveness(1_000).setLoiteringDelay(3_000)
+                    .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_ENTER or Geofence.GEOFENCE_TRANSITION_DWELL or Geofence.GEOFENCE_TRANSITION_EXIT).build()
+            )
+        }
+        if (c2 != null) {
+            reqBuilder.addGeofence(
+                Geofence.Builder().setRequestId(GEOFENCE_REQ_ID_P2).setCircularRegion(c2.first, c2.second, r)
+                    .setExpirationDuration(Geofence.NEVER_EXPIRE).setNotificationResponsiveness(1_000).setLoiteringDelay(3_000)
+                    .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_ENTER or Geofence.GEOFENCE_TRANSITION_DWELL or Geofence.GEOFENCE_TRANSITION_EXIT).build()
+            )
+        }
         val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE else PendingIntent.FLAG_UPDATE_CURRENT
         val pi = PendingIntent.getBroadcast(this, 7701, Intent(this, GeofenceBroadcastReceiver::class.java), flags)
         try {
-            geofencingClient.addGeofences(req, pi)
-                .addOnSuccessListener { lastGeofenceCoords = coords; lastGeofenceRadiusMeters = r }
-                .addOnFailureListener { lastGeofenceCoords = null; lastGeofenceRadiusMeters = -1f }
-        } catch (_: Exception) { lastGeofenceCoords = null }
+            geofencingClient.addGeofences(reqBuilder.build(), pi)
+                .addOnSuccessListener {
+                    lastGeofenceCoords = c1
+                    lastGeofenceCoordsP2 = c2
+                    lastGeofenceRadiusMeters = r
+                }
+                .addOnFailureListener {
+                    lastGeofenceCoords = null
+                    lastGeofenceCoordsP2 = null
+                    lastGeofenceRadiusMeters = -1f
+                }
+        } catch (_: Exception) {
+            lastGeofenceCoords = null
+            lastGeofenceCoordsP2 = null
+        }
     }
 
     private fun resolveActiveUserId(): String {
@@ -5573,7 +5932,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         val p1Eligible = isSlotEligibleInMacroGeofence(1)
         val p2Eligible = isSlotEligibleInMacroGeofence(2)
         val bothCarsEligible = p1Eligible && p2Eligible
-        val onlyP2Eligible = !p1Eligible && p2Eligible
+        val nearP2Geofence = !isHomeExit && activeTargetVehicleSlot == 2 && getParkedLatLonForSlot(2) != null && !prefs.getBoolean("p2_hidden_by_privacy", false)
+        val onlyP2Target = !bothCarsEligible && (p2Eligible || nearP2Geofence || (getParkedLatLonForSlot(1) == null && getParkedLatLonForSlot(2) != null))
         val p1Label = (prefs.getString("car_p1_label", "Auto P1") ?: "Auto P1").ifBlank { "Auto P1" }
         val p2Label = (prefs.getString("car_p2_label", "Auto P2") ?: "Auto P2").ifBlank { "Auto P2" }
 
@@ -5587,13 +5947,15 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         val baseTitle = getNotifText(nKey, "title", defTitle)
         val baseBody = getNotifText(nKey, "body", defBody)
         val title = when {
-            bothCarsEligible -> "$baseTitle (P1: $p1Label)"
-            onlyP2Eligible -> "$baseTitle (P2: $p2Label)"
+            bothCarsEligible && nearP2Geofence -> "$baseTitle (vicino a P2: $p2Label)"
+            bothCarsEligible -> "$baseTitle (P1 o P2)"
+            onlyP2Target -> "$baseTitle (P2: $p2Label)"
             else -> baseTitle
         }
         val body = when {
-            bothCarsEligible -> "$baseBody Predefinita: $p1Label (P1). Premi 'Usa P2' per $p2Label."
-            onlyP2Eligible -> "$baseBody Auto rilevata in zona: $p2Label (P2)."
+            bothCarsEligible && nearP2Geofence -> "Sei vicino a $p2Label (P2), con $p1Label (P1) attiva in zona. Scegli 'Libera P2' o 'Libera P1'."
+            bothCarsEligible -> "$baseBody Auto in zona: P1 ($p1Label) e P2 ($p2Label). Scegli 'Libera P1' o 'Libera P2'."
+            onlyP2Target -> "$baseBody Auto rilevata in zona: $p2Label (P2)."
             else -> baseBody
         }
 
@@ -5612,14 +5974,21 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             .setDeleteIntent(dismissPi)
 
         if (bothCarsEligible) {
-            builder
-                .addAction(android.R.drawable.ic_menu_send, "Sì, P1", confirmPi)
-                .addAction(android.R.drawable.ic_menu_directions, "Usa P2", confirmP2Pi)
-                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "No", denyPi)
-        } else if (onlyP2Eligible) {
+            if (nearP2Geofence) {
+                builder
+                    .addAction(android.R.drawable.ic_menu_directions, "Libera P2", confirmP2Pi)
+                    .addAction(android.R.drawable.ic_menu_send, "Libera P1", confirmPi)
+                    .addAction(android.R.drawable.ic_menu_close_clear_cancel, "No", denyPi)
+            } else {
+                builder
+                    .addAction(android.R.drawable.ic_menu_send, "Libera P1", confirmPi)
+                    .addAction(android.R.drawable.ic_menu_directions, "Libera P2", confirmP2Pi)
+                    .addAction(android.R.drawable.ic_menu_close_clear_cancel, "No", denyPi)
+            }
+        } else if (onlyP2Target) {
             activeTargetVehicleSlot = 2
             builder
-                .addAction(android.R.drawable.ic_menu_send, "Conferma P2", confirmP2Pi)
+                .addAction(android.R.drawable.ic_menu_directions, "Libera P2", confirmP2Pi)
                 .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Rifiuta / Non parto", denyPi)
         } else {
             builder

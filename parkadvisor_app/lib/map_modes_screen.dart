@@ -844,6 +844,8 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
   bool _p2LeavingSoon = false;
   int? _p2EtaMin;
   StreamSubscription<Position>? _findCarPosSub;
+  Timer? _remotePollTimer;
+  bool _initialRemoteCentered = false;
 
   LatLng? get _activeSlotCarPos {
     if (_selectedSlot == 2 && _hasSecondaryCar) return _carPosP2;
@@ -866,12 +868,19 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
     _p2PrivacyHidden = widget.sensorEngine.p2HiddenByPrivacy;
     _p1Label = widget.sensorEngine.primaryCarLabel;
     _p2Label = widget.sensorEngine.secondaryCarLabel;
-    _selectedSlot = widget.sensorEngine.activeCarSlot;
+    _selectedSlot = (widget.sensorEngine.isSlotLeavingSoon(2) && !widget.sensorEngine.isSlotLeavingSoon(1))
+        ? 2
+        : widget.sensorEngine.activeCarSlot;
     _syncActiveCarPos();
     final uLat = widget.sensorEngine.currentUserLat;
     final uLon = widget.sensorEngine.currentUserLon;
     if (uLat != null && uLon != null) _userPos = LatLng(uLat, uLon);
     widget.sensorEngine.addListener(_onEngineUpdate);
+    widget.sensorEngine.requestImmediateRemoteSpotSync();
+    _fetchMultiSpots(showSpinner: false);
+    _remotePollTimer = Timer.periodic(const Duration(seconds: 10), (_) {
+      if (mounted) _fetchMultiSpots(showSpinner: false);
+    });
     _initPositions();
   }
 
@@ -933,17 +942,35 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
             }
           }
 
+          final LatLng? prevActivePos = _carPos;
+          final bool keepPendingLocalP1 = widget.sensorEngine.hasRecentPendingLocalPark &&
+              widget.sensorEngine.parkedLat != null &&
+              widget.sensorEngine.parkedLon != null;
+          final bool nextPrivacyHidden = priv != null && priv['reason'] == 'OUTSIDE_MACRO';
+          final bool nextHasSec = sec != null && (sec['status'] == 'ACTIVE' || sec['status'] == 'SUSPENDED');
+
+          if (!nextP1Leaving && widget.sensorEngine.isSlotLeavingSoon(1) && widget.sensorEngine.canResetExpiredLeavingSoon) {
+            widget.sensorEngine.resetExpiredReleaseConfirmation();
+          } else if (!nextP2Leaving && widget.sensorEngine.isSlotLeavingSoon(2) && widget.sensorEngine.canResetExpiredLeavingSoon) {
+            widget.sensorEngine.resetExpiredReleaseConfirmation();
+          }
+
           setState(() {
-            if (nextP1 != null) _carPosP1 = nextP1;
-            else if (decoded.containsKey('spotP1')) _carPosP1 = null;
+            if (keepPendingLocalP1) {
+              _carPosP1 = LatLng(widget.sensorEngine.parkedLat!, widget.sensorEngine.parkedLon!);
+            } else if (nextP1 != null) {
+              _carPosP1 = nextP1;
+            } else if (decoded.containsKey('spotP1') && widget.sensorEngine.autoShareEnabled) {
+              _carPosP1 = null;
+            }
             _p1LeavingSoon = nextP1Leaving;
             _p1EtaMin = nextP1Eta;
 
-            _hasSecondaryCar = sec != null && (sec['status'] == 'ACTIVE' || sec['status'] == 'SUSPENDED');
+            _hasSecondaryCar = nextHasSec;
             _carPosP2 = nextP2;
             _p2LeavingSoon = nextP2Leaving;
             _p2EtaMin = nextP2Eta;
-            _p2PrivacyHidden = priv != null && priv['reason'] == 'OUTSIDE_MACRO';
+            _p2PrivacyHidden = nextPrivacyHidden;
 
             if (pri != null) {
               final b = (pri['brand'] ?? '').toString().trim();
@@ -960,9 +987,46 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
             if (!_hasSecondaryCar && _selectedSlot == 2) {
               _selectedSlot = 1;
               widget.sensorEngine.selectActiveCarSlot(1);
+            } else if (_hasSecondaryCar && nextP2Leaving && !nextP1Leaving && !_initialRemoteCentered) {
+              _selectedSlot = 2;
+              widget.sensorEngine.selectActiveCarSlot(2);
             }
             _syncActiveCarPos();
           });
+
+          widget.sensorEngine.applyAuthoritativeRemoteSpots(
+            hasSpotP1Key: decoded.containsKey('spotP1'),
+            p1Lat: _carPosP1?.latitude,
+            p1Lon: _carPosP1?.longitude,
+            p1Leaving: nextP1Leaving,
+            p2Lat: nextP2?.latitude,
+            p2Lon: nextP2?.longitude,
+            p2Leaving: nextP2Leaving,
+            p2PrivacyHidden: nextPrivacyHidden,
+            secondaryConfigured: sec != null && sec['status'] == 'ACTIVE',
+            p1Label: _p1Label,
+            p2Label: _p2Label,
+          );
+
+          final LatLng? updatedActivePos = _carPos;
+          if (updatedActivePos != null) {
+            final bool movedSignificantly = prevActivePos == null ||
+                Geolocator.distanceBetween(
+                      prevActivePos.latitude,
+                      prevActivePos.longitude,
+                      updatedActivePos.latitude,
+                      updatedActivePos.longitude,
+                    ) > 5.0;
+            if (!_initialRemoteCentered || movedSignificantly) {
+              _initialRemoteCentered = true;
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (!mounted || _carPos == null) return;
+                try {
+                  _mapController.move(_carPos!, 17.5);
+                } catch (_) {}
+              });
+            }
+          }
         }
       }
     } catch (_) {}
@@ -1308,6 +1372,7 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
 
   @override
   void dispose() {
+    _remotePollTimer?.cancel();
     _findCarPosSub?.cancel();
     widget.sensorEngine.removeListener(_onEngineUpdate);
     super.dispose();
