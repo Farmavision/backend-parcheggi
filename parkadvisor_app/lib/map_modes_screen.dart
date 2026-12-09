@@ -1313,6 +1313,16 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
             : null;
         await widget.sensorEngine.cancelManualReleaseLocal();
         if (!mounted) return;
+        setState(() {
+          if (_selectedSlot == 2) {
+            _p2LeavingSoon = false;
+            _p2EtaMin = null;
+          } else {
+            _p1LeavingSoon = false;
+            _p1EtaMin = null;
+          }
+        });
+        _fetchMultiSpots(showSpinner: false);
         ScaffoldMessenger.of(context).hideCurrentSnackBar();
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(

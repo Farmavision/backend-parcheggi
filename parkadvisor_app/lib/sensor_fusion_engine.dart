@@ -52,6 +52,13 @@ class SensorFusionEngine extends ChangeNotifier {
   bool autoShareEnabled = true;
   String? targetCarBluetoothMac;
   String? targetCarBluetoothName;
+  String? secondaryCarBluetoothMac;
+
+  String get _allMonitoredCarBtMacs => [targetCarBluetoothMac, secondaryCarBluetoothMac]
+      .whereType<String>()
+      .map((s) => s.trim())
+      .where((s) => s.isNotEmpty)
+      .join(',');
   String? homeWifiSsid;
   String? workWifiSsid;
   String? currentConnectedWifiSsid;
@@ -285,6 +292,7 @@ class SensorFusionEngine extends ChangeNotifier {
     secondaryCarLabel = 'Auto 2 (P2)';
     targetCarBluetoothMac = null;
     targetCarBluetoothName = null;
+    secondaryCarBluetoothMac = null;
     homeWifiSsid = null;
     workWifiSsid = null;
     _ignoredWifis = [];
@@ -733,8 +741,10 @@ class SensorFusionEngine extends ChangeNotifier {
       primaryCarLabel = prefs.getString('car_p1_label') ?? 'Auto 1 (P1)';
       secondaryCarLabel = prefs.getString('car_p2_label') ?? 'Auto 2 (P2)';
       autoShareEnabled = prefs.getBool('auto_share_enabled') ?? true;
-      targetCarBluetoothMac = [prefs.getString('car_bt_mac'), prefs.getString('car_bt_mac_p1'), prefs.getString('car_bt_mac_p2')].whereType<String>().map((s) => s.trim()).where((s) => s.isNotEmpty).join(',');
-      if (targetCarBluetoothMac!.isEmpty) targetCarBluetoothMac = null;
+      final p1Macs = [prefs.getString('car_bt_mac'), prefs.getString('car_bt_mac_p1')].whereType<String>().map((s) => s.trim()).where((s) => s.isNotEmpty).join(',');
+      targetCarBluetoothMac = p1Macs.isEmpty ? null : p1Macs;
+      final p2Macs = (prefs.getString('car_bt_mac_p2') ?? '').trim();
+      secondaryCarBluetoothMac = p2Macs.isEmpty ? null : p2Macs;
       targetCarBluetoothName = prefs.getString('car_bt_name');
       final savedHome = prefs.getString('home_wifi_ssid');
       if (savedHome != null && savedHome.isNotEmpty) homeWifiSsid = savedHome;
@@ -788,8 +798,10 @@ class SensorFusionEngine extends ChangeNotifier {
     await prefs.reload();
     autoShareEnabled = prefs.getBool('auto_share_enabled') ?? true;
     _autoShareSkippedNotified = false;
-    final mergedBt = [prefs.getString('car_bt_mac'), prefs.getString('car_bt_mac_p1'), prefs.getString('car_bt_mac_p2')].whereType<String>().map((s) => s.trim().toUpperCase()).where((s) => s.isNotEmpty).join(',');
-    if (mergedBt.isNotEmpty) targetCarBluetoothMac = mergedBt;
+    final mergedP1Bt = [prefs.getString('car_bt_mac'), prefs.getString('car_bt_mac_p1')].whereType<String>().map((s) => s.trim().toUpperCase()).where((s) => s.isNotEmpty).join(',');
+    targetCarBluetoothMac = mergedP1Bt.isEmpty ? null : mergedP1Bt;
+    final p2Bt = (prefs.getString('car_bt_mac_p2') ?? '').trim().toUpperCase();
+    secondaryCarBluetoothMac = p2Bt.isEmpty ? null : p2Bt;
     final homeWifi = prefs.getString('home_wifi_ssid');
     if (homeWifi != null && homeWifi.isNotEmpty) homeWifiSsid = homeWifi;
     final workWifi = prefs.getString('work_wifi_ssid');
@@ -1040,7 +1052,8 @@ class SensorFusionEngine extends ChangeNotifier {
         final mac = (args['mac'] as String?)?.toUpperCase() ?? '';
         final name = (args['name'] as String?) ?? 'Dispositivo BT';
         final connected = args['connected'] == true;
-        if (targetCarBluetoothMac != null && targetCarBluetoothMac!.isNotEmpty && _csvContains(targetCarBluetoothMac, mac)) {
+        final allBt = _allMonitoredCarBtMacs;
+        if (allBt.isNotEmpty && _csvContains(allBt, mac)) {
           isCarBtConnected = connected;
           await syncFromNativeBackgroundService();
           notifyListeners();
@@ -1103,13 +1116,21 @@ class SensorFusionEngine extends ChangeNotifier {
     _btCheckTimer = Timer.periodic(const Duration(seconds: 12), (_) async {
       try {
         final connected = FlutterBluePlus.connectedDevices;
-        if (targetCarBluetoothMac != null && targetCarBluetoothMac!.isNotEmpty) {
-          final found = connected.any((d) => _csvContains(targetCarBluetoothMac, d.remoteId.str));
+        final allBt = _allMonitoredCarBtMacs;
+        if (allBt.isNotEmpty) {
+          BluetoothDevice? matchedBle;
+          for (final d in connected) {
+            if (_csvContains(allBt, d.remoteId.str)) {
+              matchedBle = d;
+              break;
+            }
+          }
+          final found = matchedBle != null;
           if (found && !_wasBleCarConnected) {
             _wasBleCarConnected = true;
             isCarBtConnected = true;
             final rawRes = await _bgServiceChannel.invokeMethod('syncConfigToNative', {
-              'carBtMac': targetCarBluetoothMac ?? '',
+              'connectedCarBtMac': matchedBle.remoteId.str.toUpperCase(),
               'triggerCarBtConnected': true,
             });
             if (rawRes is Map) {

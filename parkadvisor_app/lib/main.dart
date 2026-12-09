@@ -183,6 +183,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _checkPendingReleaseExpiration() async {
     if (!mounted || !_sensorEngine.isManualReleaseConfirmed || _sensorEngine.isScheduledWindowPinActive) return;
+    if (!_sensorEngine.canResetExpiredLeavingSoon) return;
     try {
       final relSlot = _sensorEngine.manualReleaseSlot;
       final uLat = _sensorEngine.currentUserLat;
