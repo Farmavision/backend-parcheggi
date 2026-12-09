@@ -1118,19 +1118,20 @@ class SensorFusionEngine extends ChangeNotifier {
         final connected = FlutterBluePlus.connectedDevices;
         final allBt = _allMonitoredCarBtMacs;
         if (allBt.isNotEmpty) {
-          BluetoothDevice? matchedBle;
+          String? matchedBleMac;
           for (final d in connected) {
-            if (_csvContains(allBt, d.remoteId.str)) {
-              matchedBle = d;
+            final dMac = d.remoteId.str;
+            if (_csvContains(allBt, dMac)) {
+              matchedBleMac = dMac.toUpperCase();
               break;
             }
           }
-          final found = matchedBle != null;
-          if (found && !_wasBleCarConnected) {
+          final found = matchedBleMac != null;
+          if (matchedBleMac != null && !_wasBleCarConnected) {
             _wasBleCarConnected = true;
             isCarBtConnected = true;
             final rawRes = await _bgServiceChannel.invokeMethod('syncConfigToNative', {
-              'connectedCarBtMac': matchedBle.remoteId.str.toUpperCase(),
+              'connectedCarBtMac': matchedBleMac,
               'triggerCarBtConnected': true,
             });
             if (rawRes is Map) {
