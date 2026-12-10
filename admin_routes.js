@@ -1072,6 +1072,7 @@ async function deleteUserPrompt(uid){
                 latestVals[f[0]] = clampVal(src[f[0]], f[2], f[3], f[4]);
               }
             });
+            ensureMultiCarAdminCard();
             applyValuesToDom();
           }).catch(function(){});
         }
@@ -1082,9 +1083,10 @@ async function deleteUserPrompt(uid){
 
   function ensureMultiCarAdminCard() {
     if (document.getElementById('parknow-multicar-admin-card')) return;
-    var schedCard = document.querySelector('[id*="sched"], [class*="card"], form, main, body');
-    var container = (schedCard && schedCard.parentElement && schedCard.tagName !== 'BODY') ? schedCard.parentElement : document.body;
-    if (!container) return;
+    var anchor = document.getElementById('gps-departure-params-panel')
+      || document.getElementById('live-notifications-panel')
+      || document.querySelector('button[onclick*="saveAll"]');
+    if (!anchor || !anchor.parentElement) return;
 
     var card = document.createElement('div');
     card.id = 'parknow-multicar-admin-card';
@@ -1101,7 +1103,7 @@ async function deleteUserPrompt(uid){
       '<button type="button" id="mc_save_btn" style="background:#1e3a8a;color:#fff;border:none;border-radius:8px;padding:8px 16px;font-weight:600;cursor:pointer;">Salva Parametri 2 Auto</button>' +
       '<span id="mc_save_status" style="font-size:13px;color:#15803d;"></span></div>';
     card.innerHTML = html;
-    container.appendChild(card);
+    anchor.parentElement.insertBefore(card, anchor);
 
     fetch('/api/admin/settings').then(function(r){ return r.json(); }).then(function(d){
       MC_FIELDS.forEach(function(f){
