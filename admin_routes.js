@@ -600,7 +600,7 @@ async function deleteUserPrompt(uid){
     ACTIVE_UID='';
     document.getElementById('userDetailCard').style.display='none';
   }
-  alert('Profilo '+uid+' eliminato definitivamente!\nVeicoli/targhe liberate: '+(del.vehicles||0)+' · Condivisioni P2 rimosse: '+(del.shares||0)+' · Stalli rimossi: '+(del.spots||0)+(del.preservedFamilySpots?(' · Stalli familiari preservati: '+del.preservedFamilySpots):''));
+  alert('Profilo '+uid+' eliminato definitivamente!'+String.fromCharCode(10)+'Veicoli/targhe liberate: '+(del.vehicles||0)+' · Condivisioni P2 rimosse: '+(del.shares||0)+' · Stalli rimossi: '+(del.spots||0)+(del.preservedFamilySpots?(' · Stalli familiari preservati: '+del.preservedFamilySpots):''));
   loadUsers();
 }
 </script>
