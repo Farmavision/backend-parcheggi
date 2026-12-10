@@ -588,7 +588,7 @@ async function adjustUserCredits(){
 
 async function deleteUserPrompt(uid){
   if(!uid)return;
-  const typed=prompt(['ELIMINAZIONE DEFINITIVA PROFILO','','Stai per eliminare '+uid+', liberare le sue targhe, rimuovere eventuali condivisioni P2 e bloccare la ricreazione automatica del vecchio ID.','','Per confermare digita esattamente: '+uid].join('\n'));
+  const typed=prompt(['ELIMINAZIONE DEFINITIVA PROFILO','','Stai per eliminare '+uid+', liberare le sue targhe, rimuovere eventuali condivisioni P2 e bloccare la ricreazione automatica del vecchio ID.','','Per confermare digita esattamente: '+uid].join(String.fromCharCode(10)));
   if(typed===null)return;
   if(typed.trim()!==uid)return alert('ID non corrispondente: eliminazione annullata.');
   const r=await fetch('/api/admin/users/'+encodeURIComponent(uid),{method:'DELETE',headers:{'x-admin-pin':PIN}});
