@@ -85,6 +85,8 @@ class SensorFusionEngine extends ChangeNotifier {
   double vMinRipartenzaKmh = 10.0;
   int nMisureRipartenza = 3;
   int dMinRipartenzaM = 25;
+  int rProssimitaStalloM = 30;
+  int tImbarcoAutoSec = 180;
   // [LIVE_NOTIFICATIONS_V1]
   String departureCountdownTitle = 'Il sistema ha rilevato la ripartenza';
   String departureCountdownBody = 'Conferma automatica tra {sec}s • Premi NEGA se non sei in auto.';
@@ -514,6 +516,20 @@ class SensorFusionEngine extends ChangeNotifier {
       if (dMinRipartenzaM != newDm) {
         dMinRipartenzaM = newDm;
         SharedPreferences.getInstance().then((p) => p.setInt('d_min_ripartenza_m', newDm));
+      }
+    }
+    if (snap['rProssimitaStalloM'] != null) {
+      final newRp = (snap['rProssimitaStalloM'] as num).toInt();
+      if (rProssimitaStalloM != newRp) {
+        rProssimitaStalloM = newRp;
+        SharedPreferences.getInstance().then((p) => p.setInt('r_prossimita_stallo_m', newRp));
+      }
+    }
+    if (snap['tImbarcoAutoSec'] != null) {
+      final newTi = (snap['tImbarcoAutoSec'] as num).toInt();
+      if (tImbarcoAutoSec != newTi) {
+        tImbarcoAutoSec = newTi;
+        SharedPreferences.getInstance().then((p) => p.setInt('t_imbarco_auto_sec', newTi));
       }
     }
     if (snap['autoReleaseDelaySec'] != null) {

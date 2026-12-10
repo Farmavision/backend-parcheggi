@@ -228,7 +228,7 @@ function purgeDeletedUserRuntimeState(externalUserId, spotIds = []) {
 
 async function getSystemSettings() {
   // [K_RETRO_PARKING_V1]
-  const defaults = { reward_release: 10, fee_search: 5, penalty_false_release: 15, wifi_exit_timeout_sec: 35, gps_idle_timeout_min: 12, release_delta_minutes: 5, auto_release_delay_s: 60, t_grazia_min: 5, t_countdown_sec: 30, t_stallo_libero_sec: 60, t_stallo_forselibero_sec: 120, k_retro_proiezione_parcheggio: 1.0, v_min_ripartenza_kmh: 10.0, n_misure_ripartenza: 3, d_min_ripartenza_m: 25 }; // [GPS_SOLO_DEPARTURE_V9]
+  const defaults = { reward_release: 10, fee_search: 5, penalty_false_release: 15, wifi_exit_timeout_sec: 35, gps_idle_timeout_min: 12, release_delta_minutes: 5, auto_release_delay_s: 60, t_grazia_min: 5, t_countdown_sec: 30, t_stallo_libero_sec: 60, t_stallo_forselibero_sec: 120, k_retro_proiezione_parcheggio: 1.0, v_min_ripartenza_kmh: 10.0, n_misure_ripartenza: 3, d_min_ripartenza_m: 25, r_prossimita_stallo_m: 30, t_imbarco_auto_sec: 180 }; // [GPS_SOLO_DEPARTURE_V9]
   Object.assign(defaults, { fin_rilascio_min: 30, r_geofence_rilascioprogrammato_m: 1000, sched_pre_notify_min: 15, sched_postpone_step_min: 15, sched_max_eta_cancel_min: 20, sched_eta_alert_delta_min: 4, reward_sched_today: 5, reward_sched_recurring: 5, monthly_credits_primary_car: 0, monthly_credits_secondary_car: 10, p_errata_auto: 10 });
   if (useSupabase) {
     const { data: sRows } = await supabase.from('system_settings').select('setting_key, setting_value');
@@ -1161,6 +1161,8 @@ app.post('/api/admin/settings', async (req, res) => {
         else if (k === 'v_min_ripartenza_kmh') cleanVal = Math.round(Math.max(6, Math.min(25, rawNum)) * 10) / 10;
         else if (k === 'n_misure_ripartenza') cleanVal = Math.round(Math.max(2, Math.min(8, rawNum)));
         else if (k === 'd_min_ripartenza_m') cleanVal = Math.round(Math.max(10, Math.min(100, rawNum)));
+        else if (k === 'r_prossimita_stallo_m') cleanVal = Math.round(Math.max(10, Math.min(80, rawNum)));
+        else if (k === 't_imbarco_auto_sec') cleanVal = Math.round(Math.max(30, Math.min(600, rawNum)));
         else if (k === 'fin_rilascio_min') cleanVal = Math.round(Math.max(5, Math.min(180, rawNum)));
         else if (k === 'r_geofence_rilascioprogrammato_m') cleanVal = Math.round(Math.max(200, Math.min(3000, rawNum)));
         else if (k === 'sched_pre_notify_min' || k === 'sched_postpone_step_min' || k === 'sched_max_eta_cancel_min') cleanVal = Math.round(Math.max(5, Math.min(60, rawNum)));

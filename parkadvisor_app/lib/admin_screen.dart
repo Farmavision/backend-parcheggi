@@ -53,6 +53,8 @@ class _AdminScreenState extends State<AdminScreen> {
   final _vMinRipartenzaCtrl = TextEditingController(text: '10.0');
   final _nMisureRipartenzaCtrl = TextEditingController(text: '3');
   final _dMinRipartenzaCtrl = TextEditingController(text: '25');
+  final _rProssimitaStalloCtrl = TextEditingController(text: '30');
+  final _tImbarcoAutoSecCtrl = TextEditingController(text: '180');
   // [LIVE_NOTIFICATIONS_V1]
   final _nHomeExitTitleCtrl = TextEditingController(text: "Stai andando a prendere l'auto?");
   final _nHomeExitBodyCtrl = TextEditingController(text: "Hai appena lasciato casa o lavoro. Conferma se stai per liberare il tuo parcheggio.");
@@ -173,6 +175,12 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
           final parsedDMin = (int.tryParse((data['d_min_ripartenza_m'] ?? spLoad.getInt('d_min_ripartenza_m') ?? 25).toString()) ?? 25).clamp(10, 100);
           _dMinRipartenzaCtrl.text = parsedDMin.toString();
           spLoad.setInt('d_min_ripartenza_m', parsedDMin);
+          final parsedRPros = (int.tryParse((data['r_prossimita_stallo_m'] ?? spLoad.getInt('r_prossimita_stallo_m') ?? 30).toString()) ?? 30).clamp(10, 80);
+          _rProssimitaStalloCtrl.text = parsedRPros.toString();
+          spLoad.setInt('r_prossimita_stallo_m', parsedRPros);
+          final parsedTImb = (int.tryParse((data['t_imbarco_auto_sec'] ?? spLoad.getInt('t_imbarco_auto_sec') ?? 180).toString()) ?? 180).clamp(30, 600);
+          _tImbarcoAutoSecCtrl.text = parsedTImb.toString();
+          spLoad.setInt('t_imbarco_auto_sec', parsedTImb);
           _tStalloLiberoSecCtrl.text = (data['t_stallo_libero_sec'] ?? spLoad.getInt('t_stallo_libero_sec') ?? 60).toString();
           _tStalloForseLiberoSecCtrl.text = (data['t_stallo_forselibero_sec'] ?? spLoad.getInt('t_stallo_forselibero_sec') ?? 120).toString();
           _finRilascioMinCtrl.text = (data['fin_rilascio_min'] ?? 30).toString();
@@ -240,6 +248,8 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
       final vMinRipVal = ((double.tryParse(_vMinRipartenzaCtrl.text.trim().replaceAll(',', '.')) ?? 10.0).clamp(6.0, 25.0) * 10).round() / 10.0;
       final nMisureRipVal = (int.tryParse(_nMisureRipartenzaCtrl.text.trim()) ?? 3).clamp(2, 8);
       final dMinRipVal = (int.tryParse(_dMinRipartenzaCtrl.text.trim()) ?? 25).clamp(10, 100);
+      final rProsStalloVal = (int.tryParse(_rProssimitaStalloCtrl.text.trim()) ?? 30).clamp(10, 80);
+      final tImbarcoVal = (int.tryParse(_tImbarcoAutoSecCtrl.text.trim()) ?? 180).clamp(30, 600);
       final tStalloLiberoVal = (int.tryParse(_tStalloLiberoSecCtrl.text) ?? 60).clamp(10, 600);
       final tStalloForseLiberoVal = (int.tryParse(_tStalloForseLiberoSecCtrl.text) ?? 120).clamp(10, 900);
       await prefs.setInt('tgps_senzapasso_sec', (int.tryParse(_tGpsSenzaPassoCtrl.text) ?? 30).clamp(10, 180));
@@ -253,6 +263,8 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
       await prefs.setDouble('v_min_ripartenza_kmh', vMinRipVal);
       await prefs.setInt('n_misure_ripartenza', nMisureRipVal);
       await prefs.setInt('d_min_ripartenza_m', dMinRipVal);
+      await prefs.setInt('r_prossimita_stallo_m', rProsStalloVal);
+      await prefs.setInt('t_imbarco_auto_sec', tImbarcoVal);
       await prefs.setInt('t_stallo_libero_sec', tStalloLiberoVal);
       await prefs.setInt('t_stallo_forselibero_sec', tStalloForseLiberoVal);
       try {
@@ -268,6 +280,8 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
           'vMinRipartenzaKmh': vMinRipVal,
           'nMisureRipartenza': nMisureRipVal,
           'dMinRipartenzaM': dMinRipVal,
+          'rProssimitaStalloM': rProsStalloVal,
+          'tImbarcoAutoSec': tImbarcoVal,
           'notifications': {
             'home_exit_release': {'title': _nHomeExitTitleCtrl.text.trim(), 'body': _nHomeExitBodyCtrl.text.trim()},
             'geofence_release': {'title': _nGeofenceTitleCtrl.text.trim(), 'body': _nGeofenceBodyCtrl.text.trim()},
@@ -302,6 +316,8 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
       'v_min_ripartenza_kmh': vMinRipVal,
       'n_misure_ripartenza': nMisureRipVal,
       'd_min_ripartenza_m': dMinRipVal,
+      'r_prossimita_stallo_m': rProsStalloVal,
+      't_imbarco_auto_sec': tImbarcoVal,
       'fin_rilascio_min': (int.tryParse(_finRilascioMinCtrl.text) ?? 30).clamp(5, 180),
       'r_geofence_rilascioprogrammato_m': (int.tryParse(_rGeofenceSchedMCtrl.text) ?? 1000).clamp(200, 3000),
       'sched_pre_notify_min': (int.tryParse(_schedPreNotifyMinCtrl.text) ?? 15).clamp(5, 60),
@@ -400,6 +416,8 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
     _vMinRipartenzaCtrl.dispose();
     _nMisureRipartenzaCtrl.dispose();
     _dMinRipartenzaCtrl.dispose();
+    _rProssimitaStalloCtrl.dispose();
+    _tImbarcoAutoSecCtrl.dispose();
     _nHomeExitTitleCtrl.dispose();
     _nHomeExitBodyCtrl.dispose();
     _nGeofenceTitleCtrl.dispose();
@@ -683,6 +701,26 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
           decoration: const InputDecoration(
             labelText: 'Dmin_ripartenza — Spostamento minimo di conferma (metri)',
             helperText: 'Default: 25 m (10-100). Percorso reale richiesto dal punto di sosta per confermare la ripartenza.',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          controller: _rProssimitaStalloCtrl,
+          keyboardType: TextInputType.number,
+          decoration: const InputDecoration(
+            labelText: 'R_prossimita_stallo — Raggio prossimità stallo P1/P2 (metri)',
+            helperText: 'Default: 30 m (10-80). Certifica arrivo vicino a P1/P2 e arma la finestra di imbarco.',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          controller: _tImbarcoAutoSecCtrl,
+          keyboardType: TextInputType.number,
+          decoration: const InputDecoration(
+            labelText: 'T_imbarco_auto — Finestra GPS da fermo sul cruscotto (secondi)',
+            helperText: 'Default: 180 s (30-600). Mantiene caldo il GPS mentre sei fermo in auto prima di partire.',
             border: OutlineInputBorder(),
           ),
         ),

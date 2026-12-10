@@ -588,7 +588,7 @@ async function adjustUserCredits(){
 
 async function deleteUserPrompt(uid){
   if(!uid)return;
-  const typed=prompt('ELIMINAZIONE DEFINITIVA PROFILO\n\nStai per eliminare '+uid+', liberare le sue targhe, rimuovere eventuali condivisioni P2 e bloccare la ricreazione automatica del vecchio ID.\n\nPer confermare digita esattamente: '+uid);
+  const typed=prompt(['ELIMINAZIONE DEFINITIVA PROFILO','','Stai per eliminare '+uid+', liberare le sue targhe, rimuovere eventuali condivisioni P2 e bloccare la ricreazione automatica del vecchio ID.','','Per confermare digita esattamente: '+uid].join('\n'));
   if(typed===null)return;
   if(typed.trim()!==uid)return alert('ID non corrispondente: eliminazione annullata.');
   const r=await fetch('/api/admin/users/'+encodeURIComponent(uid),{method:'DELETE',headers:{'x-admin-pin':PIN}});
@@ -797,6 +797,8 @@ async function deleteUserPrompt(uid){
     var vMin = c.v_min_ripartenza_kmh != null ? c.v_min_ripartenza_kmh : 10;
     var nMis = c.n_misure_ripartenza != null ? c.n_misure_ripartenza : 3;
     var dMin = c.d_min_ripartenza_m != null ? c.d_min_ripartenza_m : 25;
+    var rPros = c.r_prossimita_stallo_m != null ? c.r_prossimita_stallo_m : 30;
+    var tImb = c.t_imbarco_auto_sec != null ? c.t_imbarco_auto_sec : 180;
     panel = document.createElement('div');
     panel.id = 'gps-departure-params-panel';
     panel.style.cssText = 'margin:18px 0;padding:16px;border:1px solid #93c5fd;border-radius:10px;background:#eff6ff;';
@@ -817,7 +819,17 @@ async function deleteUserPrompt(uid){
         '<div style="background:#fff;padding:10px;border:1px solid #bfdbfe;border-radius:8px;">' +
           '<label style="display:block;font-size:12px;font-weight:700;color:#1e293b;margin-bottom:4px;">Spostamento minimo conferma (m)</label>' +
           '<input type="number" id="param_d_min_ripartenza_m" min="10" max="100" step="5" value="' + dMin + '" style="width:100%;box-sizing:border-box;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />' +
-          '<small style="display:block;margin-top:4px;font-size:11px;color:#64748b;">Default: 25 m (10-100). Percorso reale richiesto.</small>' +
+          '<small style="display:block;margin-top:4px;font-size:11px;color:#64748b;">Default: 25 m (10-100). Distanza netta dallo stallo/sosta.</small>' +
+        '</div>' +
+        '<div style="background:#fff;padding:10px;border:1px solid #bfdbfe;border-radius:8px;">' +
+          '<label style="display:block;font-size:12px;font-weight:700;color:#1e293b;margin-bottom:4px;">Raggio prossimità stallo P1/P2 (m)</label>' +
+          '<input type="number" id="param_r_prossimita_stallo_m" min="10" max="80" step="5" value="' + rPros + '" style="width:100%;box-sizing:border-box;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />' +
+          '<small style="display:block;margin-top:4px;font-size:11px;color:#64748b;">Default: 30 m (10-80). Certifica arrivo all&#39;auto e arma imbarco.</small>' +
+        '</div>' +
+        '<div style="background:#fff;padding:10px;border:1px solid #bfdbfe;border-radius:8px;">' +
+          '<label style="display:block;font-size:12px;font-weight:700;color:#1e293b;margin-bottom:4px;">Finestra imbarco cruscotto (sec)</label>' +
+          '<input type="number" id="param_t_imbarco_auto_sec" min="30" max="600" step="15" value="' + tImb + '" style="width:100%;box-sizing:border-box;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />' +
+          '<small style="display:block;margin-top:4px;font-size:11px;color:#64748b;">Default: 180 s (30-600). Mantiene caldo il GPS da fermo in auto.</small>' +
         '</div>' +
       '</div>';
     anchor.parentElement.insertBefore(panel, anchor);
@@ -830,9 +842,13 @@ async function deleteUserPrompt(uid){
     var elV = document.getElementById('param_v_min_ripartenza_kmh');
     var elN = document.getElementById('param_n_misure_ripartenza');
     var elD = document.getElementById('param_d_min_ripartenza_m');
+    var elR = document.getElementById('param_r_prossimita_stallo_m');
+    var elT = document.getElementById('param_t_imbarco_auto_sec');
     if (elV && src.v_min_ripartenza_kmh != null) elV.value = String(src.v_min_ripartenza_kmh);
     if (elN && src.n_misure_ripartenza != null) elN.value = String(src.n_misure_ripartenza);
     if (elD && src.d_min_ripartenza_m != null) elD.value = String(src.d_min_ripartenza_m);
+    if (elR && src.r_prossimita_stallo_m != null) elR.value = String(src.r_prossimita_stallo_m);
+    if (elT && src.t_imbarco_auto_sec != null) elT.value = String(src.t_imbarco_auto_sec);
   }
   var prevFetch = window.fetch;
   if (prevFetch) {
@@ -845,9 +861,13 @@ async function deleteUserPrompt(uid){
           var elV = document.getElementById('param_v_min_ripartenza_kmh');
           var elN = document.getElementById('param_n_misure_ripartenza');
           var elD = document.getElementById('param_d_min_ripartenza_m');
+          var elR = document.getElementById('param_r_prossimita_stallo_m');
+          var elT = document.getElementById('param_t_imbarco_auto_sec');
           if (elV) bodyObj.v_min_ripartenza_kmh = clampNum(elV.value, 6, 25, 10, 1);
           if (elN) bodyObj.n_misure_ripartenza = clampNum(elN.value, 2, 8, 3, 0);
           if (elD) bodyObj.d_min_ripartenza_m = clampNum(elD.value, 10, 100, 25, 0);
+          if (elR) bodyObj.r_prossimita_stallo_m = clampNum(elR.value, 10, 80, 30, 0);
+          if (elT) bodyObj.t_imbarco_auto_sec = clampNum(elT.value, 30, 600, 180, 0);
           init = Object.assign({}, init, { body: JSON.stringify(bodyObj) });
         } catch (_e) {}
       }

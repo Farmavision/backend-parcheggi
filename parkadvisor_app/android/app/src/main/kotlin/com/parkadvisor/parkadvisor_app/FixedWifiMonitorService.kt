@@ -136,6 +136,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 "vMinRipartenzaKmh" to (try { p.getFloat("v_min_ripartenza_kmh", 10.0f) } catch (_: Exception) { 10.0f }).coerceIn(6.0f, 25.0f).toDouble(),
                 "nMisureRipartenza" to p.getInt("n_misure_ripartenza", 3).coerceIn(2, 8),
                 "dMinRipartenzaM" to p.getInt("d_min_ripartenza_m", 25).coerceIn(10, 100),
+                "rProssimitaStalloM" to p.getInt("r_prossimita_stallo_m", 30).coerceIn(10, 80),
+                "tImbarcoAutoSec" to p.getInt("t_imbarco_auto_sec", 180).coerceIn(30, 600),
                 "isCharging" to false,
                 "departureCountdownActive" to false,
                 "departureCountdownSec" to 0,
@@ -228,6 +230,10 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private var powerUnplugDebounceRunnable: Runnable? = null
     private var cableUnplugFastFixCount: Int = 0
     private var passedThroughStall = false
+    private var cabinBoardingArmedUntilMs: Long = 0L
+    private var cabinBoardingSlot: Int = 0
+    private var cabinBoardingArmedInCurrentStill: Boolean = false
+    private var cabinBoardingConsumedForStillSession: Boolean = false
     private var lastGeofenceCoords: Pair<Double, Double>? = null
     private var lastGeofenceRadiusMeters: Float = -1f
     private var lastDistanceFromCarMeters: Float? = null
@@ -502,6 +508,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         override fun onLocationResult(result: LocationResult) {
             val loc = result.lastLocation ?: return
             lastKnownUserLocation = loc
+            trackPassiveStallProximity(loc)
             val spd = checkVehicleDepartureFromGps(loc)
             currentSpeedKmh = spd
             if (userActivityState != STATE_IN_CAR) {
@@ -884,6 +891,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
         (args["dMinRipartenzaM"] as? Number)?.toInt()?.let {
             ed.putInt("d_min_ripartenza_m", it.coerceIn(10, 100))
+        }
+        (args["rProssimitaStalloM"] as? Number)?.toInt()?.let {
+            ed.putInt("r_prossimita_stallo_m", it.coerceIn(10, 80))
+        }
+        (args["tImbarcoAutoSec"] as? Number)?.toInt()?.let {
+            ed.putInt("t_imbarco_auto_sec", it.coerceIn(30, 600))
         }
 
         (args["notifications"] as? Map<*, *>)?.let { nMap ->
@@ -1293,6 +1306,55 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
     private fun getNMisureRipartenza(): Int = prefs.getInt("n_misure_ripartenza", 3).coerceIn(2, 8)
     private fun getDMinRipartenzaM(): Int = prefs.getInt("d_min_ripartenza_m", 25).coerceIn(10, 100)
+    private fun getRProssimitaStalloM(): Int = prefs.getInt("r_prossimita_stallo_m", 30).coerceIn(10, 80)
+    private fun getTImbarcoAutoSec(): Int = prefs.getInt("t_imbarco_auto_sec", 180).coerceIn(30, 600)
+
+    private fun clearCabinBoardingWindow(consumeStillSession: Boolean = false) {
+        cabinBoardingArmedUntilMs = 0L
+        cabinBoardingSlot = 0
+        if (consumeStillSession) {
+            cabinBoardingConsumedForStillSession = true
+        } else {
+            cabinBoardingArmedInCurrentStill = false
+            cabinBoardingConsumedForStillSession = false
+        }
+    }
+
+    private fun armCabinBoardingWindow(slotHint: Int = 0) {
+        if (!hasActiveParking() || isOnFixedWifi() || userActivityState == STATE_IN_CAR) return
+        if (isGpsInCarBlockedByRecentDeny()) return
+        val nowMs = System.currentTimeMillis()
+        val windowSec = getTImbarcoAutoSec()
+        if (slotHint == 1 || slotHint == 2) {
+            cabinBoardingSlot = slotHint
+        }
+        if (isWalking || userActivityState == STATE_MOVING) {
+            cabinBoardingArmedInCurrentStill = false
+            cabinBoardingConsumedForStillSession = false
+            cabinBoardingArmedUntilMs = nowMs + (windowSec * 1000L)
+        } else if (!cabinBoardingArmedInCurrentStill && !cabinBoardingConsumedForStillSession) {
+            cabinBoardingArmedInCurrentStill = true
+            cabinBoardingArmedUntilMs = nowMs + (windowSec * 1000L)
+            if (gpsHighAccuracyActive && userActivityState == STATE_STILL) {
+                gpsWindowRemainingSec = max(gpsWindowRemainingSec, windowSec)
+            }
+        }
+    }
+
+    private fun isCabinBoardingWindowActive(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (!hasActiveParking() || isOnFixedWifi() || userActivityState == STATE_IN_CAR) return false
+        if (isGpsInCarBlockedByRecentDeny()) return false
+        if (nowMs < cabinBoardingArmedUntilMs) return true
+        if (isLeavingSoonActive && !cabinBoardingConsumedForStillSession && !cabinBoardingArmedInCurrentStill) {
+            val d = lastDistanceFromCarMeters
+            if (d != null && d <= max(getGeofenceRadiusMeters(), getRProssimitaStalloM().toFloat() + 25f)) {
+                cabinBoardingArmedInCurrentStill = true
+                cabinBoardingArmedUntilMs = nowMs + (getTImbarcoAutoSec() * 1000L)
+                return true
+            }
+        }
+        return false
+    }
 
     private fun getKRetroProiezioneParcheggio(): Float {
         return try {
@@ -2445,14 +2507,37 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             lastSlowOriginLocation = Location(loc)
             lastSlowOriginMs = nowMs
         }
+        val rStall = getRProssimitaStalloM().toFloat()
         val d1 = getParkedLatLonForSlot(1)?.let { c1 ->
-            distanceMetersBetween(loc.latitude, loc.longitude, c1.first, c1.second).also { if (it <= 30f) lastNearStallP1Ms = nowMs }
+            distanceMetersBetween(loc.latitude, loc.longitude, c1.first, c1.second).also {
+                if (it <= rStall) {
+                    lastNearStallP1Ms = nowMs
+                    passedThroughStall = true
+                    armCabinBoardingWindow(slotHint = 1)
+                }
+            }
         }
         val d2 = if (!prefs.getBoolean("p2_hidden_by_privacy", false)) getParkedLatLonForSlot(2)?.let { c2 ->
-            distanceMetersBetween(loc.latitude, loc.longitude, c2.first, c2.second).also { if (it <= 30f) lastNearStallP2Ms = nowMs }
+            distanceMetersBetween(loc.latitude, loc.longitude, c2.first, c2.second).also {
+                if (it <= rStall) {
+                    lastNearStallP2Ms = nowMs
+                    passedThroughStall = true
+                    armCabinBoardingWindow(slotHint = 2)
+                }
+            }
         } else null
+        if (isWalking && !isLeavingSoonActive && cabinBoardingArmedUntilMs > nowMs) {
+            val minD = when {
+                d1 != null && d2 != null -> min(d1, d2)
+                d1 != null -> d1
+                else -> d2
+            }
+            if (minD != null && minD > max(getGeofenceRadiusMeters(), rStall + 40f)) {
+                clearCabinBoardingWindow()
+            }
+        }
         if (!isLeavingSoonActive && declaredLeavingSlot == 0 && d1 != null && d2 != null && !isOnFixedWifi()) {
-            val zone = getGeofenceRadiusMeters().toFloat() + getDeltaGpsMeters().toFloat() + 30f
+            val zone = getGeofenceRadiusMeters().toFloat() + getDeltaGpsMeters().toFloat() + rStall
             if (d2 <= zone && d2 + 20f < d1) activeTargetVehicleSlot = 2
             else if (d1 <= zone && d1 + 20f < d2) activeTargetVehicleSlot = 1
         }
@@ -2477,22 +2562,26 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             ) lastSlowOriginLocation else null
             val nearP1WalkRecent = (nowMs - lastNearStallP1Ms) <= 300_000L
             val nearP2WalkRecent = (nowMs - lastNearStallP2Ms) <= 300_000L
-            if (carsDistM > 50f && verifiedWalkOrigin != null) {
+            val rStall = getRProssimitaStalloM().toFloat()
+            val minSep = max(50f, rStall + 20f)
+            if (carsDistM > minSep && verifiedWalkOrigin != null) {
                 val d1w = distanceMetersBetween(verifiedWalkOrigin.latitude, verifiedWalkOrigin.longitude, p1.first, p1.second)
                 val d2w = distanceMetersBetween(verifiedWalkOrigin.latitude, verifiedWalkOrigin.longitude, p2.first, p2.second)
-                if (declared == 1 && d2w <= 30f && d1w > 50f && !nearP1WalkRecent) return 2
-                if (declared == 2 && d1w <= 30f && d2w > 50f && !nearP2WalkRecent) return 1
-            } else if (carsDistM > 55f) {
+                if (declared == 1 && d2w <= rStall && d1w > minSep && !nearP1WalkRecent) return 2
+                if (declared == 2 && d1w <= rStall && d2w > minSep && !nearP2WalkRecent) return 1
+            } else if (carsDistM > minSep + 5f) {
                 if (declared == 1 && nearP2WalkRecent && !nearP1WalkRecent) return 2
                 if (declared == 2 && nearP1WalkRecent && !nearP2WalkRecent) return 1
             }
             val origin = verifiedWalkOrigin ?: lastKnownUserLocation
-            if (carsDistM > 40f && origin != null) {
+            val looseStall = max(35f, rStall + 5f)
+            val looseSep = max(40f, looseStall + 5f)
+            if (carsDistM > looseSep && origin != null) {
                 val d1 = distanceMetersBetween(origin.latitude, origin.longitude, p1.first, p1.second)
                 val d2 = distanceMetersBetween(origin.latitude, origin.longitude, p2.first, p2.second)
                 if (declared == 0) {
-                    if (d2 <= 35f && d1 > 40f) return 2
-                    if (d1 <= 35f && d2 > 40f) return 1
+                    if (d2 <= looseStall && d1 > looseSep) return 2
+                    if (d1 <= looseStall && d2 > looseSep) return 1
                 }
             }
         }
@@ -3106,6 +3195,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             anchoredStationaryState = null
             noStepGpsCycleCount = 0
             gpsRestingAfterAnalysis = false
+            cabinBoardingArmedInCurrentStill = false
+            cabinBoardingConsumedForStillSession = false
             stopNoStepGpsWindow()
             updateDynamicAccelerometerRegistration(shouldListen = false)
             transitionUserState(STATE_MOVING)
@@ -3161,9 +3252,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
         if (newState == STATE_MOVING) {
             lastMovingStateMs = System.currentTimeMillis()
+            cabinBoardingArmedInCurrentStill = false
+            cabinBoardingConsumedForStillSession = false
         }
 
         if (newState == STATE_IN_CAR) {
+            clearCabinBoardingWindow()
             stopGeofenceApproachMonitor()
         } else if (newState == STATE_MOVING && !isOnFixedWifi() && hasActiveParking()) {
             updateGeofenceApproachMonitor(triggerImmediateCheck = true)
@@ -3186,7 +3280,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         stopNoStepGpsWindow()
         gpsHighAccuracyActive = true
         noStepGpsCycleCount = cycleIndex
-        gpsWindowRemainingSec = getTGpsNoStepSec()
+        val boardingNow = userActivityState == STATE_STILL && isCabinBoardingWindowActive()
+        gpsWindowRemainingSec = if (boardingNow) max(getTGpsNoStepSec(), getTImbarcoAutoSec()) else getTGpsNoStepSec()
         gpsWindowSamples.clear()
         currentSpeedKmh = 0f
 
@@ -3249,6 +3344,24 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         currentSpeedKmh = vIst
 
         if (vMedia <= 1.5f || (gpsWindowSamples.size >= 2 && netMeters <= minReliableDisp && vIst <= 10.0f)) {
+            val stillBoardingActive = userActivityState == STATE_STILL && isCabinBoardingWindowActive()
+            if (stillBoardingActive) {
+                gpsRestingAfterAnalysis = false
+                if (preDepartureAnchorLat == null) {
+                    lastKnownUserLocation?.let { curLoc ->
+                        if (curLoc.accuracy <= 32f) {
+                            preDepartureAnchorLat = curLoc.latitude
+                            preDepartureAnchorLon = curLoc.longitude
+                            preDepartureAnchorMs = curLoc.elapsedRealtimeNanos / 1_000_000L
+                        }
+                    }
+                }
+                if (gpsWindowRemainingSec > 1) {
+                    persistAndBroadcastState(forceNotification = false)
+                    return
+                }
+                clearCabinBoardingWindow(consumeStillSession = true)
+            }
             val stationaryTarget = anchoredStationaryState ?: STATE_STILL
             stopNoStepGpsWindow()
             noStepGpsCycleCount = 0
@@ -3282,6 +3395,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         anchoredStationaryState = null
 
         if (reliableVehicleMotion) {
+            clearCabinBoardingWindow(consumeStillSession = true)
             stopNoStepGpsWindow()
             noStepGpsCycleCount = 0
             if (!carPromptShownInCurrentBout && !isGpsInCarBlockedByRecentDeny()) {
@@ -4437,83 +4551,114 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         val baseVMin = getVMinRipartenzaKmh()
         val baseNReq = getNMisureRipartenza()
         val baseDMin = getDMinRipartenzaM().toFloat()
+        val rStall = getRProssimitaStalloM().toFloat()
 
+        val boardingWindowActive = isCabinBoardingWindowActive(nowWallMs)
         val nearParkedCarContext = hasActiveParking() && (
             isLeavingSoonActive ||
             passedThroughStall ||
-            (lastDistanceFromCarMeters != null && lastDistanceFromCarMeters!! <= 130f)
+            boardingWindowActive ||
+            (lastDistanceFromCarMeters != null && lastDistanceFromCarMeters!! <= max(130f, rStall + 90f))
         )
         val farFromParkedCarContext = hasActiveParking() && !nearParkedCarContext &&
-            (lastDistanceFromCarMeters != null && lastDistanceFromCarMeters!! > 180f)
+            (lastDistanceFromCarMeters != null && lastDistanceFromCarMeters!! > max(180f, rStall + 140f))
 
         while (recentRealStepTimesMs.isNotEmpty() && (nowWallMs - recentRealStepTimesMs.first()) > 8_000L) {
             recentRealStepTimesMs.removeAt(0)
         }
         val stepsLast6s = recentRealStepTimesMs.count { (nowWallMs - it) <= 6_000L }
-        val activeWalkCadence = isWalking && stepsLast6s >= 7
-        val runningCadence = stepsLast6s >= 11
 
-        // Vicino all'auto usa esattamente Vmin/Nmisure/Dmin impostati in Admin; alza la soglia solo se cammini/corri lontano dallo stallo
+        val stillCabinDepartureContext = (userActivityState == STATE_STILL && nearParkedCarContext && stepsLast6s == 0)
+
         val effVMin = when {
-            runningCadence || (farFromParkedCarContext && activeWalkCadence) -> max(baseVMin + 8.0f, 18.0f)
-            !nearParkedCarContext && activeWalkCadence -> max(baseVMin + 4.0f, 15.0f)
+            stillCabinDepartureContext -> baseVMin
+            farFromParkedCarContext -> max(baseVMin + 2.0f, baseVMin * 1.15f)
+            stepsLast6s >= 8 && !nearParkedCarContext -> max(baseVMin + 4.0f, baseVMin * 1.25f)
+            stepsLast6s >= 4 && !nearParkedCarContext -> max(baseVMin + 2.0f, baseVMin * 1.12f)
             else -> baseVMin
         }
-        val effNReq = if (farFromParkedCarContext && activeWalkCadence) max(baseNReq, 4) else baseNReq
+        val effNReq = when {
+            stillCabinDepartureContext -> baseNReq
+            farFromParkedCarContext -> max(baseNReq + 1, 3)
+            stepsLast6s >= 8 && !nearParkedCarContext -> max(baseNReq + 2, 4)
+            stepsLast6s >= 4 && !nearParkedCarContext -> max(baseNReq + 1, 3)
+            else -> baseNReq
+        }
         val effDMin = when {
-            farFromParkedCarContext && activeWalkCadence -> max(baseDMin + 15f, 45f)
-            nearParkedCarContext -> baseDMin
-            else -> max(baseDMin, min(46f, loc.accuracy * 1.4f))
+            stillCabinDepartureContext -> baseDMin
+            farFromParkedCarContext -> max(baseDMin, 30f)
+            stepsLast6s >= 8 && !nearParkedCarContext -> max(baseDMin + 8f, 32f)
+            stepsLast6s >= 4 && !nearParkedCarContext -> max(baseDMin + 4f, 28f)
+            else -> baseDMin
         }
 
-        while (consecutiveDepartureFixes.isNotEmpty() && (fixMs - consecutiveDepartureFixes.first().timestampMs) > 16_000L) {
-            consecutiveDepartureFixes.removeAt(0)
-        }
         if (dopplerKmh >= effVMin) {
             consecutiveDepartureFixes.add(currentSample)
-        } else if (dopplerKmh < effVMin * 0.80f) {
+        } else {
             consecutiveDepartureFixes.clear()
-            preDepartureAnchorLat = loc.latitude
-            preDepartureAnchorLon = loc.longitude
-            preDepartureAnchorMs = fixMs
+        }
+        while (consecutiveDepartureFixes.size > effNReq) {
+            consecutiveDepartureFixes.removeAt(0)
         }
 
-        if (!isOnFixedWifi() && userActivityState != STATE_IN_CAR && !isGpsInCarBlockedByRecentDeny() && !(isCarBtConnected && btDeniedUntilDisconnect)) {
-            if (consecutiveDepartureFixes.size >= effNReq && dopplerKmh >= effVMin) {
-                val chain = consecutiveDepartureFixes.takeLast(effNReq)
-                val cFirst = chain.first()
-                val cLast = chain.last()
-                val chainDtSec = (cLast.timestampMs - cFirst.timestampMs) / 1000.0f
-                val minSpanSec = max(1.5f, (effNReq - 1) * 0.75f)
-                if (chainDtSec >= minSpanSec) {
-                    // Calcola sia la polilinea reale (per rampe/inversioni a U) sia la corda netta (anti-rimbalzo sul posto)
-                    var chainPathDisp = 0f
-                    for (i in 1 until chain.size) {
-                        chainPathDisp += distanceMetersBetween(chain[i - 1].lat, chain[i - 1].lon, chain[i].lat, chain[i].lon)
-                    }
-                    val chainChordDisp = distanceMetersBetween(cFirst.lat, cFirst.lon, cLast.lat, cLast.lon)
-                    val anchorDisp = if (preDepartureAnchorLat != null && preDepartureAnchorLon != null && (fixMs - preDepartureAnchorMs) <= 20_000L) {
-                        distanceMetersBetween(preDepartureAnchorLat!!, preDepartureAnchorLon!!, cLast.lat, cLast.lon)
-                    } else 0f
-                    val spotDisp = if (nearParkedCarContext) {
-                        getParkedLatLon()?.let { distanceMetersBetween(it.first, it.second, cLast.lat, cLast.lon) } ?: 0f
-                    } else 0f
+        if (consecutiveDepartureFixes.size >= effNReq) {
+            val firstFix = consecutiveDepartureFixes.first()
+            val lastFix = consecutiveDepartureFixes.last()
+            val spanSec = (lastFix.timestampMs - firstFix.timestampMs) / 1000.0f
+            val avgSpeedKmh = consecutiveDepartureFixes.map { it.speedKmh }.average().toFloat()
 
-                    val minNetChord = max(13f, effDMin * 0.60f)
-                    val dispConfirmed = (chainChordDisp >= minNetChord) && (
-                        chainPathDisp >= effDMin || max(anchorDisp, spotDisp) >= effDMin
-                    )
-                    val chainPathKmh = (chainPathDisp / chainDtSec) * 3.6f
+            // Regola 3 (anti-zigzag semplificata sull'intera serie recente): scarta rimbalzi sul posto
+            var seriesPathM = 0f
+            for (i in 1 until recentMotionSamples.size) {
+                seriesPathM += distanceMetersBetween(
+                    recentMotionSamples[i - 1].lat, recentMotionSamples[i - 1].lon,
+                    recentMotionSamples[i].lat, recentMotionSamples[i].lon
+                )
+            }
+            val seriesFirst = recentMotionSamples.firstOrNull()
+            val seriesChordM = if (seriesFirst != null) {
+                distanceMetersBetween(seriesFirst.lat, seriesFirst.lon, loc.latitude, loc.longitude)
+            } else 0f
+            val minSeriesChordM = max(10f, effDMin * 0.40f)
+            val antiZigzagOk = (recentMotionSamples.size < 2) || (
+                seriesChordM >= minSeriesChordM &&
+                (seriesPathM <= 1.0f || (seriesChordM / seriesPathM) >= 0.65f)
+            )
 
-                    if (dispConfirmed && chainPathKmh >= (effVMin * 0.80f)) {
-                        consecutiveDepartureFixes.clear()
-                        carPromptShownInCurrentBout = true
-                        enterInCarWithDepartureCountdown(source = "gps")
-                        return dopplerKmh
-                    }
+            // Regola 2 (allontanamento netto reale): distanza dallo stallo attivo (P1/P2) o dall'ancora di sosta
+            val targetSlot = when {
+                declaredLeavingSlot == 1 || declaredLeavingSlot == 2 -> declaredLeavingSlot
+                cabinBoardingSlot == 1 || cabinBoardingSlot == 2 -> cabinBoardingSlot
+                else -> resolveActualDepartingSlot()
+            }
+            val stallCoords = getParkedLatLonForSlot(targetSlot) ?: getParkedLatLonForSlot(1) ?: getParkedLatLonForSlot(2)
+            val stallDisp = stallCoords?.let { (sLat, sLon) ->
+                distanceMetersBetween(sLat, sLon, loc.latitude, loc.longitude)
+            } ?: 0f
+            val anchorAgeMs = if (preDepartureAnchorMs > 0L) (fixMs - preDepartureAnchorMs) else Long.MAX_VALUE
+            val anchorDisp = if (preDepartureAnchorLat != null && preDepartureAnchorLon != null && anchorAgeMs <= 120_000L) {
+                distanceMetersBetween(preDepartureAnchorLat!!, preDepartureAnchorLon!!, loc.latitude, loc.longitude)
+            } else 0f
+            val netDisplacementOk = max(stallDisp, anchorDisp) >= effDMin
+
+            if (spanSec >= 1.2f && avgSpeedKmh >= effVMin && antiZigzagOk && netDisplacementOk) {
+                if (userActivityState != STATE_IN_CAR && !carPromptShownInCurrentBout && !isGpsInCarBlockedByRecentDeny()) {
+                    carPromptShownInCurrentBout = true
+                    clearCabinBoardingWindow(consumeStillSession = true)
+                    stopNoStepGpsWindow()
+                    noStepGpsCycleCount = 0
+                    enterInCarWithDepartureCountdown(source = "gps")
+                } else if (userActivityState != STATE_IN_CAR) {
+                    clearCabinBoardingWindow(consumeStillSession = true)
+                    stopNoStepGpsWindow()
+                    noStepGpsCycleCount = 0
+                    gpsRestingAfterAnalysis = true
+                    updateDynamicAccelerometerRegistration(shouldListen = true)
+                    transitionUserState(STATE_MOVING)
                 }
             }
         }
+
         return dopplerKmh
     }
 
@@ -4556,6 +4701,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                         syncInt("auto_release_delay_s", 5, 600, 60)
                         syncInt("n_misure_ripartenza", 2, 8, 3)
                         syncInt("d_min_ripartenza_m", 10, 100, 25)
+                        syncInt("r_prossimita_stallo_m", 10, 80, 30)
+                        syncInt("t_imbarco_auto_sec", 30, 600, 180)
                         syncInt("fin_rilascio_min", 5, 180, 30)
                         syncInt("r_geofence_rilascioprogrammato_m", 200, 3000, 1000)
                         syncInt("sched_pre_notify_min", 5, 60, 15)
