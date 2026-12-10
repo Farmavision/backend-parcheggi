@@ -276,7 +276,8 @@ th{background:#f8fafc;font-weight:700}
         <h2 style="margin:0" id="udTitle">Dettaglio Utente</h2>
         <div style="display:flex;gap:8px">
           <button class="sec sm" onclick="loadUserDetail(ACTIVE_UID)">Aggiorna</button>
-          <button class="del sm" onclick="document.getElementById('userDetailCard').style.display='none'">Chiudi</button>
+          <button class="del sm" onclick="deleteUserPrompt(ACTIVE_UID)">Elimina Profilo</button>
+          <button class="sec sm" onclick="document.getElementById('userDetailCard').style.display='none'">Chiudi</button>
         </div>
       </div>
       <div id="udSummary" style="margin:10px 0"></div>
@@ -389,7 +390,7 @@ const PARAM_SECTIONS=[
 ];
 const ALL_PARAM_KEYS=PARAM_SECTIONS.flatMap(sec=>sec.items.map(it=>it.k));
 
-function esc(v){return String(v??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function esc(v){return String(v??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
 function fmtDate(iso){if(!iso)return '-';try{return new Date(iso).toLocaleString('it-IT');}catch(_){return String(iso);}}
 function statusBadge(st){const s=String(st||'').toUpperCase();if(s==='OCCUPIED')return '<span class="badge b-occ">OCCUPATO</span>';if(s==='LEAVING_SOON')return '<span class="badge b-leav">IN RILASCIO</span>';if(s==='FREE')return '<span class="badge b-free">LIBERO</span>';return '<span class="badge b-occ">'+esc(s)+'</span>';}
 
@@ -497,14 +498,14 @@ async function loadUsers(){
   let html='<table><thead><tr><th>Utente</th><th>Email / Tel</th><th>Crediti</th><th>Auto</th><th>Stallo Attivo</th><th>Azioni</th></tr></thead><tbody>';
   for(const u of list){
     const uid=esc(u.external_user_id);
-    const flags=(u.is_beta_tester?' <span class="badge b-beta">BETA</span>':'')+(u.is_suspended?' <span class="badge b-susp">SOSPESO</span>':'');
+    const flags=(u.is_beta_tester?' <span class="badge b-beta">BETA</span>':'')+(u.is_suspended?' <span class="badge b-susp">SOSPESO</span>':'')+(u.is_orphan_vehicle?' <span class="badge b-leav">ORFANO</span>':'');
     const car=[u.car_brand,u.car_model,u.car_plate_visible?('**'+u.car_plate_visible):''].filter(Boolean).join(' ');
     html+='<tr><td><b>'+uid+'</b>'+flags+'</td>'+
       '<td>'+esc(u.email||'-')+'<div class="mono">'+esc(u.phone_number||'')+'</div></td>'+
       '<td><b>'+u.credits_balance+' cr</b></td>'+
       '<td>'+esc(car||'-')+'</td>'+
       '<td>'+(u.active_spot?statusBadge(u.active_spot.status):'-')+'</td>'+
-      '<td><button class="sec sm" onclick="loadUserDetail(\\''+uid+'\\')">Apri Log</button></td></tr>';
+      '<td style="white-space:nowrap"><button class="sec sm" data-uid="'+uid+'" onclick="loadUserDetail(this.dataset.uid)">Apri Log</button> <button class="del sm" data-uid="'+uid+'" onclick="deleteUserPrompt(this.dataset.uid)">Elimina</button></td></tr>';
   }
   html+='</tbody></table>';
   wrap.innerHTML=html;
@@ -583,6 +584,24 @@ async function adjustUserCredits(){
   document.getElementById('adjNote').value='';
   alert('Rettifica applicata! Nuovo saldo: '+d.newBalance+' crediti');
   loadUsers();loadUserDetail(ACTIVE_UID);
+}
+
+async function deleteUserPrompt(uid){
+  if(!uid)return;
+  const typed=prompt('ELIMINAZIONE DEFINITIVA PROFILO\n\nStai per eliminare '+uid+', liberare le sue targhe, rimuovere eventuali condivisioni P2 e bloccare la ricreazione automatica del vecchio ID.\n\nPer confermare digita esattamente: '+uid);
+  if(typed===null)return;
+  if(typed.trim()!==uid)return alert('ID non corrispondente: eliminazione annullata.');
+  const r=await fetch('/api/admin/users/'+encodeURIComponent(uid),{method:'DELETE',headers:{'x-admin-pin':PIN}});
+  let d={};
+  try{d=await r.json();}catch(_){}
+  if(!r.ok)return alert(d.error||('Errore eliminazione profilo (HTTP '+r.status+')'));
+  const del=d.deleted||{};
+  if(ACTIVE_UID===uid){
+    ACTIVE_UID='';
+    document.getElementById('userDetailCard').style.display='none';
+  }
+  alert('Profilo '+uid+' eliminato definitivamente!\nVeicoli/targhe liberate: '+(del.vehicles||0)+' · Condivisioni P2 rimosse: '+(del.shares||0)+' · Stalli rimossi: '+(del.spots||0)+(del.preservedFamilySpots?(' · Stalli familiari preservati: '+del.preservedFamilySpots):''));
+  loadUsers();
 }
 </script>
 <script id="kretro-web-admin-v1">

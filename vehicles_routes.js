@@ -38,6 +38,7 @@ module.exports = function registerVehiclesModule(app, deps) {
     ensureAndAdjustUserCredits,
     logCreditLedger,
     logAuditEvent,
+    isUserDeleted,
   } = deps;
 
   let cachedSchemaReady = false;
@@ -66,6 +67,7 @@ module.exports = function registerVehiclesModule(app, deps) {
 
   async function getOrCreateUserRow(externalUserId) {
     if (!useSupabase || !externalUserId) return null;
+    if (typeof isUserDeleted === 'function' && (await isUserDeleted(externalUserId))) return null;
     let { data: user } = await supabase
       .from('users')
       .select('*')

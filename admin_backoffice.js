@@ -1,4 +1,4 @@
-module.exports = function registerAdminBackoffice(app, { useSupabase, supabase, getSystemSettings, processExpiredReleaseVerifications, logAuditEvent, logCreditLedger, betaFeedbacks }) {
+module.exports = function registerAdminBackoffice(app, { useSupabase, supabase, getSystemSettings, processExpiredReleaseVerifications, logAuditEvent, logCreditLedger, betaFeedbacks, markUserDeleted, isUserDeleted, purgeDeletedUserRuntimeState }) {
   const getAdminPin = () => String(process.env.ADMIN_PIN || '2026').trim();
 
   function checkPin(req) {
@@ -121,39 +121,84 @@ module.exports = function registerAdminBackoffice(app, { useSupabase, supabase, 
       const { data: usersData, error: uErr } = await supabase
         .from('users')
         .select('*')
-        // [LIVE_NOTIFICATIONS_V1]
-        .neq('external_user_id', '__SYSTEM_ADMIN_ZONES__')
-        .neq('external_user_id', '__SYSTEM_ADMIN_NOTIFICATIONS__')
         .order('updated_at', { ascending: false });
       if (uErr) throw uErr;
+
+      const cleanUsers = (usersData || []).filter(
+        (u) => u && u.external_user_id && !String(u.external_user_id).startsWith('__SYSTEM_ADMIN_')
+      );
+
+      let vehiclesByOwner = {};
+      try {
+        const { data: vehRows } = await supabase
+          .from('vehicles')
+          .select('id, owner_user_id, brand, model, color, plate_visible, billing_status, updated_at');
+        for (const v of (vehRows || [])) {
+          if (v && v.owner_user_id && !String(v.owner_user_id).startsWith('__SYSTEM_ADMIN_')) {
+            vehiclesByOwner[v.owner_user_id] = v;
+          }
+        }
+      } catch (_) {}
 
       const { data: activeSpots } = await supabase
         .from('parking_spots')
         .select('*')
-        .in('status', ['OCCUPIED', 'LEAVING_SOON']);
+        .in('status', ['OCCUPIED', 'LEAVING_SOON', 'RESERVED']);
 
       const spotByUser = {};
+      const spotByVehicle = {};
       for (const sp of (activeSpots || [])) {
         if (sp.user_id && !spotByUser[sp.user_id]) spotByUser[sp.user_id] = sp;
+        if (sp.vehicle_id && !spotByVehicle[sp.vehicle_id]) spotByVehicle[sp.vehicle_id] = sp;
       }
 
-      let result = (usersData || []).map((u) => ({
-        id: u.id,
-        external_user_id: u.external_user_id,
-        email: u.email || '',
-        phone_number: u.phone_number || '',
-        credits_balance: Number(u.credits_balance ?? 0),
-        is_beta_tester: Boolean(u.is_beta_tester),
-        is_suspended: Boolean(u.is_suspended),
-        auto_share_enabled: Boolean(u.auto_share_enabled),
-        car_brand: u.car_brand || '',
-        car_model: u.car_model || '',
-        car_color: u.car_color || '',
-        car_plate_visible: u.car_plate_visible || '',
-        search_radius_m: Number(u.search_radius_m || 500),
-        updated_at: u.updated_at || u.created_at || null,
-        active_spot: spotByUser[u.external_user_id] || null,
-      }));
+      const seenUserIds = new Set();
+      let result = cleanUsers.map((u) => {
+        seenUserIds.add(u.external_user_id);
+        const pv = vehiclesByOwner[u.external_user_id] || null;
+        return {
+          id: u.id,
+          external_user_id: u.external_user_id,
+          email: u.email || '',
+          phone_number: u.phone_number || '',
+          credits_balance: Number(u.credits_balance ?? 0),
+          is_beta_tester: Boolean(u.is_beta_tester),
+          is_suspended: Boolean(u.is_suspended),
+          is_orphan_vehicle: false,
+          auto_share_enabled: Boolean(u.auto_share_enabled),
+          car_brand: u.car_brand || pv?.brand || '',
+          car_model: u.car_model || pv?.model || '',
+          car_color: u.car_color || pv?.color || '',
+          car_plate_visible: u.car_plate_visible || pv?.plate_visible || '',
+          search_radius_m: Number(u.search_radius_m || 500),
+          updated_at: u.updated_at || u.created_at || pv?.updated_at || null,
+          active_spot: spotByUser[u.external_user_id] || (pv ? spotByVehicle[pv.id] : null) || null,
+        };
+      });
+
+      // Espone anche eventuali record orfani rimasti in vehicles senza riga users (che bloccherebbero la targa con 409)
+      for (const [ownerUid, pv] of Object.entries(vehiclesByOwner)) {
+        if (!seenUserIds.has(ownerUid)) {
+          result.push({
+            id: null,
+            external_user_id: ownerUid,
+            email: '[Veicolo orfano — targa occupata]',
+            phone_number: '',
+            credits_balance: 0,
+            is_beta_tester: false,
+            is_suspended: false,
+            is_orphan_vehicle: true,
+            auto_share_enabled: false,
+            car_brand: pv.brand || '',
+            car_model: pv.model || '',
+            car_color: pv.color || '',
+            car_plate_visible: pv.plate_visible || '',
+            search_radius_m: 500,
+            updated_at: pv.updated_at || null,
+            active_spot: spotByUser[ownerUid] || spotByVehicle[pv.id] || null,
+          });
+        }
+      }
 
       if (qRaw) {
         result = result.filter((u) =>
@@ -392,6 +437,201 @@ module.exports = function registerAdminBackoffice(app, { useSupabase, supabase, 
       return res.json({ success: true, newBalance, delta: Math.trunc(delta) });
     } catch (err) {
       return res.status(500).json({ error: 'Errore rettifica crediti', details: err.message });
+    }
+  });
+
+  app.delete('/api/admin/users/:userId', requireAdminPin, async (req, res) => {
+    try {
+      const externalUserId = String(req.params.userId || '').trim();
+      if (!externalUserId) return res.status(400).json({ error: 'userId mancante' });
+      if (externalUserId.toUpperCase().startsWith('__SYSTEM_ADMIN_')) {
+        return res.status(403).json({ error: 'Impossibile eliminare un record di sistema' });
+      }
+      if (!useSupabase) {
+        if (typeof purgeDeletedUserRuntimeState === 'function') purgeDeletedUserRuntimeState(externalUserId, []);
+        if (typeof markUserDeleted === 'function') await markUserDeleted(externalUserId);
+        return res.json({
+          success: true,
+          userId: externalUserId,
+          deleted: { vehicles: 0, shares: 0, spots: 0, preservedFamilySpots: 0 },
+          antiResurrectionEnabled: true,
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      const { data: userRow } = await supabase
+        .from('users')
+        .select('*')
+        .eq('external_user_id', externalUserId)
+        .maybeSingle();
+
+      let ownedVehicleIds = [];
+      try {
+        const { data: vRows } = await supabase.from('vehicles').select('id').eq('owner_user_id', externalUserId);
+        ownedVehicleIds = (vRows || []).map((v) => v.id).filter(Boolean);
+      } catch (_) {}
+      const ownedSet = new Set(ownedVehicleIds);
+
+      // 1. Pulizia condivisioni P2 (sia come owner sia come guest) con conteggio deduplicato
+      const removedShareIds = new Set();
+      try {
+        const { data: s1 } = await supabase.from('vehicle_shares').delete().eq('owner_user_id', externalUserId).select('id');
+        (s1 || []).forEach((r) => r?.id && removedShareIds.add(r.id));
+      } catch (_) {}
+      try {
+        const { data: s2 } = await supabase.from('vehicle_shares').delete().eq('guest_user_id', externalUserId).select('id');
+        (s2 || []).forEach((r) => r?.id && removedShareIds.add(r.id));
+      } catch (_) {}
+      if (ownedVehicleIds.length > 0) {
+        try {
+          const { data: s3 } = await supabase.from('vehicle_shares').delete().in('vehicle_id', ownedVehicleIds).select('id');
+          (s3 || []).forEach((r) => r?.id && removedShareIds.add(r.id));
+        } catch (_) {}
+      }
+
+      // 2. Protezione stalli condivisi appartenenti ad ALTRI familiari superstiti (evita perdita pin e false penali)
+      const touchedSpotIds = new Set();
+      const removedSpotIds = new Set();
+      let preservedFamilySpots = 0;
+
+      let relatedSpots = [];
+      try {
+        const { data: spByUser } = await supabase.from('parking_spots').select('*').eq('user_id', externalUserId);
+        relatedSpots.push(...(spByUser || []));
+      } catch (_) {}
+      try {
+        const { data: spByRel } = await supabase.from('parking_spots').select('*').eq('releasing_user_id', externalUserId);
+        relatedSpots.push(...(spByRel || []));
+      } catch (_) {}
+
+      const uniqueRelated = new Map();
+      for (const sp of relatedSpots) {
+        if (sp && sp.id) uniqueRelated.set(sp.id, sp);
+      }
+
+      const foreignVehIds = [...new Set(
+        Array.from(uniqueRelated.values())
+          .map((sp) => sp.vehicle_id)
+          .filter((vid) => vid && !ownedSet.has(vid))
+      )];
+      const foreignOwnerByVeh = new Map();
+      if (foreignVehIds.length > 0) {
+        try {
+          const { data: fVehs } = await supabase.from('vehicles').select('id, owner_user_id').in('id', foreignVehIds);
+          for (const fv of (fVehs || [])) {
+            if (fv && fv.id && fv.owner_user_id && fv.owner_user_id !== externalUserId) {
+              foreignOwnerByVeh.set(fv.id, fv.owner_user_id);
+            }
+          }
+        } catch (_) {}
+      }
+
+      const spotIdsToDelete = [];
+      for (const sp of uniqueRelated.values()) {
+        touchedSpotIds.add(sp.id);
+        const survivingOwner = sp.vehicle_id ? foreignOwnerByVeh.get(sp.vehicle_id) : null;
+        if (survivingOwner) {
+          // Lo stallo appartiene all'auto di un altro utente attivo: riassegna al proprietario e annulla eventuale LEAVING_SOON dell'eliminato
+          const upd = { updated_at: nowIso };
+          if (sp.user_id === externalUserId) upd.user_id = survivingOwner;
+          const releaseStartedByDeleted =
+            sp.releasing_user_id === externalUserId ||
+            (sp.user_id === externalUserId && ['LEAVING_SOON', 'RESERVED'].includes(String(sp.status || '').toUpperCase()));
+          if (releaseStartedByDeleted) {
+            upd.status = 'OCCUPIED';
+            upd.available_in_minutes = 0;
+            upd.confirmed_at = null;
+            upd.verification_deadline = null;
+            upd.releasing_user_id = null;
+          } else if (sp.releasing_user_id === externalUserId) {
+            upd.releasing_user_id = null;
+          }
+          await supabase.from('parking_spots').update(upd).eq('id', sp.id);
+          preservedFamilySpots += 1;
+        } else {
+          spotIdsToDelete.push(sp.id);
+        }
+      }
+
+      if (ownedVehicleIds.length > 0) {
+        try {
+          const { data: pOwned } = await supabase.from('parking_spots').delete().in('vehicle_id', ownedVehicleIds).select('id');
+          (pOwned || []).forEach((r) => {
+            if (r?.id) {
+              removedSpotIds.add(r.id);
+              touchedSpotIds.add(r.id);
+            }
+          });
+        } catch (_) {}
+      }
+      if (spotIdsToDelete.length > 0) {
+        try {
+          const { data: pDel } = await supabase.from('parking_spots').delete().in('id', spotIdsToDelete).select('id');
+          (pDel || []).forEach((r) => r?.id && removedSpotIds.add(r.id));
+        } catch (_) {}
+      }
+
+      // 3. Eliminazione veicoli di proprietà (sblocco immediato targhe P1)
+      let deletedVehicles = 0;
+      try {
+        const { data: dv } = await supabase.from('vehicles').delete().eq('owner_user_id', externalUserId).select('id');
+        deletedVehicles = (dv || []).length;
+      } catch (_) {}
+
+      // 4. Pulizia movimenti crediti, audit dell'utente e riga users
+      if (userRow && userRow.id != null) {
+        try {
+          await supabase.from('credit_transactions').delete().eq('user_id', userRow.id);
+        } catch (_) {}
+      }
+      try {
+        await supabase.from('user_credit_ledger').delete().eq('user_id', externalUserId);
+      } catch (_) {}
+      try {
+        await supabase.from('user_audit_logs').delete().eq('user_id', externalUserId);
+      } catch (_) {}
+
+      const { error: delUserErr } = await supabase
+        .from('users')
+        .delete()
+        .eq('external_user_id', externalUserId);
+      if (delUserErr) throw delUserErr;
+
+      // 5. Pulizia mappe runtime e blocco anti-resurrezione
+      if (typeof purgeDeletedUserRuntimeState === 'function') {
+        purgeDeletedUserRuntimeState(externalUserId, Array.from(touchedSpotIds));
+      }
+      if (typeof markUserDeleted === 'function') {
+        await markUserDeleted(externalUserId);
+      }
+      if (typeof logAuditEvent === 'function') {
+        try {
+          await logAuditEvent('__ADMIN_SYSTEM__', 'ADMIN_USER_DELETED', {
+            triggerSource: 'ADMIN_BACKOFFICE',
+            meta: {
+              deletedUserId: externalUserId,
+              deletedVehicles,
+              deletedShares: removedShareIds.size,
+              deletedSpots: removedSpotIds.size,
+              preservedFamilySpots,
+            },
+          });
+        } catch (_) {}
+      }
+
+      return res.json({
+        success: true,
+        userId: externalUserId,
+        deleted: {
+          vehicles: deletedVehicles,
+          shares: removedShareIds.size,
+          spots: removedSpotIds.size,
+          preservedFamilySpots,
+        },
+        antiResurrectionEnabled: true,
+      });
+    } catch (err) {
+      return res.status(500).json({ error: 'Errore eliminazione profilo utente', details: err.message });
     }
   });
 };

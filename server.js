@@ -130,6 +130,102 @@ async function saveNotificationTemplates(raw) {
   return clean;
 }
 
+const DELETED_USERS_SYSTEM_ID = '__SYSTEM_ADMIN_DELETED_USERS__';
+let deletedUsersCache = new Set();
+let deletedUsersLoadedAtMs = 0;
+
+function normDeletedUid(raw) {
+  return String(raw || '').trim().toUpperCase();
+}
+
+async function refreshDeletedUsersCache(force = false) {
+  const now = Date.now();
+  if (!force && deletedUsersLoadedAtMs > 0 && (now - deletedUsersLoadedAtMs) < 30000) {
+    return deletedUsersCache;
+  }
+  if (!useSupabase) {
+    deletedUsersLoadedAtMs = now;
+    return deletedUsersCache;
+  }
+  try {
+    const { data } = await supabase
+      .from('users')
+      .select('car_model, home_wifi_ssid')
+      .eq('external_user_id', DELETED_USERS_SYSTEM_ID)
+      .maybeSingle();
+    const rawJson = (data && (data.home_wifi_ssid || data.car_model)) || null;
+    if (rawJson) {
+      const parsed = JSON.parse(rawJson);
+      if (Array.isArray(parsed)) {
+        deletedUsersCache = new Set(parsed.map(normDeletedUid).filter(Boolean));
+      }
+    }
+    deletedUsersLoadedAtMs = now;
+  } catch (_) {}
+  return deletedUsersCache;
+}
+
+async function isUserDeleted(externalUserId) {
+  const uid = normDeletedUid(externalUserId);
+  if (!uid || uid.startsWith('__SYSTEM_ADMIN_')) return false;
+  const set = await refreshDeletedUsersCache(false);
+  return set.has(uid);
+}
+
+async function markUserDeleted(externalUserId) {
+  const uid = normDeletedUid(externalUserId);
+  if (!uid || uid.startsWith('__SYSTEM_ADMIN_')) return;
+  const set = await refreshDeletedUsersCache(true);
+  set.add(uid);
+  deletedUsersCache = set;
+  deletedUsersLoadedAtMs = Date.now();
+  if (!useSupabase) return;
+  const serialized = JSON.stringify(Array.from(set).slice(-5000));
+  const nowIso = new Date().toISOString();
+  const { error: upErr } = await supabase.from('users').upsert(
+    {
+      external_user_id: DELETED_USERS_SYSTEM_ID,
+      car_brand: 'SYSTEM_CONFIG',
+      home_wifi_ssid: serialized,
+      car_model: serialized.length <= 240 ? serialized : 'SEE_HOME_WIFI_SSID',
+      updated_at: nowIso,
+    },
+    { onConflict: 'external_user_id' }
+  );
+  if (upErr) {
+    const { error: fbErr } = await supabase.from('users').upsert(
+      {
+        external_user_id: DELETED_USERS_SYSTEM_ID,
+        home_wifi_ssid: serialized,
+        updated_at: nowIso,
+      },
+      { onConflict: 'external_user_id' }
+    );
+    if (fbErr) throw fbErr;
+  }
+}
+
+function purgeDeletedUserRuntimeState(externalUserId, spotIds = []) {
+  const rawUid = String(externalUserId || '').trim();
+  try {
+    if (typeof activeScheduledReleases !== 'undefined' && activeScheduledReleases) {
+      activeScheduledReleases.delete(rawUid);
+      for (const sid of spotIds) activeScheduledReleases.delete(sid);
+    }
+  } catch (_) {}
+  try {
+    if (typeof activeApproachTracker !== 'undefined' && activeApproachTracker) {
+      activeApproachTracker.delete(rawUid);
+      for (const sid of spotIds) activeApproachTracker.delete(sid);
+    }
+  } catch (_) {}
+  try {
+    if (typeof finalGraceGrantedSpots !== 'undefined' && finalGraceGrantedSpots) {
+      for (const sid of spotIds) finalGraceGrantedSpots.delete(sid);
+    }
+  } catch (_) {}
+}
+
 async function getSystemSettings() {
   // [K_RETRO_PARKING_V1]
   const defaults = { reward_release: 10, fee_search: 5, penalty_false_release: 15, wifi_exit_timeout_sec: 35, gps_idle_timeout_min: 12, release_delta_minutes: 5, auto_release_delay_s: 60, t_grazia_min: 5, t_countdown_sec: 30, t_stallo_libero_sec: 60, t_stallo_forselibero_sec: 120, k_retro_proiezione_parcheggio: 1.0, v_min_ripartenza_kmh: 10.0, n_misure_ripartenza: 3, d_min_ripartenza_m: 25 }; // [GPS_SOLO_DEPARTURE_V9]
@@ -181,6 +277,7 @@ async function logAuditEvent(externalUserId, eventType, opts = {}) {
 
 async function ensureAndAdjustUserCredits(externalUserId, deltaAmount, transactionType, spotId = null) {
   if (!useSupabase || !externalUserId) return null;
+  if (await isUserDeleted(externalUserId)) return null;
   let { data: user } = await supabase.from('users').select('*').eq('external_user_id', externalUserId).maybeSingle();
   if (!user) {
     const { data: created } = await supabase.from('users')
@@ -208,6 +305,23 @@ async function ensureAndAdjustUserCredits(externalUserId, deltaAmount, transacti
 const activeApproachTracker = new Map();
 const finalGraceGrantedSpots = new Set();
 
+// [CARBON_AUDIT_410_GUARD] Blocco centralizzato anti-resurrezione su tutte le API utente/auto/parcheggio
+app.use(['/api/parking', '/api/user', '/api/vehicles', '/api/beta'], async (req, res, next) => {
+  try {
+    const candidateUid = req.query?.userId || req.body?.userId || req.body?.ownerUserId;
+    if (candidateUid && (await isUserDeleted(String(candidateUid).trim()))) {
+      return res.status(410).json({
+        error: "Questo profilo è stato eliminato dall'amministratore.",
+        accountDeleted: true,
+        spot: null,
+        spotP1: null,
+        spotP2: null,
+      });
+    }
+  } catch (_) {}
+  next();
+});
+
 const vehiclesManager = require('./vehicles_routes')(app, {
   useSupabase,
   supabase,
@@ -216,6 +330,7 @@ const vehiclesManager = require('./vehicles_routes')(app, {
   ensureAndAdjustUserCredits,
   logCreditLedger,
   logAuditEvent,
+  isUserDeleted,
 });
 app.locals.vehiclesManager = vehiclesManager;
 require('./account_recovery_routes')(app, { useSupabase, supabase, logAuditEvent });
@@ -1121,7 +1236,7 @@ app.get("/api/beta/feedback", (req, res) => {
   return res.json({ feedbacks: betaFeedbacks });
 });
 
-require('./admin_backoffice')(app, { useSupabase, supabase, getSystemSettings, processExpiredReleaseVerifications, logAuditEvent, logCreditLedger, betaFeedbacks });
+require('./admin_backoffice')(app, { useSupabase, supabase, getSystemSettings, processExpiredReleaseVerifications, logAuditEvent, logCreditLedger, betaFeedbacks, markUserDeleted, isUserDeleted, purgeDeletedUserRuntimeState });
 
 const registerAdminRoutes = require('./admin_routes');
 registerAdminRoutes(app, {

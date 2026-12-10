@@ -71,6 +71,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _syncReleaseAlertDismissal();
     });
     UserIdentity.notifier.addListener(_onIdentityChanged);
+    UserIdentity.remoteDeletedToastNotifier.addListener(_onRemoteDeletedToast);
     _initApp();
     _antiFraudWatchTimer = Timer.periodic(const Duration(seconds: 15), (_) => _checkPendingReleaseExpiration());
   }
@@ -80,9 +81,23 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed) {
       _sensorEngine.setAppForegroundState(true);
       _syncDepartureFullScreenAlert();
+      unawaited(_loadLocalAndRemoteUser());
     } else if (state == AppLifecycleState.paused) {
       _sensorEngine.setAppForegroundState(false);
     }
+  }
+
+  void _onRemoteDeletedToast() {
+    final freshId = UserIdentity.remoteDeletedToastNotifier.value;
+    if (freshId == null || freshId.isEmpty || !mounted) return;
+    UserIdentity.remoteDeletedToastNotifier.value = null;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        backgroundColor: Colors.orange.shade900,
+        duration: const Duration(seconds: 5),
+        content: Text('Profilo precedente rimosso da Admin. Creato nuovo account pulito: $freshId'),
+      ),
+    );
   }
 
   Future<void> _onIdentityChanged() async {
@@ -150,6 +165,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       final res = await http
           .get(Uri.parse('$_backendBaseUrl/api/user/profile?userId=$_userId'))
           .timeout(const Duration(seconds: 8));
+      if (res.statusCode == 410 && mounted) {
+        final deletedId = _userId;
+        if (!SensorFusionEngine.initialPermissionsCompleter.isCompleted) {
+          await SensorFusionEngine.initialPermissionsCompleter.future.timeout(const Duration(seconds: 4), onTimeout: () {});
+        }
+        await UserIdentity.handleRemoteAccountDeleted(deletedId);
+        return;
+      }
       if (res.statusCode == 200 && mounted) {
         final data = json.decode(res.body);
         final remoteBal = (data['credits_balance'] as num?)?.toInt();
@@ -709,6 +732,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _antiFraudWatchTimer?.cancel();
     _sensorEngine.dispose();
     UserIdentity.notifier.removeListener(_onIdentityChanged);
+    UserIdentity.remoteDeletedToastNotifier.removeListener(_onRemoteDeletedToast);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }

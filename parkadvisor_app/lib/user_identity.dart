@@ -10,6 +10,8 @@ class UserIdentity {
   static final ValueNotifier<String> notifier = ValueNotifier<String>('');
   static String _cached = '';
   static bool needsFirstLaunchChoice = false;
+  static bool _remoteDeleteResetInFlight = false;
+  static final ValueNotifier<String?> remoteDeletedToastNotifier = ValueNotifier<String?>(null);
 
   static String get currentUserId => _cached;
 
@@ -123,6 +125,21 @@ class UserIdentity {
         'syncRemoteSpot': true,
       });
     } catch (_) {}
+  }
+
+  static Future<String?> handleRemoteAccountDeleted(String? deletedUserId) async {
+    final target = (deletedUserId ?? '').trim().toUpperCase();
+    final cur = _cached.trim().toUpperCase();
+    if (_remoteDeleteResetInFlight) return null;
+    if (target.isNotEmpty && cur.isNotEmpty && target != cur) return null;
+    _remoteDeleteResetInFlight = true;
+    try {
+      final freshId = await resetToNewVirginAccount();
+      remoteDeletedToastNotifier.value = freshId;
+      return freshId;
+    } finally {
+      _remoteDeleteResetInFlight = false;
+    }
   }
 
   static Future<String> resetToNewVirginAccount() async {

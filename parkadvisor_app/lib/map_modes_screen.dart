@@ -10,6 +10,7 @@ import 'package:latlong2/latlong.dart' hide Path;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'sensor_fusion_engine.dart';
 
+import 'user_identity.dart';
 Widget buildMapSpotBadge(Color color, {int? mins, bool showP = false, String? customSymbol, bool emptyBadge = false}) {
   return Container(
     decoration: BoxDecoration(
@@ -166,6 +167,11 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
     try {
       final url = Uri.parse('${widget.backendBaseUrl}/api/parking/nearby?lat=${_center.latitude}&lon=${_center.longitude}&radius=${widget.searchRadiusM}');
       final res = await http.get(url, headers: {'Accept': 'application/json'}).timeout(const Duration(seconds: 10));
+      if (res.statusCode == 410 && mounted) {
+        await UserIdentity.handleRemoteAccountDeleted(widget.userId);
+        if (mounted) Navigator.of(context).maybePop();
+        return;
+      }
       if (res.statusCode == 200 && mounted) {
         final body = json.decode(res.body);
         if (body is Map && body['tStalloLiberoSec'] != null) {
@@ -949,9 +955,17 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
           final bool nextPrivacyHidden = priv != null && priv['reason'] == 'OUTSIDE_MACRO';
           final bool nextHasSec = sec != null && (sec['status'] == 'ACTIVE' || sec['status'] == 'SUSPENDED');
 
-          if (!nextP1Leaving && widget.sensorEngine.isSlotLeavingSoon(1) && widget.sensorEngine.canResetExpiredLeavingSoon) {
+          final Map<dynamic, dynamic>? rawSp1 = (decoded['spotP1'] ?? decoded['spot']) is Map ? (decoded['spotP1'] ?? decoded['spot']) as Map : null;
+          final Map<dynamic, dynamic>? rawSp2 = decoded['spotP2'] is Map ? decoded['spotP2'] as Map : null;
+          final String curUidLower = (widget.userId.trim().isNotEmpty ? widget.userId : UserIdentity.currentUserId).trim().toLowerCase();
+          final String relUid1 = (rawSp1?['releasing_user_id'] ?? '').toString().trim().toLowerCase();
+          final String relUid2 = (rawSp2?['releasing_user_id'] ?? '').toString().trim().toLowerCase();
+          final bool nextP1LeavingByMe = nextP1Leaving && (relUid1.isEmpty || relUid1 == curUidLower);
+          final bool nextP2LeavingByMe = nextP2Leaving && (relUid2.isEmpty || relUid2 == curUidLower);
+
+          if (!nextP1LeavingByMe && widget.sensorEngine.isSlotLeavingSoon(1) && widget.sensorEngine.canResetExpiredLeavingSoon) {
             widget.sensorEngine.resetExpiredReleaseConfirmation();
-          } else if (!nextP2Leaving && widget.sensorEngine.isSlotLeavingSoon(2) && widget.sensorEngine.canResetExpiredLeavingSoon) {
+          } else if (!nextP2LeavingByMe && widget.sensorEngine.isSlotLeavingSoon(2) && widget.sensorEngine.canResetExpiredLeavingSoon) {
             widget.sensorEngine.resetExpiredReleaseConfirmation();
           }
 
@@ -987,7 +1001,7 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
             if (!_hasSecondaryCar && _selectedSlot == 2) {
               _selectedSlot = 1;
               widget.sensorEngine.selectActiveCarSlot(1);
-            } else if (_hasSecondaryCar && nextP2Leaving && !nextP1Leaving && !_initialRemoteCentered) {
+            } else if (_hasSecondaryCar && nextP2LeavingByMe && !nextP1LeavingByMe && !_initialRemoteCentered) {
               _selectedSlot = 2;
               widget.sensorEngine.selectActiveCarSlot(2);
             }
@@ -998,10 +1012,10 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
             hasSpotP1Key: decoded.containsKey('spotP1'),
             p1Lat: _carPosP1?.latitude,
             p1Lon: _carPosP1?.longitude,
-            p1Leaving: nextP1Leaving,
+            p1Leaving: nextP1LeavingByMe,
             p2Lat: nextP2?.latitude,
             p2Lon: nextP2?.longitude,
-            p2Leaving: nextP2Leaving,
+            p2Leaving: nextP2LeavingByMe,
             p2PrivacyHidden: nextPrivacyHidden,
             secondaryConfigured: sec != null && sec['status'] == 'ACTIVE',
             p1Label: _p1Label,

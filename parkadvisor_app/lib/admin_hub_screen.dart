@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'admin_screen.dart';
 
+import 'user_identity.dart';
 const String _kAdminBackendUrl = 'https://parknow-api.onrender.com';
 
 Future<Map<String, dynamic>> _adminReq(
@@ -17,6 +18,8 @@ Future<Map<String, dynamic>> _adminReq(
   http.Response res;
   if (method == 'POST') {
     res = await http.post(uri, headers: headers, body: json.encode(body ?? {})).timeout(const Duration(seconds: 12));
+  } else if (method == 'DELETE') {
+    res = await http.delete(uri, headers: headers).timeout(const Duration(seconds: 15));
   } else {
     res = await http.get(uri, headers: headers).timeout(const Duration(seconds: 12));
   }
@@ -26,6 +29,123 @@ Future<Map<String, dynamic>> _adminReq(
     if (decoded is Map<String, dynamic>) data = decoded;
   } catch (_) {}
   return {'status': res.statusCode, 'data': data};
+}
+
+Future<bool> _showDeleteUserProfileDialog(
+  BuildContext context, {
+  required String adminPin,
+  required String externalUserId,
+}) async {
+  bool confirmed = false;
+  bool busy = false;
+  String? errMsg;
+  bool deletedOk = false;
+  final bool isSelfDevice =
+      externalUserId.trim().toUpperCase() == UserIdentity.currentUserId.trim().toUpperCase();
+
+  await showDialog<void>(
+    context: context,
+    barrierDismissible: false,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setDlg) => AlertDialog(
+        icon: Icon(Icons.delete_forever, color: Colors.red.shade700, size: 36),
+        title: Text('Elimina Profilo $externalUserId'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (isSelfDevice) ...[
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  margin: const EdgeInsets.only(bottom: 10),
+                  decoration: BoxDecoration(
+                    color: Colors.amber.shade50,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: Colors.amber.shade700),
+                  ),
+                  child: const Text(
+                    'Attenzione: questo è il profilo attualmente in uso su questo telefono. Eliminandolo, il dispositivo verrà subito rigenerato con un nuovo ID vergine.',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ],
+              const Text(
+                'Questa operazione è definitiva e immediata:\n'
+                '• Elimina account, crediti e log storici\n'
+                '• Libera subito le targhe registrate (P1)\n'
+                '• Revoca tutte le condivisioni auto (P2) collegate\n'
+                '• Preserva eventuali auto di altri familiari senza penali\n'
+                '• Blocca la ricreazione automatica del vecchio ID',
+                style: TextStyle(fontSize: 13, height: 1.4),
+              ),
+              const SizedBox(height: 12),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                controlAffinity: ListTileControlAffinity.leading,
+                value: confirmed,
+                onChanged: busy ? null : (v) => setDlg(() => confirmed = v == true),
+                title: Text(
+                  'Confermo eliminazione definitiva di $externalUserId',
+                  style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                ),
+              ),
+              if (errMsg != null) ...[
+                const SizedBox(height: 6),
+                Text(errMsg!, style: TextStyle(color: Colors.red.shade700, fontSize: 12)),
+              ],
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: busy ? null : () => Navigator.pop(ctx),
+            child: const Text('Annulla'),
+          ),
+          ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.red.shade700,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: (!confirmed || busy)
+                ? null
+                : () async {
+                    setDlg(() {
+                      busy = true;
+                      errMsg = null;
+                    });
+                    try {
+                      final encUid = Uri.encodeComponent(externalUserId);
+                      final r = await _adminReq('DELETE', '/api/admin/users/$encUid', adminPin);
+                      if (r['status'] == 200 && r['data']['success'] == true) {
+                        deletedOk = true;
+                        if (isSelfDevice) {
+                          await UserIdentity.handleRemoteAccountDeleted(externalUserId);
+                        }
+                        if (ctx.mounted) Navigator.pop(ctx);
+                      } else {
+                        setDlg(() {
+                          errMsg = r['data']['error']?.toString() ?? 'Errore eliminazione profilo';
+                          busy = false;
+                        });
+                      }
+                    } catch (_) {
+                      setDlg(() {
+                        errMsg = 'Errore di connessione al server';
+                        busy = false;
+                      });
+                    }
+                  },
+            icon: busy
+                ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                : const Icon(Icons.delete_forever, size: 18),
+            label: Text(busy ? 'Eliminazione...' : 'Elimina Definitivamente'),
+          ),
+        ],
+      ),
+    ),
+  );
+  return deletedOk;
 }
 
 String _fmtTs(dynamic raw) {
@@ -576,12 +696,38 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
                                           _chip(spotStatus, spotStatus == 'OCCUPIED' ? Colors.red.shade700 : Colors.amber.shade800),
                                         if (isBeta) _chip('BETA', Colors.amber.shade900),
                                         if (isSusp) _chip('SOSPESO', Colors.red.shade900),
+                                        if (u['is_orphan_vehicle'] == true) _chip('ORFANO', Colors.deepOrange.shade800),
                                         _chip('Agg: ${_fmtTs(u['updated_at'])}', Colors.blueGrey.shade600),
                                       ],
                                     ),
                                   ],
                                 ),
-                                trailing: const Icon(Icons.chevron_right),
+                                trailing: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    IconButton(
+                                      icon: Icon(Icons.delete_outline, color: Colors.red.shade700, size: 22),
+                                      tooltip: 'Elimina profilo e libera targhe',
+                                      onPressed: () async {
+                                        final ok = await _showDeleteUserProfileDialog(
+                                          context,
+                                          adminPin: widget.adminPin,
+                                          externalUserId: uid,
+                                        );
+                                        if (ok && mounted) {
+                                          ScaffoldMessenger.of(context).showSnackBar(
+                                            SnackBar(
+                                              content: Text('Profilo $uid eliminato e targhe liberate.'),
+                                              backgroundColor: Colors.green.shade700,
+                                            ),
+                                          );
+                                          _loadUsers();
+                                        }
+                                      },
+                                    ),
+                                    const Icon(Icons.chevron_right),
+                                  ],
+                                ),
                                 onTap: () async {
                                   await Navigator.push(
                                     context,
@@ -681,6 +827,18 @@ class _AdminUserDetailScreenState extends State<AdminUserDetailScreen> with Sing
       _snack('Errore caricamento dettaglio utente', err: true);
     } finally {
       if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _deleteCurrentUser() async {
+    final ok = await _showDeleteUserProfileDialog(
+      context,
+      adminPin: widget.adminPin,
+      externalUserId: widget.externalUserId,
+    );
+    if (ok && mounted) {
+      _snack('Profilo ${widget.externalUserId} eliminato definitivamente.');
+      Navigator.pop(context, true);
     }
   }
 
@@ -816,7 +974,8 @@ class _AdminUserDetailScreenState extends State<AdminUserDetailScreen> with Sing
         title: Text(widget.externalUserId),
         backgroundColor: Colors.indigo.shade900,
         foregroundColor: Colors.white,
-        actions: [IconButton(icon: const Icon(Icons.refresh), onPressed: _loadDetail)],
+        actions: [
+          IconButton(icon: const Icon(Icons.delete_forever_outlined), tooltip: 'Elimina profilo', onPressed: _deleteCurrentUser),IconButton(icon: const Icon(Icons.refresh), onPressed: _loadDetail)],
         bottom: TabBar(
           controller: _tabCtrl,
           labelColor: Colors.white,

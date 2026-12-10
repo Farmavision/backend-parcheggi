@@ -557,7 +557,19 @@ class SensorFusionEngine extends ChangeNotifier {
       userActivityState = _parseNativeState(nativeState);
     }
 
-    if (snap.containsKey('hasParkedP2')) {
+    if (snap['accountDeletedRemotely'] == true && UserIdentity.currentUserId.isNotEmpty) {
+      unawaited(UserIdentity.handleRemoteAccountDeleted(UserIdentity.currentUserId));
+    }
+    _nativeHasPendingParkS1 = snap['pendingParkUploadS1'] == true;
+    _nativeLastLocalParkP1Ms = (snap['lastLocalParkP1Ms'] as num?)?.toInt() ?? 0;
+    nativeActiveTargetSlot = ((snap['activeTargetVehicleSlot'] as num?)?.toInt() == 2) ? 2 : 1;
+    if (snap.containsKey('hasSecondaryCarConfigured')) {
+      hasSecondaryCarConfigured = snap['hasSecondaryCarConfigured'] == true;
+    }
+    final bool remoteOverrideActive = !hasRecentPendingLocalPark &&
+        (DateTime.now().millisecondsSinceEpoch < _remoteSpotOverrideUntilMs);
+
+    if (snap.containsKey('hasParkedP2') && !remoteOverrideActive) {
       final hasP2 = snap['hasParkedP2'] == true;
       p2HiddenByPrivacy = snap['p2HiddenByPrivacy'] == true;
       isP2LeavingSoon = snap['p2LeavingSoon'] == true;
@@ -589,10 +601,15 @@ class SensorFusionEngine extends ChangeNotifier {
     }
 
     final declSlot = (snap['declaredLeavingSlot'] as num?)?.toInt() ?? 0;
-    if (declSlot == 1 || declSlot == 2) {
-      manualReleaseSlot = declSlot;
-    } else if (snap['isLeavingSoon'] != true && !isP2LeavingSoon) {
-      manualReleaseSlot = 1;
+    if (!remoteOverrideActive) {
+      if (declSlot == 1 || declSlot == 2) {
+        manualReleaseSlot = declSlot;
+        if (declSlot == 2 && (isP2LeavingSoon || snap['isLeavingSoon'] == true)) {
+          activeCarSlot = 2;
+        }
+      } else if (snap['isLeavingSoon'] != true && !isP2LeavingSoon && canResetExpiredLeavingSoon) {
+        manualReleaseSlot = 1;
+      }
     }
     if (snap['hasParked'] == true) {
       final p2RelMs = (snap['lastNativeServerReleaseMs'] as num?)?.toInt() ?? 0;
@@ -610,7 +627,9 @@ class SensorFusionEngine extends ChangeNotifier {
     }
 
     final hasParked = snap['hasParked'] == true;
-    if (hasParked) {
+    if (remoteOverrideActive) {
+      // Mantiene le coordinate appena sincronizzate da remoto mentre Kotlin completa il riallineamento
+    } else if (hasParked) {
       final newLat = (snap['parkedLat'] as num?)?.toDouble();
       final newLon = (snap['parkedLon'] as num?)?.toDouble();
       final changedCoords = newLat != null && newLon != null && (parkedLat != newLat || parkedLon != newLon);
@@ -618,13 +637,24 @@ class SensorFusionEngine extends ChangeNotifier {
       parkedLon = newLon ?? parkedLon;
       if (changedCoords) {
         SharedPreferences.getInstance().then((p) {
-          p.setDouble('parked_lat', newLat!);
-          p.setDouble('parked_lon', newLon!);
+          p.setDouble('parked_lat', newLat);
+          p.setDouble('parked_lon', newLon);
         });
       }
-      if (snap['isLeavingSoon'] == true) {
+      final bool nativeP2Leaving = isP2LeavingSoon || (snap['isLeavingSoon'] == true && manualReleaseSlot == 2);
+      final bool nativeP1Leaving = snap['isLeavingSoon'] == true && manualReleaseSlot != 2;
+      if (nativeP1Leaving) {
         _manualReleaseConfirmed = true;
+        manualReleaseSlot = 1;
         currentState = VehicleState.leavingSoon;
+      } else if (nativeP2Leaving) {
+        _manualReleaseConfirmed = true;
+        manualReleaseSlot = 2;
+        isP2LeavingSoon = true;
+        currentState = VehicleState.parked;
+      } else if (canResetExpiredLeavingSoon) {
+        _manualReleaseConfirmed = false;
+        currentState = VehicleState.parked;
       } else if (currentState != VehicleState.leavingSoon) {
         currentState = VehicleState.parked;
       }
