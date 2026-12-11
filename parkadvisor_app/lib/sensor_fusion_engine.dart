@@ -47,6 +47,14 @@ class SensorFusionEngine extends ChangeNotifier {
   String secondaryCarLabel = 'Auto 2 (P2)';
   int activeCarSlot = 1;
   int manualReleaseSlot = 1;
+  int simulationTargetSlot = 1;
+  int get effectiveSimulationSlot => (hasSecondaryCarConfigured && simulationTargetSlot == 2) ? 2 : 1;
+  void setSimulationTargetSlot(int slot) {
+    final next = (hasSecondaryCarConfigured && slot == 2) ? 2 : 1;
+    if (simulationTargetSlot == next) return;
+    simulationTargetSlot = next;
+    notifyListeners();
+  }
   double? distanceFromCarMeters;
 
   bool autoShareEnabled = true;
@@ -109,11 +117,11 @@ class SensorFusionEngine extends ChangeNotifier {
   bool _nativeOnFixedWifi = false;
   bool _isAppInForeground = true;
 
-  final Future<void> Function(double lat, double lon, String method) onCarParked;
+  final Future<void> Function(double lat, double lon, String method, {int vehicleSlot}) onCarParked;
   final Future<void> Function(int estimatedMinutes) onApproachingCar100m;
   final Future<void> Function(int estimatedMinutes)? onManualReleaseConfirmed;
   final Future<void> Function(int estimatedMinutes)? onEtaUpdated;
-  final Future<void> Function() onCarReleased;
+  final Future<void> Function({int vehicleSlot, int? declaredVehicleSlot, bool wrongCarTaken}) onCarReleased;
   final Future<void> Function({required bool isNativeAutoRelease})? onNativeParkingCleared;
   final void Function(String reason)? onAutoShareSkipped;
   final void Function(String ssid)? onUnknownWifiDetected;
@@ -237,6 +245,7 @@ class SensorFusionEngine extends ChangeNotifier {
       if (p1Leaving) {
         _manualReleaseConfirmed = true;
         manualReleaseSlot = 1;
+        activeCarSlot = 1;
         currentState = VehicleState.leavingSoon;
       } else if (p2Leaving) {
         _manualReleaseConfirmed = true;
@@ -247,6 +256,7 @@ class SensorFusionEngine extends ChangeNotifier {
         if (_manualReleaseConfirmed) {
           _manualReleaseConfirmed = false;
           manualReleaseSlot = 1;
+          if (isCarParked || !isP2CarParked) activeCarSlot = 1;
         }
         currentState = isCarParked ? VehicleState.parked : (isOnKnownPrivateWifi ? VehicleState.stayAtHome : VehicleState.driving);
       }
@@ -271,7 +281,15 @@ class SensorFusionEngine extends ChangeNotifier {
   bool get isCarParked => parkedLat != null && parkedLon != null;
   bool get isP2CarParked => parkedLatP2 != null && parkedLonP2 != null;
   bool get hasAnyCarParked => isCarParked || isP2CarParked;
-  int get releasingOrActiveCarSlot => _manualReleaseConfirmed ? manualReleaseSlot : activeCarSlot;
+  int get releasingOrActiveCarSlot {
+    if (_manualReleaseConfirmed) return manualReleaseSlot;
+    if (isP2LeavingSoon && currentState != VehicleState.leavingSoon) return 2;
+    final bool p1 = isCarParked;
+    final bool p2 = isP2CarParked && !p2HiddenByPrivacy;
+    if (p1 && !p2) return 1;
+    if (!p1 && p2) return 2;
+    return nativeActiveTargetSlot == 2 ? 2 : 1;
+  }
   bool isSlotLeavingSoon(int slot) => slot == 2
       ? (isP2LeavingSoon || (_manualReleaseConfirmed && manualReleaseSlot == 2))
       : ((_manualReleaseConfirmed && manualReleaseSlot == 1) || (currentState == VehicleState.leavingSoon && manualReleaseSlot == 1));
@@ -290,6 +308,7 @@ class SensorFusionEngine extends ChangeNotifier {
     _isScheduledWindowPinConfirmed = true;
     manualReleaseSlot = 1;
     activeCarSlot = 1;
+    simulationTargetSlot = 1;
     primaryCarLabel = 'Auto 1 (P1)';
     secondaryCarLabel = 'Auto 2 (P2)';
     targetCarBluetoothMac = null;
@@ -581,6 +600,9 @@ class SensorFusionEngine extends ChangeNotifier {
     nativeActiveTargetSlot = ((snap['activeTargetVehicleSlot'] as num?)?.toInt() == 2) ? 2 : 1;
     if (snap.containsKey('hasSecondaryCarConfigured')) {
       hasSecondaryCarConfigured = snap['hasSecondaryCarConfigured'] == true;
+      if (!hasSecondaryCarConfigured && simulationTargetSlot != 1) {
+        simulationTargetSlot = 1;
+      }
     }
     final bool remoteOverrideActive = !hasRecentPendingLocalPark &&
         (DateTime.now().millisecondsSinceEpoch < _remoteSpotOverrideUntilMs);
@@ -622,9 +644,12 @@ class SensorFusionEngine extends ChangeNotifier {
         manualReleaseSlot = declSlot;
         if (declSlot == 2 && (isP2LeavingSoon || snap['isLeavingSoon'] == true)) {
           activeCarSlot = 2;
+        } else if (declSlot == 1 && snap['isLeavingSoon'] == true) {
+          activeCarSlot = 1;
         }
       } else if (snap['isLeavingSoon'] != true && !isP2LeavingSoon && canResetExpiredLeavingSoon) {
         manualReleaseSlot = 1;
+        if (isCarParked || !isP2CarParked) activeCarSlot = 1;
       }
     }
     if (snap['hasParked'] == true) {
@@ -635,6 +660,7 @@ class SensorFusionEngine extends ChangeNotifier {
           _manualReleaseConfirmed = false;
           isP2LeavingSoon = false;
           manualReleaseSlot = 1;
+          activeCarSlot = 1;
         }
         if (onNativeParkingCleared != null) {
           unawaited(onNativeParkingCleared!(isNativeAutoRelease: true));
@@ -723,8 +749,21 @@ class SensorFusionEngine extends ChangeNotifier {
     }
   }
 
-  Future<void> _pushConfigToNative({String? forceUserState, bool isSimulation = false, bool skipRemoteSync = false, bool clearParking = false}) async {
+  Future<void> _pushConfigToNative({
+    String? forceUserState,
+    bool isSimulation = false,
+    bool skipRemoteSync = false,
+    bool clearParking = false,
+    int? vehicleSlot,
+    double? simLat,
+    double? simLon,
+    bool simulateApproach = false,
+    double? simulateDistanceM,
+  }) async {
     try {
+      final int effSlot = vehicleSlot == 2 ? 2 : 1;
+      final double? latToSend = simLat ?? (effSlot == 2 ? parkedLatP2 : parkedLat);
+      final double? lonToSend = simLon ?? (effSlot == 2 ? parkedLonP2 : parkedLon);
       final rawRes = await _bgServiceChannel.invokeMethod('syncConfigToNative', {
         if (UserIdentity.currentUserId.isNotEmpty) 'userId': UserIdentity.currentUserId,
         'homeWifiSsid': homeWifiSsid ?? '',
@@ -733,12 +772,15 @@ class SensorFusionEngine extends ChangeNotifier {
         'carBtMac': targetCarBluetoothMac ?? '',
         'autoShareEnabled': autoShareEnabled,
         'ignoredWifis': _ignoredWifis,
-        // [CARBON_AUDIT_FIX_V2] Invia coordinate da Dart solo su Tasto 1 (SIMULATION)
+        if (vehicleSlot != null) 'vehicleSlot': effSlot,
+        // [CARBON_AUDIT_FIX_V3] Allinea slot P1/P2 tra Dart, Kotlin e Backend
         if (clearParking) 'clearParking': true,
-        if (!clearParking && isSimulation && parkedLat != null && parkedLon != null) 'parkedLat': parkedLat,
-        if (!clearParking && isSimulation && parkedLat != null && parkedLon != null) 'parkedLon': parkedLon,
+        if (!clearParking && isSimulation && latToSend != null && lonToSend != null) 'parkedLat': latToSend,
+        if (!clearParking && isSimulation && latToSend != null && lonToSend != null) 'parkedLon': lonToSend,
         if (isSimulation) 'isSimulation': true,
-        if (!isSimulation && !skipRemoteSync) 'syncRemoteSpot': true,
+        if (simulateApproach) 'simulateApproach': true,
+        if (simulateDistanceM != null) 'simulateDistanceM': simulateDistanceM,
+        if (!isSimulation && !skipRemoteSync && !simulateApproach) 'syncRemoteSpot': true,
         if (forceUserState != null) 'forceUserState': forceUserState,
       });
       if (rawRes is Map) {
@@ -881,11 +923,11 @@ class SensorFusionEngine extends ChangeNotifier {
   }
 
   Future<void> confirmParkingLeftFromPrompt() async {
-    final hadParking = isCarParked || _manualReleaseConfirmed || currentState == VehicleState.leavingSoon;
+    final hadParking = hasAnyCarParked || _manualReleaseConfirmed || currentState == VehicleState.leavingSoon || isP2LeavingSoon;
     userActivityState = UserActivityState.inCar;
     isHighAccuracyGpsActive = false;
     if (hadParking) {
-      await _triggerCarReleased(forceUserState: 'inCar');
+      await _triggerCarReleased(forceUserState: 'inCar', slot: releasingOrActiveCarSlot);
     } else {
       await confirmUserInCarFromPrompt();
     }
@@ -935,6 +977,7 @@ class SensorFusionEngine extends ChangeNotifier {
     _manualReleaseConfirmed = false;
     isP2LeavingSoon = false;
     manualReleaseSlot = 1;
+    if (isCarParked || !isP2CarParked) activeCarSlot = 1;
     _isScheduledWindowPinActive = false;
     _isScheduledWindowPinConfirmed = false;
     currentState = isCarParked ? VehicleState.parked : VehicleState.driving;
@@ -1200,8 +1243,7 @@ class SensorFusionEngine extends ChangeNotifier {
     });
   }
 
-  Future<void> _recordParkingSpot(String method) async {
-    await _checkCurrentWifi(promptIfUnknown: false);
+  Future<void> _recordParkingSpot(String method, {int slot = 1}) async {
     if (!autoShareEnabled) {
       if (!_autoShareSkippedNotified) {
         _autoShareSkippedNotified = true;
@@ -1210,6 +1252,7 @@ class SensorFusionEngine extends ChangeNotifier {
       return;
     }
     if (isOnKnownPrivateWifi && method != 'SIMULATION') return;
+    final int effSlot = (slot == 2 && hasSecondaryCarConfigured) ? 2 : 1;
     if (currentUserLat == null || currentUserLon == null) {
       try {
         final pos = (method == 'SIMULATION' || isOnKnownPrivateWifi)
@@ -1225,53 +1268,131 @@ class SensorFusionEngine extends ChangeNotifier {
         currentUserLon ??= 14.2681;
       }
     }
-    parkedLat = currentUserLat;
-    parkedLon = currentUserLon;
+    final double targetLat = currentUserLat!;
+    final double targetLon = currentUserLon!;
+    final prefs = await SharedPreferences.getInstance();
+    if (effSlot == 2) {
+      parkedLatP2 = targetLat;
+      parkedLonP2 = targetLon;
+      p2HiddenByPrivacy = false;
+      isP2LeavingSoon = false;
+      if (_manualReleaseConfirmed && manualReleaseSlot == 2) {
+        _manualReleaseConfirmed = false;
+        manualReleaseSlot = 1;
+      }
+      await prefs.setDouble('parked_lat_p2', targetLat);
+      await prefs.setDouble('parked_lon_p2', targetLon);
+      await prefs.setBool('p2_hidden_by_privacy', false);
+    } else {
+      parkedLat = targetLat;
+      parkedLon = targetLon;
+      currentState = VehicleState.parked;
+      if (_manualReleaseConfirmed && manualReleaseSlot == 1) {
+        _manualReleaseConfirmed = false;
+      }
+      await prefs.setDouble('parked_lat', targetLat);
+      await prefs.setDouble('parked_lon', targetLon);
+    }
+    activeCarSlot = effSlot;
+    nativeActiveTargetSlot = effSlot;
     distanceFromCarMeters = 0.0;
-    currentState = VehicleState.parked;
-    _manualReleaseConfirmed = false;
     _releasePromptDeliveredInUi = false;
-
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setDouble('parked_lat', parkedLat!);
-    await prefs.setDouble('parked_lon', parkedLon!);
-
-    await _pushConfigToNative(isSimulation: method == 'SIMULATION');
+    await _pushConfigToNative(
+      isSimulation: method == 'SIMULATION',
+      vehicleSlot: effSlot,
+      simLat: targetLat,
+      simLon: targetLon,
+    );
     notifyListeners();
-    unawaited(onCarParked(parkedLat!, parkedLon!, method));
+    await onCarParked(targetLat, targetLon, method, vehicleSlot: effSlot);
+    notifyListeners();
   }
 
-  Future<void> _triggerCarReleased({String? forceUserState}) async {
+  Future<void> _triggerCarReleased({String? forceUserState, int? slot}) async {
     _autoReleaseManager.cancelCountdown();
-    parkedLat = null;
-    parkedLon = null;
-    distanceFromCarMeters = null;
-    currentState = isOnKnownPrivateWifi ? VehicleState.stayAtHome : VehicleState.driving;
+    final bool hadManualConfirm = _manualReleaseConfirmed;
+    final int prevDeclaredSlot = manualReleaseSlot;
+    final int effSlot = (slot == 1 || slot == 2) ? slot! : releasingOrActiveCarSlot;
+    final bool otherSlotHasSpot = effSlot == 2 ? isCarParked : (isP2CarParked && !p2HiddenByPrivacy);
+    final bool wrongCar = hadManualConfirm && prevDeclaredSlot != effSlot && otherSlotHasSpot;
+
+    if (effSlot == 2) {
+      parkedLatP2 = null;
+      parkedLonP2 = null;
+      isP2LeavingSoon = false;
+    } else {
+      parkedLat = null;
+      parkedLon = null;
+    }
+    if (!isCarParked && !(isP2CarParked && !p2HiddenByPrivacy)) {
+      distanceFromCarMeters = null;
+    }
     _manualReleaseConfirmed = false;
+    manualReleaseSlot = 1;
+    if (!wrongCar) {
+      isP2LeavingSoon = false;
+    }
+    if (isCarParked || !isP2CarParked) {
+      activeCarSlot = 1;
+    }
+    currentState = isCarParked
+        ? VehicleState.parked
+        : (isOnKnownPrivateWifi ? VehicleState.stayAtHome : VehicleState.driving);
     notifyListeners();
 
     final prefs = await SharedPreferences.getInstance();
-    await prefs.remove('parked_lat');
-    await prefs.remove('parked_lon');
-
-    await _pushConfigToNative(forceUserState: forceUserState, skipRemoteSync: true, clearParking: true);
-    await onCarReleased();
+    if (effSlot == 2) {
+      await prefs.remove('parked_lat_p2');
+      await prefs.remove('parked_lon_p2');
+    } else {
+      await prefs.remove('parked_lat');
+      await prefs.remove('parked_lon');
+    }
+    await _pushConfigToNative(
+      forceUserState: forceUserState,
+      skipRemoteSync: true,
+      clearParking: true,
+      vehicleSlot: effSlot,
+    );
+    await onCarReleased(
+      vehicleSlot: effSlot,
+      declaredVehicleSlot: wrongCar ? prevDeclaredSlot : null,
+      wrongCarTaken: wrongCar,
+    );
     notifyListeners();
   }
 
-  Future<void> simulateParkHere() async {
-    await _recordParkingSpot('SIMULATION');
+  Future<void> simulateParkHere({int? slot}) async {
+    final int effSlot = ((slot ?? effectiveSimulationSlot) == 2 && hasSecondaryCarConfigured) ? 2 : 1;
+    await _recordParkingSpot('SIMULATION', slot: effSlot);
   }
 
-  Future<void> simulateApproach100m() async {
-    if (!isCarParked) await simulateParkHere();
+  Future<void> simulateApproach100m({int? slot}) async {
+    final int effSlot = ((slot ?? effectiveSimulationSlot) == 2 && hasSecondaryCarConfigured) ? 2 : 1;
+    final bool slotHasPark = effSlot == 2 ? (isP2CarParked && !p2HiddenByPrivacy) : isCarParked;
+    if (!slotHasPark) {
+      await simulateParkHere(slot: effSlot);
+    }
+    nativeActiveTargetSlot = effSlot;
+    nativeGraceRearmActive = false;
     distanceFromCarMeters = 45.0;
-    await onApproachingCar100m(estimatedMinutesToRelease);
+    await _pushConfigToNative(
+      skipRemoteSync: true,
+      vehicleSlot: effSlot,
+      simulateApproach: true,
+      simulateDistanceM: 45.0,
+    );
+    nativeActiveTargetSlot = effSlot;
+    nativeGraceRearmActive = false;
+    distanceFromCarMeters = 45.0;
+    final int eta = estimatedMinutesForSlot(effSlot);
+    await onApproachingCar100m(eta);
     notifyListeners();
   }
 
-  Future<void> simulateDeparture() async {
-    await _triggerCarReleased();
+  Future<void> simulateDeparture({int? slot}) async {
+    final int effSlot = ((slot ?? effectiveSimulationSlot) == 2 && hasSecondaryCarConfigured) ? 2 : 1;
+    await _triggerCarReleased(slot: effSlot);
   }
 
   @override

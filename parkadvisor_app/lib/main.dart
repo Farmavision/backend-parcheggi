@@ -510,13 +510,28 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
-  Future<void> _handleCarParked(double lat, double lon, String method) async {
+  Future<void> _handleCarParked(double lat, double lon, String method, {int vehicleSlot = 1}) async {
     try {
-      await http.post(
-        Uri.parse('$_backendBaseUrl/api/parking/park'),
-        headers: _headers,
-        body: json.encode({'userId': _userId, 'vehicleSlot': _sensorEngine.activeCarSlot, 'latitude': lat, 'longitude': lon, 'detectionMethod': method}),
-      );
+      final int effSlot = vehicleSlot == 2 ? 2 : 1;
+      final res = await http
+          .post(
+            Uri.parse('$_backendBaseUrl/api/parking/park'),
+            headers: _headers,
+            body: json.encode({
+              'userId': _userId,
+              'vehicleSlot': effSlot,
+              'latitude': lat,
+              'longitude': lon,
+              'detectionMethod': method,
+            }),
+          )
+          .timeout(const Duration(seconds: 6));
+      if (res.statusCode >= 400 && mounted) {
+        final msg = (json.decode(res.body)['error'] ?? 'Errore registrazione parcheggio').toString();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(backgroundColor: Colors.red.shade700, content: Text(msg)),
+        );
+      }
     } catch (_) {}
   }
 
@@ -689,18 +704,30 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _handleCarReleased() async {
+  Future<void> _handleCarReleased({int vehicleSlot = 1, int? declaredVehicleSlot, bool wrongCarTaken = false}) async {
     try {
-      final res = await http.post(
-        Uri.parse('$_backendBaseUrl/api/parking/release'),
-        headers: _headers,
-        body: json.encode({'userId': _userId, 'vehicleSlot': _sensorEngine.releasingOrActiveCarSlot}),
-      );
+      final int effSlot = vehicleSlot == 2 ? 2 : 1;
+      final Map<String, dynamic> payload = {
+        'userId': _userId,
+        'vehicleSlot': effSlot,
+        if (declaredVehicleSlot != null) 'declaredVehicleSlot': declaredVehicleSlot,
+        if (wrongCarTaken) 'wrongCarTaken': true,
+        if (wrongCarTaken) 'triggerSource': 'WRONG_CAR_DEPARTURE',
+      };
+      final res = await http
+          .post(
+            Uri.parse('$_backendBaseUrl/api/parking/release'),
+            headers: _headers,
+            body: json.encode(payload),
+          )
+          .timeout(const Duration(seconds: 6));
       if (res.statusCode == 200 && mounted) {
         final data = json.decode(res.body);
         final newBal = (data['newBalance'] as num?)?.toInt();
         final alreadyFree = data['alreadyFree'] == true;
-        final awarded = (data['creditsAwarded'] as num?)?.toInt() ?? (alreadyFree ? 0 : 10);
+        final isWrong = data['wrongCarTaken'] == true || wrongCarTaken;
+        final penalty = (data['penaltyApplied'] as num?)?.toInt() ?? 0;
+        final awarded = (data['creditsAwarded'] as num?)?.toInt() ?? (alreadyFree || isWrong ? 0 : 10);
         if (newBal != null) {
           final prefs = await SharedPreferences.getInstance();
           await prefs.setInt('credits_balance', newBal);
@@ -708,11 +735,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         }
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            backgroundColor: Colors.green.shade700,
+            backgroundColor: isWrong ? Colors.deepOrange.shade800 : Colors.green.shade700,
             content: Text(
-              awarded > 0
-                  ? 'Stallo liberato con successo! +$awarded crediti guadagnati.'
-                  : 'Stallo liberato sulla mappa! Saldo crediti aggiornato.',
+              isWrong
+                  ? 'Errata auto rilevata: stallo P$effSlot liberato, auto dichiarata rimasta occupata${penalty > 0 ? " (-$penalty crediti)" : ""}.'
+                  : (awarded > 0
+                      ? 'Stallo P$effSlot liberato con successo! +$awarded crediti guadagnati.'
+                      : 'Stallo P$effSlot liberato sulla mappa! Saldo crediti aggiornato.'),
             ),
           ),
         );
@@ -876,39 +905,70 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           const SizedBox(height: 24),
           const Text('Pannello Collaudo & Simulazione', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
           const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              OutlinedButton.icon(
-                onPressed: () async {
-                  await _sensorEngine.simulateParkHere();
-                  if (context.mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        duration: Duration(seconds: 2),
-                        content: Text('Parcheggio simulato attivo! Fai 3+ passi fuori Wi-Fi per testare il rilascio.'),
-                      ),
-                    );
-                  }
-                },
-                icon: Icon(
-                  _sensorEngine.isCarParked ? Icons.check_circle : Icons.pin_drop,
-                  color: _sensorEngine.isCarParked ? Colors.green.shade700 : null,
+          if (_sensorEngine.hasSecondaryCarConfigured) ...[
+            Wrap(
+              spacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                const Text('Target test:', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                ChoiceChip(
+                  label: Text('P1 • ${_sensorEngine.primaryCarLabel}'),
+                  selected: _sensorEngine.effectiveSimulationSlot == 1,
+                  selectedColor: Colors.indigo.shade100,
+                  onSelected: (_) => _sensorEngine.setSimulationTargetSlot(1),
                 ),
-                label: Text(_sensorEngine.isCarParked ? '1. Parcheggio Attivo (Riarma)' : '1. Simula Parcheggio'),
-              ),
-              OutlinedButton.icon(
-                onPressed: () => _sensorEngine.simulateApproach100m(),
-                icon: const Icon(Icons.radar),
-                label: const Text('2. Simula Avvicinamento 100m'),
-              ),
-              OutlinedButton.icon(
-                onPressed: () => _sensorEngine.simulateDeparture(),
-                icon: const Icon(Icons.exit_to_app),
-                label: const Text('3. Simula Ripartenza'),
-              ),
-            ],
+                ChoiceChip(
+                  label: Text('P2 • ${_sensorEngine.secondaryCarLabel}'),
+                  selected: _sensorEngine.effectiveSimulationSlot == 2,
+                  selectedColor: Colors.teal.shade100,
+                  onSelected: (_) => _sensorEngine.setSimulationTargetSlot(2),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+          ],
+          Builder(
+            builder: (context) {
+              final int simSlot = _sensorEngine.effectiveSimulationSlot;
+              final String slotTag = _sensorEngine.hasSecondaryCarConfigured ? ' (P$simSlot)' : '';
+              final bool simParked = simSlot == 2
+                  ? (_sensorEngine.isP2CarParked && !_sensorEngine.p2HiddenByPrivacy)
+                  : _sensorEngine.isCarParked;
+              return Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: () async {
+                      await _sensorEngine.simulateParkHere(slot: simSlot);
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            duration: const Duration(seconds: 2),
+                            content: Text('Parcheggio P$simSlot simulato attivo! Fai 3+ passi fuori Wi-Fi per testare il rilascio.'),
+                          ),
+                        );
+                      }
+                    },
+                    icon: Icon(
+                      simParked ? Icons.check_circle : Icons.pin_drop,
+                      color: simParked ? (simSlot == 2 ? Colors.teal.shade700 : Colors.indigo.shade700) : null,
+                    ),
+                    label: Text(simParked ? '1. Parcheggio Attivo$slotTag (Riarma)' : '1. Simula Parcheggio$slotTag'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () => _sensorEngine.simulateApproach100m(slot: simSlot),
+                    icon: const Icon(Icons.radar),
+                    label: Text('2. Simula Avvicinamento 100m$slotTag'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () => _sensorEngine.simulateDeparture(slot: simSlot),
+                    icon: const Icon(Icons.exit_to_app),
+                    label: Text('3. Simula Ripartenza$slotTag'),
+                  ),
+                ],
+              );
+            },
           ),
         ],
       ),
