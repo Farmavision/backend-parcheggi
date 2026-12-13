@@ -87,6 +87,7 @@ class SensorFusionEngine extends ChangeNotifier {
   int deltaGpsMeters = 150;
   int tGraziaMin = 5;
   int tCountdownSec = 30;
+  int dtCountdownMin = 5;
   // [K_RETRO_PARKING_V1]
   double kRetroProiezioneParcheggio = 1.0;
   // [GPS_SOLO_DEPARTURE_V9]
@@ -509,6 +510,13 @@ class SensorFusionEngine extends ChangeNotifier {
         SharedPreferences.getInstance().then((p) => p.setInt('t_countdown_sec', newTc));
       }
     }
+    if (snap['dtCountdownMin'] != null) {
+      final newDt = (snap['dtCountdownMin'] as num).toInt();
+      if (dtCountdownMin != newDt) {
+        dtCountdownMin = newDt;
+        SharedPreferences.getInstance().then((p) => p.setInt('dt_countdown_min', newDt));
+      }
+    }
     if (snap['kRetroProiezioneParcheggio'] != null) {
       final newKr = (snap['kRetroProiezioneParcheggio'] as num).toDouble();
       if (kRetroProiezioneParcheggio != newKr) {
@@ -845,6 +853,7 @@ class SensorFusionEngine extends ChangeNotifier {
       deltaGpsMeters = (prefs.getInt('delta_gps_m') ?? 150).clamp(50, 500);
       tGraziaMin = (prefs.getInt('t_grazia_min') ?? 5).clamp(1, 60);
       tCountdownSec = (prefs.getInt('t_countdown_sec') ?? 30).clamp(5, 120);
+      dtCountdownMin = (prefs.getInt('dt_countdown_min') ?? 5).clamp(1, 60);
       kRetroProiezioneParcheggio = (prefs.getDouble('k_retro_proiezione_parcheggio') ?? 1.0).clamp(0.0, 2.5);
       _ignoredWifis = prefs.getStringList('ignored_wifis') ?? [];
       _ignoredBtMacs = prefs.getStringList('ignored_bt_macs') ?? [];
@@ -901,6 +910,7 @@ class SensorFusionEngine extends ChangeNotifier {
     deltaGpsMeters = (prefs.getInt('delta_gps_m') ?? 150).clamp(50, 500);
     tGraziaMin = (prefs.getInt('t_grazia_min') ?? 5).clamp(1, 60);
     tCountdownSec = (prefs.getInt('t_countdown_sec') ?? 30).clamp(5, 120);
+    dtCountdownMin = (prefs.getInt('dt_countdown_min') ?? 5).clamp(1, 60);
     kRetroProiezioneParcheggio = (prefs.getDouble('k_retro_proiezione_parcheggio') ?? 1.0).clamp(0.0, 2.5);
     await _pushConfigToNative();
     await syncFromNativeBackgroundService();

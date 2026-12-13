@@ -205,6 +205,9 @@ class MainActivity : FlutterActivity() {
         (args["tCountdownSec"] as? Number)?.let {
             ed.putInt("t_countdown_sec", it.toInt().coerceIn(5, 120))
         }
+        (args["dtCountdownMin"] as? Number)?.let {
+            ed.putInt("dt_countdown_min", it.toInt().coerceIn(1, 60))
+        }
         if (args.containsKey("parkedLat") && args.containsKey("parkedLon")) {
             val lat = (args["parkedLat"] as? Number)?.toDouble()
             val lon = (args["parkedLon"] as? Number)?.toDouble()
