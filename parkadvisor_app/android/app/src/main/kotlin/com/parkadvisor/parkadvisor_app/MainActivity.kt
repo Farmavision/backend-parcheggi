@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.WindowManager
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -22,6 +23,48 @@ import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
     private var bgChannel: MethodChannel? = null
+    private var pendingBtPermResult: MethodChannel.Result? = null
+    private val REQ_BT_PERMISSIONS = 4409
+
+    private fun ensureBluetoothPermissions(result: MethodChannel.Result?) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            FixedWifiMonitorService.instance?.onBluetoothPermissionGranted()
+            result?.success(true)
+            return
+        }
+        val hasConnect = ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        val hasScan = ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
+        if (hasConnect && hasScan) {
+            FixedWifiMonitorService.instance?.onBluetoothPermissionGranted()
+            result?.success(true)
+            return
+        }
+        if (hasConnect) {
+            FixedWifiMonitorService.instance?.onBluetoothPermissionGranted()
+        }
+        pendingBtPermResult?.let {
+            try { it.success(hasConnect) } catch (_: Exception) {}
+        }
+        pendingBtPermResult = result
+        val permsToReq = mutableListOf<String>()
+        if (!hasConnect) permsToReq.add(Manifest.permission.BLUETOOTH_CONNECT)
+        if (!hasScan) permsToReq.add(Manifest.permission.BLUETOOTH_SCAN)
+        ActivityCompat.requestPermissions(this, permsToReq.toTypedArray(), REQ_BT_PERMISSIONS)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_BT_PERMISSIONS) {
+            val granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                FixedWifiMonitorService.instance?.onBluetoothPermissionGranted()
+            }
+            val res = pendingBtPermResult
+            pendingBtPermResult = null
+            try { res?.success(granted) } catch (_: Exception) {}
+        }
+    }
 
     private fun applyLockscreenPresentationFlags(keepScreenOn: Boolean) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
@@ -129,6 +172,16 @@ class MainActivity : FlutterActivity() {
             val m2 = (args["carBtMacP2"] as? String)?.trim()?.uppercase() ?: ""
             if (m2.isNotEmpty()) ed.putString("car_bt_mac_p2", m2) else ed.remove("car_bt_mac_p2")
         }
+        if (args.containsKey("ignoredBtMacs")) {
+            val rawIgn = args["ignoredBtMacs"] as? List<*>
+            val cleanIgn = rawIgn?.mapNotNull { (it as? String)?.trim()?.uppercase()?.takeIf { s -> s.isNotEmpty() } }?.toSet() ?: emptySet()
+            ed.putStringSet("ignored_bt_macs", cleanIgn)
+        }
+        if (args.containsKey("hasSecondaryCarConfigured")) {
+            ed.putBoolean("has_secondary_car_configured", args["hasSecondaryCarConfigured"] == true)
+        }
+        (args["carP1Label"] as? String)?.trim()?.takeIf { it.isNotEmpty() }?.let { ed.putString("car_p1_label", it) }
+        (args["carP2Label"] as? String)?.trim()?.takeIf { it.isNotEmpty() }?.let { ed.putString("car_p2_label", it) }
         if (args.containsKey("p1UseCharging")) ed.putBoolean("car_p1_use_charging", args["p1UseCharging"] != false)
         if (args.containsKey("p2UseCharging")) ed.putBoolean("car_p2_use_charging", args["p2UseCharging"] != false)
         (args["tGpsNoStepSec"] as? Number)?.let {
@@ -286,6 +339,9 @@ class MainActivity : FlutterActivity() {
                     } else {
                         result.success(true)
                     }
+                }
+                "ensureBluetoothPermissions" -> {
+                    ensureBluetoothPermissions(result)
                 }
                 "startMonitorService" -> {
                     startBgServiceIfPermitted()

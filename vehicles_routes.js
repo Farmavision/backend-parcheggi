@@ -1003,6 +1003,68 @@ module.exports = function registerVehiclesModule(app, deps) {
     }
   });
 
+  app.post('/api/vehicles/assign-bluetooth', async (req, res) => {
+    try {
+      const { userId, vehicleSlot = 1, btMac = '', btName = '' } = req.body || {};
+      const uid = String(userId || '').trim();
+      const cleanMac = String(btMac || '').trim().toUpperCase();
+      const cleanName = String(btName || '').trim();
+      if (!uid || !cleanMac) {
+        return res.status(400).json({ error: 'userId e btMac sono obbligatori.' });
+      }
+      const slot = Number(vehicleSlot) === 2 ? 2 : 1;
+      if (!useSupabase || !(await isMultiCarSchemaReady())) {
+        return res.json({ ok: true, localOnly: true, vehicleSlot: slot, btMac: cleanMac });
+      }
+      const nowIso = new Date().toISOString();
+      if (slot === 2) {
+        const { error: shErr } = await supabase
+          .from('vehicle_shares')
+          .update({
+            guest_bt_mac: cleanMac,
+            guest_bt_name: cleanName || null,
+            updated_at: nowIso,
+          })
+          .eq('guest_user_id', uid)
+          .in('status', ['ACTIVE', 'PENDING', 'SUSPENDED']);
+        if (shErr) throw shErr;
+
+        await supabase
+          .from('vehicles')
+          .update({ owner_bt_mac: null, updated_at: nowIso })
+          .eq('owner_user_id', uid)
+          .eq('owner_bt_mac', cleanMac);
+      } else {
+        const p1 = await ensurePrimaryVehicleForUser(uid);
+        if (p1 && p1.id) {
+          const { error: vErr } = await supabase
+            .from('vehicles')
+            .update({
+              owner_bt_mac: cleanMac,
+              owner_bt_name: cleanName || p1.owner_bt_name || null,
+              updated_at: nowIso,
+            })
+            .eq('id', p1.id);
+          if (vErr) throw vErr;
+        }
+        try {
+          await supabase.from('users').update({ car_bluetooth_mac: cleanMac }).eq('id', uid);
+        } catch (_) {}
+
+        await supabase
+          .from('vehicle_shares')
+          .update({ guest_bt_mac: null, updated_at: nowIso })
+          .eq('guest_user_id', uid)
+          .eq('guest_bt_mac', cleanMac)
+          .in('status', ['ACTIVE', 'PENDING', 'SUSPENDED']);
+      }
+      return res.json({ ok: true, vehicleSlot: slot, btMac: cleanMac, btName: cleanName });
+    } catch (err) {
+      console.error('[assign-bluetooth]', err);
+      return res.status(500).json({ error: 'Errore salvataggio Bluetooth veicolo' });
+    }
+  });
+
   async function syncPrimaryVehicleFromLegacyProfile(externalUserId, fields = {}) {
     if (!useSupabase || !externalUserId || !(await isMultiCarSchemaReady())) return null;
     const norm = normalizePlate(fields.plate || '');
