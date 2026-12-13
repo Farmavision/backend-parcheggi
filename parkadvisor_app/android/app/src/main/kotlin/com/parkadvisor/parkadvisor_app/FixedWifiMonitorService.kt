@@ -7,7 +7,9 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothHeadset
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
@@ -88,6 +90,10 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         const val ACTION_SAVE_WIFI_HOME = "com.parkadvisor.ACTION_SAVE_WIFI_HOME"
         const val ACTION_SAVE_WIFI_WORK = "com.parkadvisor.ACTION_SAVE_WIFI_WORK"
         const val ACTION_IGNORE_WIFI = "com.parkadvisor.ACTION_IGNORE_WIFI"
+        const val BT_PROMPT_NOTIF_ID = 9043
+        const val ACTION_SAVE_BT_P1 = "com.parkadvisor.ACTION_SAVE_BT_P1"
+        const val ACTION_SAVE_BT_P2 = "com.parkadvisor.ACTION_SAVE_BT_P2"
+        const val ACTION_IGNORE_BT = "com.parkadvisor.ACTION_IGNORE_BT"
 
         const val GEOFENCE_REQ_ID = "parknow_active_stall_geofence"
         const val GEOFENCE_REQ_ID_P2 = "parknow_active_stall_geofence_p2"
@@ -585,6 +591,18 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
     }
 
+    @Volatile private var pendingUnknownBtMac: String? = null
+    @Volatile private var pendingUnknownBtName: String? = null
+    @Volatile private var lastLocalBtAssignMs: Long = 0L
+    private val sessionPromptedBtMacs = mutableSetOf<String>()
+    private val activelyConnectedUnknownBtMacs = mutableSetOf<String>()
+
+    fun onBluetoothPermissionGranted() {
+        handler.post {
+            checkInitialBluetoothConnection(triggerTransition = true, promptUnknown = true)
+        }
+    }
+
     private val internalReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
@@ -598,6 +616,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 ACTION_SAVE_WIFI_HOME -> handleSaveWifiAction(intent.getStringExtra("wifi_ssid"), isHome = true)
                 ACTION_SAVE_WIFI_WORK -> handleSaveWifiAction(intent.getStringExtra("wifi_ssid"), isHome = false)
                 ACTION_IGNORE_WIFI -> handleIgnoreWifiAction(intent.getStringExtra("wifi_ssid"))
+                ACTION_SAVE_BT_P1 -> handleSaveBtAction(intent.getStringExtra("bt_mac"), intent.getStringExtra("bt_name"), slot = 1)
+                ACTION_SAVE_BT_P2 -> handleSaveBtAction(intent.getStringExtra("bt_mac"), intent.getStringExtra("bt_name"), slot = 2)
+                ACTION_IGNORE_BT -> handleIgnoreBtAction(intent.getStringExtra("bt_mac"))
             }
         }
     }
@@ -629,7 +650,11 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 return
             }
 
-            if (action == BluetoothDevice.ACTION_ACL_CONNECTED || action == BluetoothDevice.ACTION_ACL_DISCONNECTED) {
+            if (action == BluetoothDevice.ACTION_ACL_CONNECTED ||
+                action == BluetoothDevice.ACTION_ACL_DISCONNECTED ||
+                action == BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED ||
+                action == BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED ||
+                action == BluetoothDevice.ACTION_BOND_STATE_CHANGED) {
                 val dev: BluetoothDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
                 } else {
@@ -637,17 +662,51 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                     intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
                 }
                 val devMac = dev?.address?.trim()?.uppercase() ?: return
-                val matchedSlot = resolveCarBtSlotForMac(devMac)
-                if (matchedSlot == 0) return
+                val devName = safeReadBtDeviceName(dev, devMac)
 
-                when (action) {
-                    BluetoothDevice.ACTION_ACL_CONNECTED -> {
+                val isConnectEvent = when (action) {
+                    BluetoothDevice.ACTION_ACL_CONNECTED -> true
+                    BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED,
+                    BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED ->
+                        intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1) == BluetoothProfile.STATE_CONNECTED
+                    BluetoothDevice.ACTION_BOND_STATE_CHANGED ->
+                        intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, -1) == BluetoothDevice.BOND_BONDED &&
+                            (activelyConnectedUnknownBtMacs.contains(devMac) || isBtDeviceCurrentlyConnected(dev))
+                    else -> false
+                }
+                val isDisconnectEvent = when (action) {
+                    BluetoothDevice.ACTION_ACL_DISCONNECTED -> true
+                    BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED,
+                    BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED ->
+                        intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1) == BluetoothProfile.STATE_DISCONNECTED
+                    else -> false
+                }
+
+                val matchedSlot = resolveCarBtSlotForMac(devMac)
+                if (matchedSlot == 1 || matchedSlot == 2) {
+                    if (isConnectEvent) {
+                        activelyConnectedUnknownBtMacs.remove(devMac)
+                        if (pendingUnknownBtMac == devMac) {
+                            pendingUnknownBtMac = null
+                            pendingUnknownBtName = null
+                            cancelBtPromptNotification()
+                        }
+                        val alreadyActive = isCarBtConnected && connectedCarBtSlot == matchedSlot && userActivityState == STATE_IN_CAR
                         isCarBtConnected = true
                         connectedCarBtSlot = matchedSlot
                         btDeniedUntilDisconnect = false
-                        onCarBluetoothConnected()
-                    }
-                    BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
+                        if (!alreadyActive) {
+                            onCarBluetoothConnected()
+                            if (isOnFixedWifi()) persistAndBroadcastState(forceNotification = false)
+                        } else {
+                            persistAndBroadcastState(forceNotification = false)
+                        }
+                    } else if (isDisconnectEvent) {
+                        if (!isCarBtConnected) return
+                        if (connectedCarBtSlot != 0 && connectedCarBtSlot != matchedSlot) return
+                        if (action != BluetoothDevice.ACTION_ACL_DISCONNECTED && isBtDeviceCurrentlyConnected(dev)) {
+                            return
+                        }
                         lastDisconnectedCarBtSlot = matchedSlot
                         lastDisconnectedCarBtMs = System.currentTimeMillis()
                         isCarBtConnected = false
@@ -655,6 +714,31 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                         btDeniedUntilDisconnect = false
                         onCarBluetoothDisconnected()
                     }
+                    return
+                }
+
+                // Dispositivo Bluetooth non ancora attribuito a un'auto registrata
+                if (isConnectEvent) {
+                    if (isBtMacIgnored(devMac)) return
+                    val bondState = try { dev?.bondState ?: BluetoothDevice.BOND_NONE } catch (_: Exception) { BluetoothDevice.BOND_NONE }
+                    val devType = try { dev?.type ?: BluetoothDevice.DEVICE_TYPE_UNKNOWN } catch (_: Exception) { BluetoothDevice.DEVICE_TYPE_UNKNOWN }
+                    val isAudioProfile = (action == BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED || action == BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+                    if (!isAudioProfile && bondState == BluetoothDevice.BOND_NONE && devType == BluetoothDevice.DEVICE_TYPE_LE) {
+                        return
+                    }
+                    activelyConnectedUnknownBtMacs.add(devMac)
+                    if (bondState == BluetoothDevice.BOND_BONDING && !isAudioProfile) {
+                        handler.postDelayed({
+                            if (activelyConnectedUnknownBtMacs.contains(devMac) && resolveCarBtSlotForMac(devMac) == 0 && !isBtMacIgnored(devMac)) {
+                                promptUnknownCarBluetooth(devMac, safeReadBtDeviceName(dev, devMac))
+                            }
+                        }, 1800L)
+                    } else {
+                        promptUnknownCarBluetooth(devMac, devName)
+                    }
+                } else if (isDisconnectEvent && action == BluetoothDevice.ACTION_ACL_DISCONNECTED) {
+                    activelyConnectedUnknownBtMacs.remove(devMac)
+                    sessionPromptedBtMacs.remove(devMac)
                 }
             }
         }
@@ -678,7 +762,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         createNotificationChannels()
         startForegroundCompat()
 
-        checkInitialBluetoothConnection()
+        checkInitialBluetoothConnection(triggerTransition = false, promptUnknown = true)
         checkInitialPowerState()
         registerStepSensors()
         registerReceivers()
@@ -740,7 +824,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             unregisterReceiver(systemReceiver)
             networkCallback?.let { connectivityManager?.unregisterNetworkCallback(it) }
             cancelGracePeriodRearm()
-            geofencingClient.removeGeofences(listOf(GEOFENCE_REQ_ID))
+            geofencingClient.removeGeofences(listOf(GEOFENCE_REQ_ID, GEOFENCE_REQ_ID_P2))
         } catch (_: Exception) {}
         super.onDestroy()
     }
@@ -780,6 +864,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             "sessionSteps" to sessionSteps,
             "carBtConnected" to isCarBtConnected,
             "connectedCarBtSlot" to connectedCarBtSlot,
+            "carBtMacP1" to (prefs.getString("car_bt_mac_p1", "") ?: ""),
+            "carBtMacP2" to (prefs.getString("car_bt_mac_p2", "") ?: ""),
+            "carBtMac" to (prefs.getString("car_bt_mac", "") ?: ""),
+            "ignoredBtMacs" to ((prefs.getStringSet("ignored_bt_macs", emptySet()) ?: emptySet()).toList()),
+            "pendingUnknownBtMac" to (pendingUnknownBtMac ?: ""),
+            "pendingUnknownBtName" to (pendingUnknownBtName ?: ""),
             "promptInCar" to prefs.getBoolean("prompt_in_car", false),
             "promptRelease" to prefs.getBoolean("prompt_release", false),
             "hasParked" to (coordsP1 != null),
@@ -919,6 +1009,17 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             val rawList = args["ignoredWifis"] as? List<*>
             val cleanSet = rawList?.mapNotNull { (it as? String)?.replace("\"", "")?.trim()?.takeIf { s -> s.isNotEmpty() } }?.toSet() ?: emptySet()
             ed.putStringSet("ignored_wifis", cleanSet)
+        }
+        if (args.containsKey("ignoredBtMacs")) {
+            val rawBtIgn = args["ignoredBtMacs"] as? List<*>
+            val cleanBtIgn = rawBtIgn?.mapNotNull { (it as? String)?.trim()?.uppercase()?.takeIf { s -> s.isNotEmpty() } }?.toSet() ?: emptySet()
+            ed.putStringSet("ignored_bt_macs", cleanBtIgn)
+            val curPendingBt = pendingUnknownBtMac
+            if (curPendingBt != null && cleanBtIgn.contains(curPendingBt)) {
+                pendingUnknownBtMac = null
+                pendingUnknownBtName = null
+                cancelBtPromptNotification()
+            }
         }
         if (args["clearWorkWifi"] == true) {
             ed.remove("work_wifi_ssid")
@@ -1219,6 +1320,17 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
         val forced = (args["forceUserState"] as? String)?.trim()
         ed.apply()
+        val assignBtMacArg = (args["assignBtMac"] as? String)?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
+        if (assignBtMacArg != null) {
+            val assignSlotArg = ((args["assignBtSlot"] as? Number)?.toInt() ?: 1).let { if (it == 2) 2 else 1 }
+            val assignNameArg = (args["assignBtName"] as? String)?.trim()
+            handleSaveBtAction(assignBtMacArg, assignNameArg, slot = assignSlotArg)
+            return buildSnapshotMap()
+        }
+        (args["connectedCarBtMac"] as? String)?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }?.let { bleMac ->
+            val bSlot = resolveCarBtSlotForMac(bleMac)
+            if (bSlot == 1 || bSlot == 2) connectedCarBtSlot = bSlot
+        }
         if (args["cancelLeavingSoon"] == true) {
             handler.post {
                 isLeavingSoonActive = false
@@ -1270,6 +1382,20 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             isCarBtConnected = false
             btDeniedUntilDisconnect = false
             onCarBluetoothDisconnected()
+            return buildSnapshotMap()
+        }
+        if (triggerBleConnect) {
+            isCarBtConnected = true
+            btDeniedUntilDisconnect = false
+            if (connectedCarBtSlot != 1 && connectedCarBtSlot != 2) {
+                connectedCarBtSlot = when {
+                    !prefs.getString("car_bt_mac_p1", null).isNullOrBlank() || !prefs.getString("car_bt_mac", null).isNullOrBlank() -> 1
+                    !prefs.getString("car_bt_mac_p2", null).isNullOrBlank() -> 2
+                    else -> 1
+                }
+            }
+            onCarBluetoothConnected()
+            if (isOnFixedWifi()) persistAndBroadcastState(forceNotification = false)
             return buildSnapshotMap()
         }
 
@@ -2657,42 +2783,143 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         } catch (_: Exception) {}
     }
 
-    private fun checkInitialBluetoothConnection() {
+    private fun hasBluetoothConnectPerm(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    private fun safeReadBtDeviceName(dev: BluetoothDevice?, fallbackMac: String): String {
+        if (dev != null && hasBluetoothConnectPerm()) {
+            try {
+                val n = dev.name?.trim()
+                if (!n.isNullOrEmpty()) return n
+            } catch (_: Exception) {}
+        }
+        return "Dispositivo BT ($fallbackMac)"
+    }
+
+    private fun isBtDeviceCurrentlyConnected(dev: BluetoothDevice?): Boolean {
+        if (dev == null || !hasBluetoothConnectPerm()) return false
+        try {
+            val m = dev.javaClass.getMethod("isConnected")
+            if (m.invoke(dev) == true) return true
+        } catch (_: Exception) {}
+        return try {
+            val bm = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            bm?.getConnectedDevices(BluetoothProfile.GATT)?.any {
+                it.address?.equals(dev.address, ignoreCase = true) == true
+            } == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isMacCurrentlyConnected(targetMac: String): Boolean {
+        val norm = targetMac.trim().uppercase()
+        if (norm.isEmpty()) return false
+        if (activelyConnectedUnknownBtMacs.contains(norm)) return true
+        if (!hasBluetoothConnectPerm()) return false
+        return try {
+            val bm = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager ?: return false
+            if (bm.getConnectedDevices(BluetoothProfile.GATT).any { it.address?.trim()?.uppercase() == norm }) return true
+            val bonded = bm.adapter?.bondedDevices?.firstOrNull { it.address?.trim()?.uppercase() == norm }
+            isBtDeviceCurrentlyConnected(bonded)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun checkInitialBluetoothConnection(triggerTransition: Boolean = false, promptUnknown: Boolean = false) {
+        if (!hasBluetoothConnectPerm()) return
         val savedMacs = (
             splitCsv(prefs.getString("car_bt_mac_p1", null)) +
             splitCsv(prefs.getString("car_bt_mac_p2", null)) +
             splitCsv(prefs.getString("car_bt_mac", null))
         ).map { it.uppercase() }.distinct()
-        if (savedMacs.isEmpty()) return
         try {
-            val hasBtPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
-            } else {
-                true
-            }
-            if (!hasBtPerm) return
             val bm = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager ?: return
-            val gattMatchedDev = bm.getConnectedDevices(BluetoothProfile.GATT).firstOrNull { dev ->
-                val m = dev.address?.uppercase() ?: ""
-                savedMacs.any { it == m }
-            }
-            if (gattMatchedDev != null) {
-                isCarBtConnected = true
-                val gSlot = resolveCarBtSlotForMac(gattMatchedDev.address ?: "")
-                if (gSlot == 1 || gSlot == 2) connectedCarBtSlot = gSlot
-                return
-            }
-            val adapter: BluetoothAdapter? = bm.adapter
-            val bondedMatches = adapter?.bondedDevices?.filter { dev ->
-                val m = dev.address?.uppercase() ?: ""
-                savedMacs.any { it == m }
-            } ?: emptyList()
-            for (bonded in bondedMatches) {
-                val m = bonded.javaClass.getMethod("isConnected")
-                if (m.invoke(bonded) == true) {
-                    isCarBtConnected = true
-                    break
+            if (savedMacs.isNotEmpty()) {
+                val gattMatchedDev = bm.getConnectedDevices(BluetoothProfile.GATT).firstOrNull { dev ->
+                    val m = dev.address?.uppercase() ?: ""
+                    savedMacs.any { it == m }
                 }
+                if (gattMatchedDev != null) {
+                    val wasConnected = isCarBtConnected
+                    isCarBtConnected = true
+                    val gSlot = resolveCarBtSlotForMac(gattMatchedDev.address ?: "")
+                    if (gSlot == 1 || gSlot == 2) connectedCarBtSlot = gSlot
+                    if (triggerTransition && (!wasConnected || userActivityState != STATE_IN_CAR) && !btDeniedUntilDisconnect) {
+                        onCarBluetoothConnected()
+                    }
+                    return
+                }
+            }
+            val adapter: BluetoothAdapter = bm.adapter ?: return
+            val allBonded = adapter.bondedDevices?.toList() ?: emptyList()
+            if (savedMacs.isNotEmpty()) {
+                val bondedMatches = allBonded.filter { dev ->
+                    val m = dev.address?.uppercase() ?: ""
+                    savedMacs.any { it == m }
+                }
+                for (bonded in bondedMatches) {
+                    if (isBtDeviceCurrentlyConnected(bonded)) {
+                        val wasConnected = isCarBtConnected
+                        isCarBtConnected = true
+                        val bSlot = resolveCarBtSlotForMac(bonded.address ?: "")
+                        if (bSlot == 1 || bSlot == 2) connectedCarBtSlot = bSlot
+                        if (triggerTransition && (!wasConnected || userActivityState != STATE_IN_CAR) && !btDeniedUntilDisconnect) {
+                            onCarBluetoothConnected()
+                        }
+                        return
+                    }
+                }
+            }
+            for (profile in intArrayOf(BluetoothProfile.HEADSET, BluetoothProfile.A2DP)) {
+                if (adapter.getProfileConnectionState(profile) != BluetoothProfile.STATE_CONNECTED) continue
+                adapter.getProfileProxy(this, object : BluetoothProfile.ServiceListener {
+                    override fun onServiceConnected(p: Int, proxy: BluetoothProfile) {
+                        try {
+                            val connectedList = proxy.connectedDevices ?: emptyList()
+                            val matched = connectedList.firstOrNull { dev ->
+                                val mac = dev.address?.uppercase() ?: ""
+                                savedMacs.any { it == mac }
+                            }
+                            if (matched != null) {
+                                val pSlot = resolveCarBtSlotForMac(matched.address ?: "")
+                                handler.post {
+                                    val wasConnected = isCarBtConnected
+                                    isCarBtConnected = true
+                                    if (pSlot == 1 || pSlot == 2) connectedCarBtSlot = pSlot
+                                    if ((triggerTransition || !wasConnected) && !btDeniedUntilDisconnect && userActivityState != STATE_IN_CAR) {
+                                        onCarBluetoothConnected()
+                                    }
+                                }
+                            } else if (promptUnknown) {
+                                val unknownDev = connectedList.firstOrNull { dev ->
+                                    val mac = dev.address?.trim()?.uppercase() ?: ""
+                                    mac.isNotEmpty() && resolveCarBtSlotForMac(mac) == 0 && !isBtMacIgnored(mac)
+                                }
+                                if (unknownDev != null) {
+                                    val uMac = unknownDev.address?.trim()?.uppercase() ?: ""
+                                    val uName = safeReadBtDeviceName(unknownDev, uMac)
+                                    handler.post {
+                                        if (uMac.isNotEmpty() && resolveCarBtSlotForMac(uMac) == 0 && !isBtMacIgnored(uMac)) {
+                                            activelyConnectedUnknownBtMacs.add(uMac)
+                                            promptUnknownCarBluetooth(uMac, uName)
+                                        }
+                                    }
+                                }
+                            }
+                        } catch (_: Exception) {
+                        } finally {
+                            try { adapter.closeProfileProxy(p, proxy) } catch (_: Exception) {}
+                        }
+                    }
+                    override fun onServiceDisconnected(p: Int) {}
+                }, profile)
             }
         } catch (_: Exception) {}
     }
@@ -5341,6 +5568,205 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         } catch (_: Exception) {}
     }
 
+    private fun isBtMacIgnored(mac: String): Boolean {
+        val norm = mac.trim().uppercase()
+        if (norm.isEmpty()) return true
+        val ign = prefs.getStringSet("ignored_bt_macs", emptySet()) ?: emptySet()
+        return ign.any { it.trim().uppercase() == norm }
+    }
+
+    private fun cancelBtPromptNotification() {
+        try {
+            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(BT_PROMPT_NOTIF_ID)
+        } catch (_: Exception) {}
+    }
+
+    private fun cleanCarDisplayLabel(raw: String?, fallback: String): String {
+        val base = (raw ?: "").replace("(P1)", "", ignoreCase = true)
+            .replace("(P2)", "", ignoreCase = true)
+            .replace("Auto P1", "", ignoreCase = true)
+            .replace("Auto P2", "", ignoreCase = true)
+            .replace("Auto 1", "", ignoreCase = true)
+            .replace("Auto 2", "", ignoreCase = true)
+            .trim()
+        return if (base.isNotEmpty()) base else fallback
+    }
+
+    private fun promptUnknownCarBluetooth(devMac: String, devName: String) {
+        val norm = devMac.trim().uppercase()
+        if (norm.isEmpty() || resolveCarBtSlotForMac(norm) != 0 || isBtMacIgnored(norm)) return
+        if (sessionPromptedBtMacs.contains(norm) && pendingUnknownBtMac == norm) return
+        sessionPromptedBtMacs.add(norm)
+        pendingUnknownBtMac = norm
+        pendingUnknownBtName = devName
+        showUnknownBtPromptNotification(norm, devName)
+        persistAndBroadcastState(forceNotification = false)
+    }
+
+    private fun showUnknownBtPromptNotification(mac: String, name: String) {
+        try {
+            val hasTwoCars = hasSecondaryCarConfigured()
+            val p1Full = cleanCarDisplayLabel(prefs.getString("car_p1_label", null), "Auto 1")
+            val p2Full = cleanCarDisplayLabel(prefs.getString("car_p2_label", null), "Auto 2")
+            val openAppPi = PendingIntent.getActivity(
+                this, 40,
+                Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val saveP1Pi = PendingIntent.getBroadcast(
+                this, 41,
+                Intent(ACTION_SAVE_BT_P1).setPackage(packageName).putExtra("bt_mac", mac).putExtra("bt_name", name),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val saveP2Pi = PendingIntent.getBroadcast(
+                this, 42,
+                Intent(ACTION_SAVE_BT_P2).setPackage(packageName).putExtra("bt_mac", mac).putExtra("bt_name", name),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val ignorePi = PendingIntent.getBroadcast(
+                this, 43,
+                Intent(ACTION_IGNORE_BT).setPackage(packageName).putExtra("bt_mac", mac),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val title = "Bluetooth rilevato: $name"
+            val body = if (hasTwoCars) {
+                "Scegli a quale auto registrata attribuire questo Bluetooth:\n• A1: $p1Full\n• A2: $p2Full"
+            } else {
+                "Vuoi attribuire questo Bluetooth alla tua auto ($p1Full)?"
+            }
+
+            val builder = NotificationCompat.Builder(this, CHANNEL_ALERT)
+                .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setContentIntent(openAppPi)
+                .setAutoCancel(true)
+
+            if (hasTwoCars) {
+                val p1Short = if (p1Full.length > 9) p1Full.take(9).trim() else p1Full
+                val p2Short = if (p2Full.length > 9) p2Full.take(9).trim() else p2Full
+                builder.addAction(0, "A1 · $p1Short", saveP1Pi)
+                builder.addAction(0, "A2 · $p2Short", saveP2Pi)
+                builder.addAction(0, "Ignora", ignorePi)
+            } else {
+                val p1Short = if (p1Full.length > 13) p1Full.take(13).trim() else p1Full
+                builder.addAction(0, "Associa a $p1Short", saveP1Pi)
+                builder.addAction(0, "Ignora", ignorePi)
+            }
+
+            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(BT_PROMPT_NOTIF_ID, builder.build())
+        } catch (_: Exception) {}
+    }
+
+    private fun handleSaveBtAction(rawMac: String?, rawName: String?, slot: Int) {
+        val cleanMac = rawMac?.trim()?.uppercase()?.takeIf { it.isNotEmpty() } ?: return
+        val cleanName = rawName?.trim()?.takeIf { it.isNotEmpty() } ?: "Bluetooth Auto"
+        val targetSlot = if (slot == 2) 2 else 1
+        lastLocalBtAssignMs = System.currentTimeMillis()
+
+        val p1List = splitCsv(prefs.getString("car_bt_mac_p1", null)).map { it.uppercase() }.toMutableList()
+        val legacyList = splitCsv(prefs.getString("car_bt_mac", null)).map { it.uppercase() }
+        for (m in legacyList) {
+            if (!p1List.contains(m)) p1List.add(m)
+        }
+        val p2List = splitCsv(prefs.getString("car_bt_mac_p2", null)).map { it.uppercase() }.toMutableList()
+        p1List.removeAll { p2List.contains(it) }
+
+        if (targetSlot == 2) {
+            p1List.removeAll { it == cleanMac }
+            if (!p2List.contains(cleanMac)) p2List.add(cleanMac)
+        } else {
+            p2List.removeAll { it == cleanMac }
+            if (!p1List.contains(cleanMac)) p1List.add(cleanMac)
+        }
+
+        val ignSet = (prefs.getStringSet("ignored_bt_macs", emptySet()) ?: emptySet())
+            .filter { !it.equals(cleanMac, ignoreCase = true) }
+            .toSet()
+
+        val ed = prefs.edit()
+        if (p1List.isNotEmpty()) {
+            val joinedP1 = p1List.distinct().joinToString(",")
+            ed.putString("car_bt_mac_p1", joinedP1)
+            ed.putString("car_bt_mac", joinedP1)
+        } else {
+            ed.remove("car_bt_mac_p1")
+            ed.remove("car_bt_mac")
+        }
+        if (p2List.isNotEmpty()) {
+            ed.putString("car_bt_mac_p2", p2List.distinct().joinToString(","))
+        } else {
+            ed.remove("car_bt_mac_p2")
+        }
+        ed.putStringSet("ignored_bt_macs", ignSet)
+        ed.apply()
+
+        pendingUnknownBtMac = null
+        pendingUnknownBtName = null
+        sessionPromptedBtMacs.remove(cleanMac)
+        cancelBtPromptNotification()
+
+        val currentlyConnected = activelyConnectedUnknownBtMacs.remove(cleanMac) || isMacCurrentlyConnected(cleanMac)
+        if (currentlyConnected) {
+            isCarBtConnected = true
+            connectedCarBtSlot = targetSlot
+            btDeniedUntilDisconnect = false
+            lastInCarDenyMs = 0L
+            onCarBluetoothConnected()
+            if (isOnFixedWifi()) {
+                persistAndBroadcastState(forceNotification = false)
+            }
+        } else {
+            persistAndBroadcastState(forceNotification = false)
+        }
+
+        syncAssignedBtToServer(targetSlot, cleanMac, cleanName)
+    }
+
+    private fun handleIgnoreBtAction(rawMac: String?) {
+        val cleanMac = rawMac?.trim()?.uppercase()?.takeIf { it.isNotEmpty() } ?: return
+        val current = (prefs.getStringSet("ignored_bt_macs", emptySet()) ?: emptySet()).map { it.uppercase() }.toMutableSet()
+        current.add(cleanMac)
+        prefs.edit().putStringSet("ignored_bt_macs", current).apply()
+        activelyConnectedUnknownBtMacs.remove(cleanMac)
+        if (pendingUnknownBtMac == cleanMac) {
+            pendingUnknownBtMac = null
+            pendingUnknownBtName = null
+        }
+        cancelBtPromptNotification()
+        persistAndBroadcastState(forceNotification = false)
+    }
+
+    private fun syncAssignedBtToServer(slot: Int, btMac: String, btName: String) {
+        val uid = resolveActiveUserId()
+        if (uid.isBlank()) return
+        Thread {
+            try {
+                val base = (prefs.getString("backend_base_url", null)?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() })
+                    ?: "https://parknow-api.onrender.com"
+                val conn = (URL("$base/api/vehicles/assign-bluetooth").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                }
+                val payload = JSONObject().apply {
+                    put("userId", uid)
+                    put("vehicleSlot", slot)
+                    put("btMac", btMac)
+                    put("btName", btName)
+                }
+                conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+                conn.responseCode
+                conn.disconnect()
+            } catch (_: Exception) {}
+        }.start()
+    }
+
     private fun showUnknownWifiPromptNotification(ssid: String) {
         try {
             val homePi = PendingIntent.getBroadcast(
@@ -5476,6 +5902,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 syncRemoteSystemSettingsIfNeeded(force = false)
                 syncRemoteActiveParkingIfNeeded(force = false)
                 syncNativeGeofenceWithActiveParking()
+                if (!isCarBtConnected) checkInitialBluetoothConnection(triggerTransition = true, promptUnknown = true)
                 evaluateConnectedWifiState()
                 updateGeofenceApproachMonitor(triggerImmediateCheck = false)
                 handler.postDelayed(this, 30_000L)
@@ -5555,10 +5982,15 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                             val p1Lbl = listOf(primaryVeh.optString("brand", "").trim(), primaryVeh.optString("model", "").trim()).filter { it.isNotEmpty() }.joinToString(" ").ifEmpty { "Auto P1" }
                             metaEd.putString("car_p1_label", p1Lbl)
                             val srvBt1 = primaryVeh.optString("btMac", "").trim().uppercase()
-                            if (srvBt1.isNotEmpty()) {
-                                metaEd.putString("car_bt_mac_p1", srvBt1)
-                                if (prefs.getString("car_bt_mac", null).isNullOrBlank()) {
-                                    metaEd.putString("car_bt_mac", srvBt1)
+                            if (srvBt1.isNotEmpty() && (nowPost - lastLocalBtAssignMs) > 30_000L) {
+                                val merged1 = (splitCsv(prefs.getString("car_bt_mac_p1", null)) + splitCsv(srvBt1))
+                                    .map { it.uppercase() }
+                                    .filter { it.isNotEmpty() && !isBtMacIgnored(it) }
+                                    .distinct()
+                                if (merged1.isNotEmpty()) {
+                                    val j1 = merged1.joinToString(",")
+                                    metaEd.putString("car_bt_mac_p1", j1)
+                                    metaEd.putString("car_bt_mac", j1)
                                 }
                             }
                         }
@@ -5566,8 +5998,14 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                             val p2Lbl = listOf(secondaryVeh.optString("brand", "").trim(), secondaryVeh.optString("model", "").trim()).filter { it.isNotEmpty() }.joinToString(" ").ifEmpty { "Auto P2" }
                             metaEd.putString("car_p2_label", p2Lbl)
                             val srvBt2 = secondaryVeh.optString("btMac", "").trim().uppercase()
-                            if (srvBt2.isNotEmpty()) {
-                                metaEd.putString("car_bt_mac_p2", srvBt2)
+                            if (srvBt2.isNotEmpty() && (nowPost - lastLocalBtAssignMs) > 30_000L) {
+                                val merged2 = (splitCsv(prefs.getString("car_bt_mac_p2", null)) + splitCsv(srvBt2))
+                                    .map { it.uppercase() }
+                                    .filter { it.isNotEmpty() && !isBtMacIgnored(it) }
+                                    .distinct()
+                                if (merged2.isNotEmpty()) {
+                                    metaEd.putString("car_bt_mac_p2", merged2.joinToString(","))
+                                }
                             }
                         }
                         metaEd.apply()
@@ -6113,12 +6551,18 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             addAction(ACTION_SAVE_WIFI_HOME)
             addAction(ACTION_SAVE_WIFI_WORK)
             addAction(ACTION_IGNORE_WIFI)
+            addAction(ACTION_SAVE_BT_P1)
+            addAction(ACTION_SAVE_BT_P2)
+            addAction(ACTION_IGNORE_BT)
         }
         ContextCompat.registerReceiver(this, internalReceiver, internalFilter, ContextCompat.RECEIVER_EXPORTED)
 
         val sysFilter = IntentFilter().apply {
             addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
             addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+            addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
             addAction(WifiManager.WIFI_STATE_CHANGED_ACTION)
             addAction(Intent.ACTION_POWER_CONNECTED)
             addAction(Intent.ACTION_POWER_DISCONNECTED)
