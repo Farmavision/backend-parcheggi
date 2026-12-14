@@ -208,6 +208,9 @@ class MainActivity : FlutterActivity() {
         (args["dtCountdownMin"] as? Number)?.let {
             ed.putInt("dt_countdown_min", it.toInt().coerceIn(1, 60))
         }
+        (args["dSgancioM"] as? Number)?.let {
+            ed.putInt("d_sgancio_m", it.toInt().coerceIn(40, 300))
+        }
         if (args.containsKey("parkedLat") && args.containsKey("parkedLon")) {
             val lat = (args["parkedLat"] as? Number)?.toDouble()
             val lon = (args["parkedLon"] as? Number)?.toDouble()
@@ -373,6 +376,10 @@ class MainActivity : FlutterActivity() {
                 }
                 "denyInCar" -> {
                     sendBroadcast(Intent(FixedWifiMonitorService.ACTION_DENY_IN_CAR).setPackage(packageName))
+                    result.success(true)
+                }
+                "detachCoTravel" -> {
+                    sendBroadcast(Intent(FixedWifiMonitorService.ACTION_DETACH_COTRAVEL).setPackage(packageName))
                     result.success(true)
                 }
                 else -> result.notImplemented()

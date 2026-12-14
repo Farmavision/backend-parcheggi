@@ -228,7 +228,7 @@ function purgeDeletedUserRuntimeState(externalUserId, spotIds = []) {
 
 async function getSystemSettings() {
   // [K_RETRO_PARKING_V1]
-  const defaults = { reward_release: 10, fee_search: 5, penalty_false_release: 15, wifi_exit_timeout_sec: 35, gps_idle_timeout_min: 12, release_delta_minutes: 5, auto_release_delay_s: 60, t_grazia_min: 5, t_countdown_sec: 30, dt_countdown_min: 5, t_stallo_libero_sec: 60, t_stallo_forselibero_sec: 120, k_retro_proiezione_parcheggio: 1.0, v_min_ripartenza_kmh: 10.0, n_misure_ripartenza: 3, d_min_ripartenza_m: 25, r_prossimita_stallo_m: 30, t_imbarco_auto_sec: 180 }; // [GPS_SOLO_DEPARTURE_V9]
+  const defaults = { reward_release: 10, fee_search: 5, penalty_false_release: 15, wifi_exit_timeout_sec: 35, gps_idle_timeout_min: 12, release_delta_minutes: 5, auto_release_delay_s: 60, t_grazia_min: 5, t_countdown_sec: 30, dt_countdown_min: 5, d_sgancio_m: 80, t_stallo_libero_sec: 60, t_stallo_forselibero_sec: 120, k_retro_proiezione_parcheggio: 1.0, v_min_ripartenza_kmh: 10.0, n_misure_ripartenza: 3, d_min_ripartenza_m: 25, r_prossimita_stallo_m: 30, t_imbarco_auto_sec: 180 }; // [GPS_SOLO_DEPARTURE_V9]
   Object.assign(defaults, { fin_rilascio_min: 30, r_geofence_rilascioprogrammato_m: 1000, sched_pre_notify_min: 15, sched_postpone_step_min: 15, sched_max_eta_cancel_min: 20, sched_eta_alert_delta_min: 4, reward_sched_today: 5, reward_sched_recurring: 5, monthly_credits_primary_car: 0, monthly_credits_secondary_car: 10, p_errata_auto: 10 });
   if (useSupabase) {
     const { data: sRows } = await supabase.from('system_settings').select('setting_key, setting_value');
@@ -436,6 +436,7 @@ app.get('/', async (req, res) => {
 });
 
 app.get('/api/parking/my-spot', async (req, res) => {
+  if (global.__coTravelManager && req.query?.userId) global.__coTravelManager.recordPassiveLocation(req.query.userId, req.query.lat, req.query.lon);
   try {
     await processExpiredReleaseVerifications();
     const { userId, lat, lon } = req.query;
@@ -533,6 +534,7 @@ app.get('/api/parking/nearby', async (req, res) => {
 });
 
 app.post('/api/parking/park', async (req, res) => {
+  if (global.__coTravelManager && req.body?.userId && global.__coTravelManager.isDormantCoMoving(req.body.userId)) return res.status(409).json({ error: 'Profilo agganciato in Co-Movimento: parcheggio sospeso.' });
   try {
     const { userId, latitude, longitude, detectionMethod = 'SENSOR_FUSION', accuracyM = null, telemetry = null, vehicleId = null, vehicleSlot = 1 } = req.body;
     if (!userId || latitude == null || longitude == null) return res.status(400).json({ error: 'Parametri mancanti' });
@@ -599,6 +601,10 @@ app.post('/api/parking/confirm-release', async (req, res) => {
     if (!resolved.allowed) return res.status(403).json({ error: resolved.error || 'Veicolo non autorizzato' });
     const effVehId = resolved.vehicleId || null;
     const effSlot = resolved.slot || 1;
+    if (global.__coTravelManager) {
+      if (global.__coTravelManager.isDormantCoMoving(userId)) return res.status(409).json({ error: 'Profilo agganciato in Co-Movimento: rilascio sospeso.' });
+      if (triggerSource !== 'SCHEDULED_WINDOW_UNCONFIRMED') global.__coTravelManager.onLeaderReleaseEvent({ userId, triggerType: String(triggerSource || 'USER_CONFIRM'), vehicleId: effVehId, lat: req.body?.lat ?? null, lon: req.body?.lon ?? null, isScheduled: String(triggerSource || '').startsWith('SCHEDULED_') });
+    }
 
     const settings = await getSystemSettings();
     const baseDelta = settings.release_delta_minutes || 5;
@@ -687,6 +693,7 @@ app.post('/api/parking/confirm-release', async (req, res) => {
 });
 
 app.post('/api/parking/cancel-release', async (req, res) => {
+  if (global.__coTravelManager && req.body?.userId) global.__coTravelManager.onLeaderCancelEvent(req.body.userId, 'CANCEL_RELEASE');
   try {
     const { userId, cancelReason, vehicleId = null, vehicleSlot = null, spotId: reqSpotId = null } = req.body;
     const triggerSource = cancelReason || req.body.triggerSource || 'BETA_AUTO_REVOKE';
@@ -873,9 +880,11 @@ app.post('/api/parking/release', async (req, res) => {
     const wrongCarPenalty = Math.abs(Number(settings.p_errata_auto ?? 10));
     const nowIso = new Date().toISOString();
 
+    if (global.__coTravelManager && global.__coTravelManager.isDormantCoMoving(userId)) return res.status(409).json({ error: 'Profilo agganciato in Co-Movimento: rilascio sospeso.' });
     const resolvedActual = await vehiclesManager.resolveVehicleForAction(userId, { vehicleId, vehicleSlot });
     const actualVehId = resolvedActual.vehicleId || null;
     const actualSlot = resolvedActual.slot || 1;
+    if (global.__coTravelManager) global.__coTravelManager.onLeaderReleaseEvent({ userId, triggerType: 'FINAL_RELEASE', vehicleId: actualVehId, lat: req.body?.lat ?? null, lon: req.body?.lon ?? null, isScheduled: false });
 
     let isWrongCar = Boolean(wrongCarTaken);
     let revertedDeclaredSpotId = null;
@@ -1164,6 +1173,7 @@ app.post('/api/admin/settings', async (req, res) => {
         else if (k === 'r_prossimita_stallo_m') cleanVal = Math.round(Math.max(10, Math.min(80, rawNum)));
         else if (k === 't_imbarco_auto_sec') cleanVal = Math.round(Math.max(30, Math.min(600, rawNum)));
         else if (k === 'dt_countdown_min') cleanVal = Math.round(Math.max(1, Math.min(60, rawNum)));
+        else if (k === 'd_sgancio_m') cleanVal = Math.round(Math.max(40, Math.min(300, rawNum)));
         else if (k === 'fin_rilascio_min') cleanVal = Math.round(Math.max(5, Math.min(180, rawNum)));
         else if (k === 'r_geofence_rilascioprogrammato_m') cleanVal = Math.round(Math.max(200, Math.min(3000, rawNum)));
         else if (k === 'sched_pre_notify_min' || k === 'sched_postpone_step_min' || k === 'sched_max_eta_cancel_min') cleanVal = Math.round(Math.max(5, Math.min(60, rawNum)));
@@ -1248,5 +1258,7 @@ registerAdminRoutes(app, {
   db: typeof db !== 'undefined' ? db : null,
   getSystemSettings,
 });
+
+require('./cotravel_routes')(app, { useSupabase, supabase, getSystemSettings, logAuditEvent });
 
 app.listen(PORT, '0.0.0.0', () => console.log(`Server ParkNow! attivo sulla porta ${PORT}`));

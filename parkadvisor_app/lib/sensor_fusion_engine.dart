@@ -19,6 +19,7 @@ enum UserActivityState {
   still,       // "Attualmente fermo"
   moving,      // "In Movimento"
   inCar,       // "In Auto"
+  coMoving,    // "In movimento con [Nome X]"
 }
 
 class SensorFusionEngine extends ChangeNotifier {
@@ -88,6 +89,10 @@ class SensorFusionEngine extends ChangeNotifier {
   int tGraziaMin = 5;
   int tCountdownSec = 30;
   int dtCountdownMin = 5;
+  int dSgancioM = 80;
+  String? coTravelLeaderName;
+  String? coTravelLeaderUserId;
+  bool get isCoMoving => userActivityState == UserActivityState.coMoving;
   // [K_RETRO_PARKING_V1]
   double kRetroProiezioneParcheggio = 1.0;
   // [GPS_SOLO_DEPARTURE_V9]
@@ -344,6 +349,9 @@ class SensorFusionEngine extends ChangeNotifier {
         return 'In Movimento';
       case UserActivityState.inCar:
         return 'In Auto';
+      case UserActivityState.coMoving:
+        final leader = (coTravelLeaderName ?? '').trim();
+        return leader.isNotEmpty ? 'In movimento con $leader' : 'In movimento (condiviso)';
     }
   }
 
@@ -440,6 +448,8 @@ class SensorFusionEngine extends ChangeNotifier {
         return UserActivityState.moving;
       case 'inCar':
         return UserActivityState.inCar;
+      case 'coMoving':
+        return UserActivityState.coMoving;
       case 'still':
       default:
         return UserActivityState.still;
@@ -516,6 +526,21 @@ class SensorFusionEngine extends ChangeNotifier {
         dtCountdownMin = newDt;
         SharedPreferences.getInstance().then((p) => p.setInt('dt_countdown_min', newDt));
       }
+    }
+    if (snap['dSgancioM'] != null) {
+      final newDs = (snap['dSgancioM'] as num).toInt();
+      if (dSgancioM != newDs) {
+        dSgancioM = newDs;
+        SharedPreferences.getInstance().then((p) => p.setInt('d_sgancio_m', newDs));
+      }
+    }
+    if (snap.containsKey('coTravelLeaderName')) {
+      final rl = (snap['coTravelLeaderName'] as String?)?.trim() ?? '';
+      coTravelLeaderName = rl.isNotEmpty ? rl : null;
+    }
+    if (snap.containsKey('coTravelLeaderUserId')) {
+      final ru = (snap['coTravelLeaderUserId'] as String?)?.trim() ?? '';
+      coTravelLeaderUserId = ru.isNotEmpty ? ru : null;
     }
     if (snap['kRetroProiezioneParcheggio'] != null) {
       final newKr = (snap['kRetroProiezioneParcheggio'] as num).toDouble();
@@ -854,6 +879,7 @@ class SensorFusionEngine extends ChangeNotifier {
       tGraziaMin = (prefs.getInt('t_grazia_min') ?? 5).clamp(1, 60);
       tCountdownSec = (prefs.getInt('t_countdown_sec') ?? 30).clamp(5, 120);
       dtCountdownMin = (prefs.getInt('dt_countdown_min') ?? 5).clamp(1, 60);
+      dSgancioM = (prefs.getInt('d_sgancio_m') ?? 80).clamp(40, 300);
       kRetroProiezioneParcheggio = (prefs.getDouble('k_retro_proiezione_parcheggio') ?? 1.0).clamp(0.0, 2.5);
       _ignoredWifis = prefs.getStringList('ignored_wifis') ?? [];
       _ignoredBtMacs = prefs.getStringList('ignored_bt_macs') ?? [];
@@ -911,8 +937,18 @@ class SensorFusionEngine extends ChangeNotifier {
     tGraziaMin = (prefs.getInt('t_grazia_min') ?? 5).clamp(1, 60);
     tCountdownSec = (prefs.getInt('t_countdown_sec') ?? 30).clamp(5, 120);
     dtCountdownMin = (prefs.getInt('dt_countdown_min') ?? 5).clamp(1, 60);
+    dSgancioM = (prefs.getInt('d_sgancio_m') ?? 80).clamp(40, 300);
     kRetroProiezioneParcheggio = (prefs.getDouble('k_retro_proiezione_parcheggio') ?? 1.0).clamp(0.0, 2.5);
     await _pushConfigToNative();
+    await syncFromNativeBackgroundService();
+  }
+
+  Future<void> detachCoTravelManually() async {
+    try { await _bgServiceChannel.invokeMethod('detachCoTravel'); } catch (_) {}
+    coTravelLeaderName = null;
+    coTravelLeaderUserId = null;
+    if (userActivityState == UserActivityState.coMoving) userActivityState = UserActivityState.still;
+    notifyListeners();
     await syncFromNativeBackgroundService();
   }
 

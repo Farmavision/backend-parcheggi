@@ -84,6 +84,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         const val ACTION_DENY_RELEASE = "com.parkadvisor.ACTION_DENY_RELEASE"
         const val ACTION_CONFIRM_IN_CAR = "com.parkadvisor.ACTION_CONFIRM_IN_CAR"
         const val ACTION_DENY_IN_CAR = "com.parkadvisor.ACTION_DENY_IN_CAR"
+        const val ACTION_DETACH_COTRAVEL = "com.parkadvisor.ACTION_DETACH_COTRAVEL"
         const val ACTION_GEOFENCE_TRANSITION = "com.parkadvisor.ACTION_GEOFENCE_TRANSITION"
         // [GEOFENCE_SOLID_V4]
         const val ACTION_DISMISS_RELEASE_NOTIF = "com.parkadvisor.ACTION_DISMISS_RELEASE_NOTIF"
@@ -103,6 +104,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         const val STATE_STILL = "still"
         const val STATE_MOVING = "moving"
         const val STATE_IN_CAR = "inCar"
+        const val STATE_CO_MOVING = "coMoving"
         const val NO_STEP_GPS_WINDOW_ACTIVE_PARKING_SEC = 90
         const val NO_STEP_GPS_WINDOW_DEFAULT_SEC = 45
         const val NO_STEP_GPS_WINDOW_CONFIRM_CYCLE_SEC = 30
@@ -137,6 +139,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 "t0PassiSec" to p.getInt("t0_passi_sec", 30).coerceIn(5, 300),
                 "tGpsNoStepSec" to if (hasParked) NO_STEP_GPS_WINDOW_ACTIVE_PARKING_SEC else NO_STEP_GPS_WINDOW_DEFAULT_SEC,
                 "tCountdownSec" to p.getInt("t_countdown_sec", 30).coerceIn(5, 120),
+                "dSgancioM" to p.getInt("d_sgancio_m", 80).coerceIn(40, 300),
+                "coTravelLeaderName" to (p.getString("co_travel_leader_name", null) ?: ""),
+                "coTravelLeaderUserId" to (p.getString("co_travel_leader_user_id", null) ?: ""),
                 "autoReleaseDelaySec" to p.getInt("auto_release_delay_s", 60).coerceIn(5, 600),
                 "kRetroProiezioneParcheggio" to (try { p.getFloat("k_retro_proiezione_parcheggio", 1.0f) } catch (_: Exception) { 1.0f }).coerceIn(0.0f, 2.5f).toDouble(),
                 "vMinRipartenzaKmh" to (try { p.getFloat("v_min_ripartenza_kmh", 10.0f) } catch (_: Exception) { 10.0f }).coerceIn(6.0f, 25.0f).toDouble(),
@@ -502,6 +507,27 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     // [GEOFENCE_SOLID_V4]
     private var lastInCarDenyMs: Long = 0L
+    private var coTravelLeaderName: String? = null
+    private var coTravelLeaderUserId: String? = null
+    private var coTravelAttachedAtMs: Long = 0L
+    private var coTravelStepsSinceCheck: Int = 0
+    private var coTravelWifiDetachRunnable: Runnable? = null
+    private var coTravelPlus45Runnable: Runnable? = null
+    private var coTravelBtVerifyRunnable: Runnable? = null
+    private var coTravelDormantPollRunnable: Runnable? = null
+    private var coTravelLeaderHeartbeatRunnable: Runnable? = null
+    private var coTravelSpotCheckTimeoutRunnable: Runnable? = null
+    private var coTravelSpotCheckActive: Boolean = false
+    private var coTravelSpotCheckReason: String = "NPASSI"
+    private val coTravelSpotCheckLocationCallback = object : LocationCallback() {
+        override fun onLocationResult(result: LocationResult) {
+            if (!coTravelSpotCheckActive) return
+            val loc = result.lastLocation ?: return
+            if (loc.accuracy > 35f) return
+            val r = coTravelSpotCheckReason; stopCoTravelSpotCheckGps(); lastKnownUserLocation = loc
+            submitCoTravelSpotCheckAsync(r, loc, if (loc.hasSpeed()) loc.speed * 3.6f else 0f)
+        }
+    }
     private var lastNativeServerReleaseMs: Long = 0L
     private var chargingPlugStepsBaseline: Int = 0
     private var deferredChargingCheckRunnable: Runnable? = null
@@ -611,6 +637,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 ACTION_DENY_RELEASE -> handleUserDenyRelease()
                 ACTION_CONFIRM_IN_CAR -> handleUserConfirmInCarFromNotif()
                 ACTION_DENY_IN_CAR -> handleUserDenyInCarFromNotif()
+                ACTION_DETACH_COTRAVEL -> detachCoTravel("MANUAL_USER", resumeStandard = true)
                 ACTION_GEOFENCE_TRANSITION -> { selectNearestSlotFromGeofenceIntent(intent); handleGeofenceEnterEvent(intent) }
                 ACTION_DISMISS_RELEASE_NOTIF -> stopAlarmRingtone()
                 ACTION_SAVE_WIFI_HOME -> handleSaveWifiAction(intent.getStringExtra("wifi_ssid"), isHome = true)
@@ -804,6 +831,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         stopNoStepGpsWindow()
         stopGeofenceApproachMonitor()
         stopMovingVerifyGps()
+        cleanupCoTravelTimersAndGps()
         stopPassiveInCarLocation()
         stopParkingCaptureSession()
         updateDynamicAccelerometerRegistration(shouldListen = false)
@@ -903,6 +931,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             "tGpsNoStepSec" to getTGpsNoStepSec(),
             "tGraziaMin" to getTGraziaMin(),
             "tCountdownSec" to getTCountdownSec(),
+            "dSgancioM" to getDSgancioM(),
+            "coTravelLeaderName" to (coTravelLeaderName ?: ""),
+            "coTravelLeaderUserId" to (coTravelLeaderUserId ?: ""),
             "autoReleaseDelaySec" to prefs.getInt("auto_release_delay_s", 60).coerceIn(5, 600),
             "kRetroProiezioneParcheggio" to getKRetroProiezioneParcheggio().toDouble(),
             "vMinRipartenzaKmh" to getVMinRipartenzaKmh().toDouble(),
@@ -970,6 +1001,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         (args["deltaGpsM"] as? Number)?.toInt()?.let { ed.putInt("delta_gps_m", it.coerceIn(50, 500)) }
         (args["tGraziaMin"] as? Number)?.toInt()?.let { ed.putInt("t_grazia_min", it.coerceIn(1, 60)) }
         (args["tCountdownSec"] as? Number)?.toInt()?.let { ed.putInt("t_countdown_sec", it.coerceIn(5, 120)) }
+        (args["dSgancioM"] as? Number)?.toInt()?.let { ed.putInt("d_sgancio_m", it.coerceIn(40, 300)) }
         (args["kRetroProiezioneParcheggio"] as? Number)?.toFloat()?.let {
             ed.putFloat("k_retro_proiezione_parcheggio", it.coerceIn(0.0f, 2.5f))
         }
@@ -1422,7 +1454,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
         if (args.containsKey("hasParked") || args["clearParking"] == true) {
             persistAndBroadcastState(forceNotification = true)
-        } else if (args.containsKey("tCountdownSec") || args.containsKey("tGraziaMin") || args.containsKey("kRetroProiezioneParcheggio") || args.containsKey("vMinRipartenzaKmh") || args.containsKey("nMisureRipartenza") || args.containsKey("dMinRipartenzaM") || args.containsKey("nPassi")) {
+        } else if (args.containsKey("tCountdownSec") || args.containsKey("dSgancioM") || args.containsKey("tGraziaMin") || args.containsKey("kRetroProiezioneParcheggio") || args.containsKey("vMinRipartenzaKmh") || args.containsKey("nMisureRipartenza") || args.containsKey("dMinRipartenzaM") || args.containsKey("nPassi")) {
             persistAndBroadcastState(forceNotification = false)
         }
         return buildSnapshotMap()
@@ -1442,6 +1474,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private fun getDeltaGpsMeters(): Float = prefs.getInt("delta_gps_m", 150).coerceIn(50, 500).toFloat()
     private fun getTGraziaMin(): Int = prefs.getInt("t_grazia_min", 5).coerceIn(1, 60)
     private fun getTCountdownSec(): Int = prefs.getInt("t_countdown_sec", 30).coerceIn(5, 120)
+    private fun getDSgancioM(): Int = prefs.getInt("d_sgancio_m", 80).coerceIn(40, 300)
     private fun getNotifText(key: String, field: String, fallback: String): String {
         val v = prefs.getString("notif_${key}_${field}", null)?.trim()
         return if (!v.isNullOrEmpty()) v else fallback
@@ -1815,8 +1848,19 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
     }
 
-    private fun enterInCarWithDepartureCountdown(source: String) {
+    private fun enterInCarWithDepartureCountdown(source: String, bypassCoTravelPrecheck: Boolean = false) {
         if (isOnFixedWifi()) return
+        if (userActivityState == STATE_CO_MOVING) {
+            if (source == "bt") scheduleCoTravelBtVerifyCheck()
+            return
+        }
+        if (!bypassCoTravelPrecheck && shouldRunCoTravelChecks()) {
+            runCoTravelPrecheckAsync("IN_CAR_$source") { suppress, leaderName, leaderUid, leaderInCarAtMs ->
+                if (suppress) enterCoMovingState(leaderName, leaderUid, leaderInCarAtMs)
+                else enterInCarWithDepartureCountdown(source, bypassCoTravelPrecheck = true)
+            }
+            return
+        }
         val curLoc = lastKnownUserLocation
         if (curLoc != null && (lastSlowOriginLocation == null || (System.currentTimeMillis() - lastSlowOriginMs) > 90_000L)) {
             if (isLocationFresh(curLoc, 25L) && curLoc.accuracy <= 45f) {
@@ -2302,10 +2346,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             wasOutsideGeofenceAfterHomeExit = false
         }
         lastReleasePromptIsHomeExit = true
-        prefs.edit().putBoolean("prompt_release", true).apply()
-        cancelPromptNotification()
         showReleasePromptNotification(isHomeExit = true)
-        persistAndBroadcastState(forceNotification = true)
     }
 
     private fun proceedAfterHomeExitMacroPass(checkedLoc: Location?) {
@@ -2355,6 +2396,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     private fun triggerHomeExitReleasePrompt() {
         cancelPendingHomeExitMacroCheck()
+        if (userActivityState == STATE_CO_MOVING) return
+        if (shouldRunCoTravelChecks()) sendCoTravelPingAsync("HOME_EXIT", bestAvailableCoTravelLocation())
         if (isOnFixedWifi() || isLeavingSoonActive || prefs.getBoolean("remote_account_deleted", false)) return
         val canSyncSecondary = !hasSyncedWithLocationOnce ||
             (hasSecondaryCarConfigured() && (getParkedLatLonForSlot(2) == null || (System.currentTimeMillis() - lastRemoteSpotSyncMs) > 15_000L))
@@ -3119,6 +3162,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         lastStepTimestampMs = now
         scheduleWalkStopTimeout()
 
+        if (userActivityState == STATE_CO_MOVING) {
+            coTravelStepsSinceCheck += stepDelta
+            if (coTravelStepsSinceCheck >= prefs.getInt("n_passi", 50).coerceIn(5, 500)) { coTravelStepsSinceCheck = 0; startCoTravelSpotCheckGps("NPASSI") }
+            persistAndBroadcastState(forceNotification = false)
+            return
+        }
         if (userActivityState == STATE_IN_CAR) {
             if (departureCountdownRemainingSec > 0 || isDeviceCharging || (isCarBtConnected && !btDeniedUntilDisconnect)) {
                 // In auto con cavo di ricarica o BT connesso (o durante Tcountdown), vibrazioni stradali/traffico lento non attivano mai Canale C né uscita a piedi
@@ -3307,6 +3356,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         val wifiConnected = isWifiTransportConnected()
         val ssid = if (wifiConnected) detectActiveWifiSsid() else null
         currentConnectedWifiSsid = ssid
+        if (userActivityState == STATE_CO_MOVING) {
+            if (isHomeWifi(ssid) || isWorkWifi(ssid)) { activeWifiIsFixed = true; scheduleCoTravelWifiDetach(if (isHomeWifi(ssid)) STATE_AT_HOME else STATE_AT_WORK) }
+            else { activeWifiIsFixed = false; cancelCoTravelWifiDetach(); cancelPendingUnknownWifiPrompt(dismissNotification = true) }
+            persistAndBroadcastState(forceNotification = false)
+            return
+        }
 
         if (isHomeWifi(ssid) || isWorkWifi(ssid)) {
             val targetState = if (isHomeWifi(ssid)) STATE_AT_HOME else STATE_AT_WORK
@@ -3424,6 +3479,11 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     private fun evaluateNoFixedWifiAlgorithm() {
         if (isOnFixedWifi()) return
+        if (userActivityState == STATE_CO_MOVING) {
+            if (isCarBtConnected && !btDeniedUntilDisconnect) scheduleCoTravelBtVerifyCheck()
+            stopNoStepGpsWindow(); stopMovingVerifyGps(); stopGeofenceApproachMonitor()
+            return
+        }
 
         if (isCarBtConnected) {
             if (!btDeniedUntilDisconnect) {
@@ -3506,9 +3566,10 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             cabinBoardingConsumedForStillSession = false
         }
 
+        if (newState != STATE_IN_CAR) stopCoTravelLeaderHeartbeat()
         if (newState == STATE_IN_CAR) {
-            clearCabinBoardingWindow()
-            stopGeofenceApproachMonitor()
+            clearCabinBoardingWindow(); stopGeofenceApproachMonitor()
+            if (shouldRunCoTravelChecks()) { sendCoTravelPingAsync("IN_CAR", bestAvailableCoTravelLocation()); startCoTravelLeaderHeartbeat() }
         } else if (newState == STATE_MOVING && !isOnFixedWifi() && hasActiveParking()) {
             updateGeofenceApproachMonitor(triggerImmediateCheck = true)
         } else {
@@ -4186,6 +4247,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun startOneShotParkingCapture(channel: String, detectionMethod: String, timeoutMs: Long) {
+        if (userActivityState == STATE_CO_MOVING) return
         stopParkingCaptureSession()
         activeCaptureChannel = channel
         activeCaptureMethod = detectionMethod
@@ -4637,6 +4699,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         detectionMethod: String,
         telemetry: JSONObject
     ) {
+        if (userActivityState == STATE_CO_MOVING) { stopParkingCaptureSession(); return }
         clearPendingServerReleaseQueue()
         stopParkingCaptureSession()
         lastMovingStateMs = 0L
@@ -4948,6 +5011,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                         syncInt("delta_gps_m", 50, 500, 150)
                         syncInt("t_grazia_min", 1, 60, 5)
                         syncInt("t_countdown_sec", 5, 120, 30)
+                        syncInt("d_sgancio_m", 40, 300, 80)
+                        refreshCoTravelStatusAsync()
                         syncInt("auto_release_delay_s", 5, 600, 60)
                         syncInt("n_misure_ripartenza", 2, 8, 3)
                         syncInt("d_min_ripartenza_m", 10, 100, 25)
@@ -5024,8 +5089,10 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         telemetry: JSONObject,
         vehicleSlot: Int = 1
     ) {
+        if (userActivityState == STATE_CO_MOVING) return
         val uid = resolveActiveUserId()
         if (uid.isBlank()) return
+        if (shouldRunCoTravelChecks()) sendCoTravelPingAsync("PARKED", bestAvailableCoTravelLocation())
         val effSlot = if (vehicleSlot == 2) 2 else 1
         val body = JSONObject().apply {
             put("userId", uid)
@@ -5162,14 +5229,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             pendingGraceInitialInsideCheck = false
             outsideRearmStreak = 0
             lastReleasePromptIsHomeExit = false
-            if (wasAlreadyPending) {
-                prefs.edit().putBoolean("prompt_release", false).apply()
-                persistAndBroadcastState(forceNotification = false)
-            }
-            prefs.edit().putBoolean("prompt_release", true).apply()
-            cancelPromptNotification()
+            if (wasAlreadyPending) { prefs.edit().putBoolean("prompt_release", false).apply(); persistAndBroadcastState(forceNotification = false) }
             showReleasePromptNotification(isHomeExit = false)
-            persistAndBroadcastState(forceNotification = true)
         }
 
         val uLoc = lastKnownUserLocation
@@ -5250,6 +5311,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun handleUserConfirmRelease(selectedSlot: Int = 1) {
+        if (userActivityState == STATE_CO_MOVING) return
+        if (shouldRunCoTravelChecks()) sendCoTravelPingAsync("LEADER_CONFIRM", bestAvailableCoTravelLocation())
         lastLocalConfirmReleaseMs = System.currentTimeMillis()
         val effSlot = if ((selectedSlot == 2 || getParkedLatLonForSlot(1) == null) && getParkedLatLonForSlot(2) != null) 2 else 1
         activeTargetVehicleSlot = effSlot
@@ -5293,6 +5356,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun handleUserDenyRelease() {
+        if (shouldRunCoTravelChecks()) sendCoTravelPingAsync("LEADER_CANCEL", bestAvailableCoTravelLocation())
         val wasLeavingSoon = isLeavingSoonActive
         val wasBetaAuto = isBetaAutoLeavingSoon
         prefs.edit().putBoolean("prompt_release", false).apply()
@@ -5336,6 +5400,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun handleUserDenyInCarFromNotif() {
+        if (!isLeavingSoonActive && shouldRunCoTravelChecks()) sendCoTravelPingAsync("LEADER_CANCEL", bestAvailableCoTravelLocation())
         lastInCarDenyMs = System.currentTimeMillis()
         pedestrianStepsSinceLastDeny = 0
         deferredChargingCheckRunnable?.let { handler.removeCallbacks(it); deferredChargingCheckRunnable = null }
@@ -5494,6 +5559,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             STATE_STILL -> "Attualmente fermo"
             STATE_MOVING -> "In Movimento"
             STATE_IN_CAR -> "In Auto"
+            STATE_CO_MOVING -> coTravelLeaderName?.trim()?.takeIf { it.isNotEmpty() }?.let { "In movimento con $it" } ?: "In movimento (condiviso)"
             else -> "Attualmente fermo"
         }
     }
@@ -5502,15 +5568,20 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         try {
             val openPi = PendingIntent.getActivity(this, 10, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             val wifiNote = if ((userActivityState == STATE_AT_HOME || userActivityState == STATE_AT_WORK) && !isOnFixedWifi()) " • Wi-Fi assente" else ""
-            val gpsText = (if (gpsHighAccuracyActive) "GPS alta precisione attivo" else "GPS in risparmio") + wifiNote
-            val notif = NotificationCompat.Builder(this, CHANNEL_FG)
+            val gpsText = if (userActivityState == STATE_CO_MOVING) "Notifiche e parcheggio sospesi • Targa condivisa" else (if (gpsHighAccuracyActive) "GPS alta precisione attivo" else "GPS in risparmio") + wifiNote
+            val builder = NotificationCompat.Builder(this, CHANNEL_FG)
                 .setSmallIcon(android.R.drawable.ic_menu_mylocation)
                 .setContentTitle("Stato utente: ${userStateItalianLabel()}")
                 .setContentText(gpsText)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setContentIntent(openPi)
-                .build()
+            if (userActivityState == STATE_CO_MOVING) {
+                val detachPi = PendingIntent.getBroadcast(this, 88, Intent(ACTION_DETACH_COTRAVEL).setPackage(packageName), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                val leader = coTravelLeaderName?.trim()?.ifEmpty { "partner" } ?: "partner"
+                builder.addAction(0, "Non sono con $leader — Sgancia", detachPi)
+            }
+            val notif = builder.build()
             (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(FG_NOTIF_ID, notif)
         } catch (_: Exception) {}
     }
@@ -6546,6 +6617,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             addAction(ACTION_DENY_RELEASE)
             addAction(ACTION_CONFIRM_IN_CAR)
             addAction(ACTION_DENY_IN_CAR)
+            addAction(ACTION_DETACH_COTRAVEL)
             addAction(ACTION_GEOFENCE_TRANSITION)
             addAction(ACTION_DISMISS_RELEASE_NOTIF)
             addAction(ACTION_SAVE_WIFI_HOME)
@@ -6678,9 +6750,86 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         } catch (_: Exception) {}
     }
 
-    private fun showReleasePromptNotification(isHomeExit: Boolean = false) {
-        if (userActivityState == STATE_IN_CAR || (isCarBtConnected && !btDeniedUntilDisconnect) || (isDeviceCharging && !chargingIgnoredUntilUnplug)) return
+    private fun shouldRunCoTravelChecks(): Boolean = hasSecondaryCarConfigured() || prefs.getBoolean("co_travel_has_shared_partners", false)
+    private fun bestAvailableCoTravelLocation(): Location? { val p = lastPassiveCarLocation; val k = lastKnownUserLocation; return if (p != null && k != null) (if (p.time >= k.time) p else k) else (p ?: k) }
+    private fun hashWifiSsid(ssid: String?): String? { val c = ssid?.replace("\"", "")?.trim()?.takeIf { it.isNotEmpty() } ?: return null; return try { java.security.MessageDigest.getInstance("SHA-256").digest(c.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }.take(24) } catch (_: Exception) { null } }
+    private fun coTravelPostJsonSync(path: String, body: JSONObject, timeoutMs: Int = 1500): JSONObject? = try {
+        val conn = (URL("https://parknow-api.onrender.com$path").openConnection() as HttpURLConnection).apply { requestMethod = "POST"; connectTimeout = timeoutMs; readTimeout = timeoutMs; doOutput = true; setRequestProperty("Content-Type", "application/json") }
+        conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+        val txt = if (conn.responseCode in 200..299) conn.inputStream.bufferedReader().readText() else ""; conn.disconnect(); if (txt.isNotBlank()) JSONObject(txt) else null
+    } catch (_: Exception) { null }
+    private fun refreshCoTravelStatusAsync() {
+        val uid = resolveActiveUserId(); if (uid.isBlank()) return
+        Thread { try {
+            val conn = (URL("https://parknow-api.onrender.com/api/cotravel/status?userId=$uid").openConnection() as HttpURLConnection).apply { requestMethod = "GET"; connectTimeout = 2500; readTimeout = 2500 }
+            val txt = if (conn.responseCode in 200..299) conn.inputStream.bufferedReader().readText() else ""; conn.disconnect()
+            if (txt.isNotBlank()) {
+                val obj = JSONObject(txt); prefs.edit().putBoolean("co_travel_has_shared_partners", obj.optBoolean("hasSharedPartners", false)).apply()
+                val role = obj.optString("role", "NONE"); val st = obj.optString("coState", "NONE")
+                if (role == "DORMANT" && (st == "CO_MOVING" || st == "CO_PARKED_TOGETHER")) handler.post { if (userActivityState != STATE_CO_MOVING && !isOnFixedWifi()) enterCoMovingState(obj.optString("leaderName", "Utente"), obj.optString("leaderUserId", ""), obj.optLong("leaderInCarAtMs", 0L)) }
+                else if (role != "DORMANT") handler.post { if (userActivityState == STATE_CO_MOVING) detachCoTravel("SERVER_SESSION_ENDED", resumeStandard = true, notifyServer = false) }
+            }
+        } catch (_: Exception) {} }.start()
+    }
+    private fun sendCoTravelPingAsync(event: String, loc: Location?) {
+        val uid = resolveActiveUserId(); if (uid.isBlank()) return
+        val body = JSONObject().apply { put("userId", uid); put("event", event); put("activityState", userActivityState); put("onFixedWifi", isOnFixedWifi()); put("speedKmh", currentSpeedKmh.toDouble()); hashWifiSsid(currentConnectedWifiSsid)?.let { put("wifiSsidHash", it) }; if (loc != null) { put("lat", loc.latitude); put("lon", loc.longitude); put("accuracyM", loc.accuracy.toDouble()) } }
+        Thread { val res = coTravelPostJsonSync("/api/cotravel/ping", body, 2200) ?: return@Thread; if (res.has("hasSharedPartners")) prefs.edit().putBoolean("co_travel_has_shared_partners", res.optBoolean("hasSharedPartners", false)).apply(); if (res.optBoolean("coMoving", false)) handler.post { if (userActivityState != STATE_CO_MOVING && !isOnFixedWifi()) enterCoMovingState(res.optString("leaderName", "Utente"), res.optString("leaderUserId", ""), res.optLong("leaderInCarAtMs", 0L)) } }.start()
+    }
+    private fun runCoTravelPrecheckAsync(promptType: String, onResult: (Boolean, String, String, Long) -> Unit) {
+        val uid = resolveActiveUserId(); if (uid.isBlank()) { onResult(false, "", "", 0L); return }
+        val loc = bestAvailableCoTravelLocation()
+        val body = JSONObject().apply { put("userId", uid); put("promptType", promptType); put("activityState", userActivityState); put("onFixedWifi", isOnFixedWifi()); put("speedKmh", currentSpeedKmh.toDouble()); hashWifiSsid(currentConnectedWifiSsid)?.let { put("wifiSsidHash", it) }; if (loc != null) { put("lat", loc.latitude); put("lon", loc.longitude); put("accuracyM", loc.accuracy.toDouble()) } }
+        Thread { val res = coTravelPostJsonSync("/api/cotravel/precheck", body, 1500); handler.post { onResult(res?.optBoolean("suppressNotification", false) == true, res?.optString("leaderName", "Utente") ?: "Utente", res?.optString("leaderUserId", "") ?: "", res?.optLong("leaderInCarAtMs", 0L) ?: 0L) } }.start()
+    }
+    private fun enterCoMovingState(leaderName: String, leaderUid: String, leaderInCarAtMs: Long) {
+        coTravelLeaderName = leaderName.trim().ifEmpty { "Utente" }; coTravelLeaderUserId = leaderUid.trim().ifEmpty { null }
+        coTravelAttachedAtMs = System.currentTimeMillis(); coTravelStepsSinceCheck = 0
+        prefs.edit().putString("co_travel_leader_name", coTravelLeaderName).putString("co_travel_leader_user_id", coTravelLeaderUserId ?: "").putBoolean("prompt_release", false).apply()
+        stopDepartureCountdown(clearNotif = true); cancelPromptNotification(); cancelReleasePromptNotification(); cancelPendingUnknownWifiPrompt(dismissNotification = true); clearCabinBoardingWindow()
+        stopNoStepGpsWindow(); stopMovingVerifyGps(); stopGeofenceApproachMonitor(); stopPassiveInCarLocation(); stopParkingCaptureSession(); cancelPostDenyProbeAndSchedule(); stopCoTravelLeaderHeartbeat(); cancelCoTravelWifiDetach()
+        isWalking = false; recentWindowSteps = 0; boutStepsSinceStationary = 0; resetAnchoredStepsCounter()
+        transitionUserState(STATE_CO_MOVING); updateDynamicAccelerometerRegistration(shouldListen = true)
+        scheduleCoTravelPlus45SpotCheck(leaderInCarAtMs); startCoTravelDormantPoll()
+        if (isCarBtConnected && !btDeniedUntilDisconnect) scheduleCoTravelBtVerifyCheck()
+        persistAndBroadcastState(forceNotification = true)
+    }
+    private fun startCoTravelDormantPoll() { stopCoTravelDormantPoll(); coTravelDormantPollRunnable = object : Runnable { override fun run() { if (userActivityState != STATE_CO_MOVING) return; refreshCoTravelStatusAsync(); handler.postDelayed(this, 30_000L) } }; handler.postDelayed(coTravelDormantPollRunnable!!, 30_000L) }
+    private fun stopCoTravelDormantPoll() { coTravelDormantPollRunnable?.let { handler.removeCallbacks(it) }; coTravelDormantPollRunnable = null }
+    private fun scheduleCoTravelBtVerifyCheck() { if (coTravelBtVerifyRunnable != null) return; coTravelBtVerifyRunnable = Runnable { coTravelBtVerifyRunnable = null; if (userActivityState == STATE_CO_MOVING && isCarBtConnected && !btDeniedUntilDisconnect) startCoTravelSpotCheckGps("BT_SEPARATION_CHECK") }; handler.postDelayed(coTravelBtVerifyRunnable!!, 25_000L) }
+    private fun scheduleCoTravelPlus45SpotCheck(leaderInCarAtMs: Long) { coTravelPlus45Runnable?.let { handler.removeCallbacks(it) }; val el = if (leaderInCarAtMs > 0L) (System.currentTimeMillis() - leaderInCarAtMs).coerceAtLeast(0L) else 0L; coTravelPlus45Runnable = Runnable { coTravelPlus45Runnable = null; if (userActivityState == STATE_CO_MOVING) startCoTravelSpotCheckGps("PLUS_45S") }; handler.postDelayed(coTravelPlus45Runnable!!, (45_000L - el).coerceIn(10_000L, 45_000L)) }
+    private fun startCoTravelSpotCheckGps(reason: String) {
+        if (coTravelSpotCheckActive || userActivityState != STATE_CO_MOVING) return
+        if (!hasLocationPermissionForParking()) { submitCoTravelSpotCheckAsync(reason, bestAvailableCoTravelLocation(), currentSpeedKmh); return }
+        coTravelSpotCheckActive = true; coTravelSpotCheckReason = reason
+        try { fusedLocationClient.requestLocationUpdates(LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1_000L).setMinUpdateIntervalMillis(500L).build(), coTravelSpotCheckLocationCallback, Looper.getMainLooper()) } catch (_: Exception) { coTravelSpotCheckActive = false; return }
+        coTravelSpotCheckTimeoutRunnable?.let { handler.removeCallbacks(it) }; coTravelSpotCheckTimeoutRunnable = Runnable { val r = coTravelSpotCheckReason; stopCoTravelSpotCheckGps(); submitCoTravelSpotCheckAsync(r, bestAvailableCoTravelLocation(), currentSpeedKmh) }; handler.postDelayed(coTravelSpotCheckTimeoutRunnable!!, 10_000L)
+    }
+    private fun stopCoTravelSpotCheckGps() { coTravelSpotCheckTimeoutRunnable?.let { handler.removeCallbacks(it) }; coTravelSpotCheckTimeoutRunnable = null; if (!coTravelSpotCheckActive) return; coTravelSpotCheckActive = false; try { fusedLocationClient.removeLocationUpdates(coTravelSpotCheckLocationCallback) } catch (_: Exception) {} }
+    private fun submitCoTravelSpotCheckAsync(reason: String, loc: Location?, speedKmh: Float) {
+        val uid = resolveActiveUserId(); if (uid.isBlank()) return
+        val body = JSONObject().apply { put("userId", uid); put("reason", reason); put("speedKmh", speedKmh.toDouble()); put("activityState", userActivityState); if (loc != null) { put("lat", loc.latitude); put("lon", loc.longitude); put("accuracyM", loc.accuracy.toDouble()) } }
+        Thread { val res = coTravelPostJsonSync("/api/cotravel/spot-check", body, 2500) ?: return@Thread; if (res.optBoolean("shouldDetach", false)) { val dr = res.optString("detachReason", "DISTANCE_EXCEEDED"); val hasBt = isCarBtConnected && !btDeniedUntilDisconnect; val goCar = hasBt || ((reason == "PLUS_45S" || reason == "BT_SEPARATION_CHECK") && speedKmh >= 10.0f); handler.post { if (userActivityState == STATE_CO_MOVING) { detachCoTravel(dr, resumeStandard = !goCar, notifyServer = false); if (goCar) enterInCarWithDepartureCountdown(if (hasBt) "bt" else "gps", bypassCoTravelPrecheck = true) } } } }.start()
+    }
+    private fun scheduleCoTravelWifiDetach(targetState: String) { if (coTravelWifiDetachRunnable != null) return; coTravelWifiDetachRunnable = Runnable { coTravelWifiDetachRunnable = null; val ssid = if (isWifiTransportConnected()) detectActiveWifiSsid() else null; if (userActivityState == STATE_CO_MOVING && (isHomeWifi(ssid) || isWorkWifi(ssid))) detachCoTravel("FIXED_WIFI_20S", resumeStandard = false, targetFixedState = if (isHomeWifi(ssid)) STATE_AT_HOME else STATE_AT_WORK) else activeWifiIsFixed = false }; handler.postDelayed(coTravelWifiDetachRunnable!!, 20_000L) }
+    private fun cancelCoTravelWifiDetach() { coTravelWifiDetachRunnable?.let { handler.removeCallbacks(it) }; coTravelWifiDetachRunnable = null }
+    private fun startCoTravelLeaderHeartbeat() { stopCoTravelLeaderHeartbeat(); coTravelLeaderHeartbeatRunnable = object : Runnable { override fun run() { if (userActivityState != STATE_IN_CAR) return; if (shouldRunCoTravelChecks()) sendCoTravelPingAsync("HEARTBEAT", bestAvailableCoTravelLocation()); handler.postDelayed(this, 25_000L) } }; handler.postDelayed(coTravelLeaderHeartbeatRunnable!!, 25_000L) }
+    private fun stopCoTravelLeaderHeartbeat() { coTravelLeaderHeartbeatRunnable?.let { handler.removeCallbacks(it) }; coTravelLeaderHeartbeatRunnable = null }
+    private fun cleanupCoTravelTimersAndGps() { cancelCoTravelWifiDetach(); coTravelPlus45Runnable?.let { handler.removeCallbacks(it) }; coTravelPlus45Runnable = null; coTravelBtVerifyRunnable?.let { handler.removeCallbacks(it) }; coTravelBtVerifyRunnable = null; stopCoTravelDormantPoll(); stopCoTravelLeaderHeartbeat(); stopCoTravelSpotCheckGps() }
+    private fun detachCoTravel(reason: String, resumeStandard: Boolean, targetFixedState: String? = null, notifyServer: Boolean = true) {
+        cleanupCoTravelTimersAndGps(); coTravelLeaderName = null; coTravelLeaderUserId = null; coTravelAttachedAtMs = 0L; coTravelStepsSinceCheck = 0
+        prefs.edit().remove("co_travel_leader_name").remove("co_travel_leader_user_id").apply()
+        val uid = resolveActiveUserId(); if (notifyServer && uid.isNotBlank()) Thread { coTravelPostJsonSync("/api/cotravel/detach", JSONObject().apply { put("userId", uid); put("reason", reason) }, 2000) }.start()
+        stopParkingCaptureSession(); recentWindowSteps = 0; boutStepsSinceStationary = 0; isWalking = false; resetAnchoredStepsCounter(); resetGnssMotionBuffer(requireWarmup = true); scheduleGracePeriodRearm(initiallyInsideGeofence = true); syncNativeGeofenceWithActiveParking()
+        if (targetFixedState != null) { transitionUserState(targetFixedState); evaluateConnectedWifiState() } else { transitionUserState(STATE_STILL); if (resumeStandard && !isOnFixedWifi()) evaluateNoFixedWifiAlgorithm() }
+        persistAndBroadcastState(forceNotification = true)
+    }
+    private fun showReleasePromptNotification(isHomeExit: Boolean = false, bypassCoTravelPrecheck: Boolean = false) {
+        if (userActivityState == STATE_CO_MOVING || userActivityState == STATE_IN_CAR || (isCarBtConnected && !btDeniedUntilDisconnect) || (isDeviceCharging && !chargingIgnoredUntilUnplug)) return
+        if (!bypassCoTravelPrecheck && shouldRunCoTravelChecks()) { runCoTravelPrecheckAsync(if (isHomeExit) "HOME_EXIT_PROMPT" else "GEOFENCE_PROMPT") { suppress, leaderName, leaderUid, leaderInCarAtMs -> if (suppress) enterCoMovingState(leaderName, leaderUid, leaderInCarAtMs) else showReleasePromptNotification(isHomeExit, bypassCoTravelPrecheck = true) }; return }
+        prefs.edit().putBoolean("prompt_release", true).apply(); cancelPromptNotification(); persistAndBroadcastState(forceNotification = true)
         val openPi = PendingIntent.getActivity(this, 20, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+
         val confirmPi = PendingIntent.getBroadcast(
             this, 21,
             Intent(ACTION_CONFIRM_RELEASE).setPackage(packageName),

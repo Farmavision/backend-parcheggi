@@ -21,6 +21,7 @@ const PARAM_DEFAULTS = {
   t_grazia_min: 5,
   t_countdown_sec: 30,
   dt_countdown_min: 5,
+  d_sgancio_m: 80,
   t_stallo_libero_sec: 60,
   t_stallo_forselibero_sec: 120,
   n_passi: 50,
@@ -358,7 +359,8 @@ const PARAM_SECTIONS=[
       {k:'delta_gps_m',title:'DeltaGps — Fascia radar GPS alta precisione (m)',meta:'Default: 150m | Range: 50–500m',desc:'Margine esterno al Geofence (Rgeofence + DeltaGps) entro cui il servizio passa dal GPS a risparmio energetico al GPS ad alta precisione (Mode 2) per rilevare l’ingresso e aggiornare i minuti live.'},
       {k:'t_grazia_min',title:'Tgrazia — Tempo di grazia riarmo Geofence (min)',meta:'Default: 5m | Range: 1–60m',desc:'Pausa sul Trigger 2 dopo un nuovo parcheggio o dopo un rifiuto ("Non parto"). Evita notifiche ripetute se resti vicino all’auto; si riarma in anticipo se esci oltre Rgeofence + 50m o rientri sotto Wi-Fi fisso per 30s.'},
       {k:'t_countdown_sec',title:'Tcountdown — Countdown ripartenza In Auto (s)',meta:'Default: 30s | Range: 5–120s',desc:'Durata dell’avviso full-screen "Il sistema ha rilevato la ripartenza" (solo tasto NEGA) quando entra lo stato In Auto (Bluetooth, Ricarica USB/Qi/12V o GPS). A 0 conferma e libera lo stallo in FREE.'},
-      {k:'dt_countdown_min',title:'DTcountdown — Pausa post-NEGA e sonda GPS (min)',meta:'Default: 5m | Range: 1–60m',desc:'Pausa del rilevamento Solo-GPS dopo aver premuto NEGA sul countdown ripartenza. Allo scadere avvia una sonda GPS ad alta precisione (max 60s): al primo fix > 10 km/h spegne il GPS, resta in MOVING e rinnova DTcountdown; altrimenti riarma il sistema.'}
+      {k:'dt_countdown_min',title:'DTcountdown — Pausa post-NEGA e sonda GPS (min)',meta:'Default: 5m | Range: 1–60m',desc:'Pausa del rilevamento Solo-GPS dopo aver premuto NEGA sul countdown ripartenza. Allo scadere avvia una sonda GPS ad alta precisione (max 60s): al primo fix > 10 km/h spegne il GPS, resta in MOVING e rinnova DTcountdown; altrimenti riarma il sistema.'},
+      {k:'d_sgancio_m',title:'Dsgancio — Distanza sgancio Co-Movimento (m)',meta:'Default: 80m | Range: 40–300m',desc:'Distanza massima tra due utenti con targa condivisa per mantenere lo stato agganciato "In movimento con [X]". Se uno spot-check GPS supera Dsgancio, il profilo dormiente si sgancia.'}
     ]
   },
   {

@@ -49,6 +49,7 @@ class _AdminScreenState extends State<AdminScreen> {
   // [K_RETRO_PARKING_V1]
   final _tCountdownSecCtrl = TextEditingController(text: '30');
   final _dtCountdownMinCtrl = TextEditingController(text: '5');
+  final _dSgancioMCtrl = TextEditingController(text: '80');
   final _kRetroProiezioneCtrl = TextEditingController(text: '1.0');
   // [GPS_SOLO_DEPARTURE_V9]
   final _vMinRipartenzaCtrl = TextEditingController(text: '10.0');
@@ -163,6 +164,7 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
           _tGraziaMinCtrl.text = (data['t_grazia_min'] ?? spLoad.getInt('t_grazia_min') ?? 5).toString();
           _tCountdownSecCtrl.text = (data['t_countdown_sec'] ?? spLoad.getInt('t_countdown_sec') ?? 30).toString();
           _dtCountdownMinCtrl.text = (data['dt_countdown_min'] ?? spLoad.getInt('dt_countdown_min') ?? 5).toString();
+          _dSgancioMCtrl.text = (data['d_sgancio_m'] ?? spLoad.getInt('d_sgancio_m') ?? 80).toString();
           final rawKRetro = data['k_retro_proiezione_parcheggio'] ?? spLoad.getDouble('k_retro_proiezione_parcheggio') ?? 1.0;
           final parsedKRetro = (double.tryParse(rawKRetro.toString().replaceAll(',', '.')) ?? 1.0).clamp(0.0, 2.5);
           _kRetroProiezioneCtrl.text = parsedKRetro.toString();
@@ -247,6 +249,7 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
       final tGraziaVal = (int.tryParse(_tGraziaMinCtrl.text) ?? 5).clamp(1, 60);
       final tCountdownVal = (int.tryParse(_tCountdownSecCtrl.text) ?? 30).clamp(5, 120);
       final dtCountdownVal = (int.tryParse(_dtCountdownMinCtrl.text) ?? 5).clamp(1, 60);
+      final dSgancioVal = (int.tryParse(_dSgancioMCtrl.text) ?? 80).clamp(40, 300);
       final kRetroVal = ((double.tryParse(_kRetroProiezioneCtrl.text.trim().replaceAll(',', '.')) ?? 1.0).clamp(0.0, 2.5) * 1000).round() / 1000.0;
       final vMinRipVal = ((double.tryParse(_vMinRipartenzaCtrl.text.trim().replaceAll(',', '.')) ?? 10.0).clamp(6.0, 25.0) * 10).round() / 10.0;
       final nMisureRipVal = (int.tryParse(_nMisureRipartenzaCtrl.text.trim()) ?? 3).clamp(2, 8);
@@ -263,6 +266,7 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
       await prefs.setInt('t_grazia_min', tGraziaVal);
       await prefs.setInt('t_countdown_sec', tCountdownVal);
       await prefs.setInt('dt_countdown_min', dtCountdownVal);
+      await prefs.setInt('d_sgancio_m', dSgancioVal);
       await prefs.setDouble('k_retro_proiezione_parcheggio', kRetroVal);
       await prefs.setDouble('v_min_ripartenza_kmh', vMinRipVal);
       await prefs.setInt('n_misure_ripartenza', nMisureRipVal);
@@ -281,6 +285,7 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
           'tGraziaMin': tGraziaVal,
           'tCountdownSec': tCountdownVal,
           'dtCountdownMin': dtCountdownVal,
+          'dSgancioM': dSgancioVal,
           'kRetroProiezioneParcheggio': kRetroVal,
           'vMinRipartenzaKmh': vMinRipVal,
           'nMisureRipartenza': nMisureRipVal,
@@ -318,6 +323,7 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
       't_grazia_min': tGraziaVal,
       't_countdown_sec': tCountdownVal,
       'dt_countdown_min': dtCountdownVal,
+      'd_sgancio_m': dSgancioVal,
       'k_retro_proiezione_parcheggio': kRetroVal,
       'v_min_ripartenza_kmh': vMinRipVal,
       'n_misure_ripartenza': nMisureRipVal,
@@ -419,6 +425,7 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
     _tGraziaMinCtrl.dispose();
     _tCountdownSecCtrl.dispose();
     _dtCountdownMinCtrl.dispose();
+    _dSgancioMCtrl.dispose();
     _kRetroProiezioneCtrl.dispose();
     _vMinRipartenzaCtrl.dispose();
     _nMisureRipartenzaCtrl.dispose();
@@ -678,6 +685,16 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
           decoration: const InputDecoration(
             labelText: 'DTcountdown — Pausa post-NEGA e sonda GPS (minuti)',
             helperText: 'Default: 5 min (1-60m). Dopo NEGA attende DTcountdown, poi attiva sonda GPS (max 60s): se > 10 km/h resta in MOVING.',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          controller: _dSgancioMCtrl,
+          keyboardType: TextInputType.number,
+          decoration: const InputDecoration(
+            labelText: 'Dsgancio — Distanza sgancio Co-Movimento (metri)',
+            helperText: 'Default: 80m (40-300m). Distanza oltre cui il profilo dormiente si sgancia da "In movimento con [X]".',
             border: OutlineInputBorder(),
           ),
         ),

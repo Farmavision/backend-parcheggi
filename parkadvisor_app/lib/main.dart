@@ -808,6 +808,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   return Colors.green.shade50;
                 case UserActivityState.inCar:
                   return Colors.deepPurple.shade50;
+                case UserActivityState.coMoving:
+                  return Colors.cyan.shade50;
               }
             }(),
             child: ListTile(
@@ -824,6 +826,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       return Icons.directions_walk;
                     case UserActivityState.inCar:
                       return Icons.directions_car;
+                    case UserActivityState.coMoving:
+                      return Icons.people_alt;
                   }
                 }(),
                 color: () {
@@ -837,17 +841,62 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       return Colors.green.shade800;
                     case UserActivityState.inCar:
                       return Colors.deepPurple.shade800;
+                    case UserActivityState.coMoving:
+                      return Colors.cyan.shade800;
                   }
                 }(),
                 size: 36,
               ),
-              title: Text(
-                'Stato utente: ${_sensorEngine.userActivityLabel}',
-                style: const TextStyle(fontWeight: FontWeight.bold),
-              ),
-              subtitle: Text(_sensorEngine.statusMessage),
+              title: Text('Stato utente: ${_sensorEngine.userActivityLabel}', style: const TextStyle(fontWeight: FontWeight.bold)),
+              subtitle: Text(_sensorEngine.isCoMoving ? 'Notifiche, parcheggio e rilascio sospesi (targa condivisa)' : _sensorEngine.statusMessage),
             ),
           ),
+          if (_sensorEngine.isCoMoving) ...[
+            const SizedBox(height: 12),
+            Card(
+              color: Colors.cyan.shade50,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12), side: BorderSide(color: Colors.cyan.shade400, width: 1.5)),
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(children: [
+                      Icon(Icons.link, color: Colors.cyan.shade800),
+                      const SizedBox(width: 8),
+                      Expanded(child: Text(_sensorEngine.userActivityLabel, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15, color: Colors.cyan.shade900))),
+                    ]),
+                    const SizedBox(height: 6),
+                    const Text('Profilo agganciato allo spostamento condiviso: notifiche sospese, parcheggio e rilascio bloccati fino allo sgancio.', style: TextStyle(fontSize: 13)),
+                    const SizedBox(height: 10),
+                    ElevatedButton.icon(
+                      onPressed: () async {
+                        final leader = (_sensorEngine.coTravelLeaderName ?? '').trim().isNotEmpty ? _sensorEngine.coTravelLeaderName!.trim() : 'questo utente';
+                        final ok = await showDialog<bool>(
+                          context: context,
+                          builder: (ctx) => AlertDialog(
+                            title: Text('Sgancia da $leader?'),
+                            content: const Text('Confermi di non essere in auto con questo utente? Riprenderà subito la logica standard.'),
+                            actions: [
+                              TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Annulla')),
+                              ElevatedButton(onPressed: () => Navigator.pop(ctx, true), style: ElevatedButton.styleFrom(backgroundColor: Colors.red.shade700, foregroundColor: Colors.white), child: const Text('Sgancia ora')),
+                            ],
+                          ),
+                        );
+                        if (ok == true) {
+                          await _sensorEngine.detachCoTravelManually();
+                          if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Profilo sganciato. Logica standard ripristinata.')));
+                        }
+                      },
+                      icon: const Icon(Icons.link_off),
+                      label: Text('Non sono con ${(_sensorEngine.coTravelLeaderName ?? '').trim().isNotEmpty ? _sensorEngine.coTravelLeaderName!.trim() : 'partner'} — Sgancia'),
+                      style: ElevatedButton.styleFrom(backgroundColor: Colors.cyan.shade800, foregroundColor: Colors.white),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
           const SizedBox(height: 16),
           Row(
             children: [
@@ -940,6 +989,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 children: [
                   OutlinedButton.icon(
                     onPressed: () async {
+                      if (_sensorEngine.isCoMoving) {
+                        if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Bloccato: sei agganciato in Co-Movimento. Sgancia prima.')));
+                        return;
+                      }
                       await _sensorEngine.simulateParkHere(slot: simSlot);
                       if (context.mounted) {
                         ScaffoldMessenger.of(context).showSnackBar(
