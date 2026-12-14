@@ -439,6 +439,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private var lastDisconnectedCarBtSlot: Int = 0
     private var lastDisconnectedCarBtMs: Long = 0L
     private var lastDrivenVehicleSlot: Int = 0
+    private var tripDepartureReleasedSlot: Int = 0
+    private var inCarBoardingLocation: Location? = null
+    private var inCarBoardingMs: Long = 0L
     private var lastLocalReleaseP2Ms: Long = 0L
     private var lastLocalParkP1Ms: Long = 0L
     private var lastLocalParkP2Ms: Long = 0L
@@ -1101,7 +1104,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                     activeTargetVehicleSlot = 1
                     connectedCarBtSlot = 0
                     lastDisconnectedCarBtSlot = 0
-                    lastDrivenVehicleSlot = 0
+                    clearActiveTripVehicleLock()
                     lastDistanceFromCarMeters = null
                     lastRemoteSpotSyncMs = 0L
                     lastBetaProfileSyncMs = 0L
@@ -1171,6 +1174,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             pendingGraceInitialInsideCheck = false
             outsideRearmStreak = 0
             val clearSlot = (args["vehicleSlot"] as? Number)?.toInt() ?: 1
+            if (!isOnFixedWifi() || userActivityState == STATE_IN_CAR) {
+                lockDrivenTripSlot(clearSlot, markReleased = true)
+            } else {
+                clearReleasedTripGuard()
+                setDeclaredLeavingSlotPersisted(clearSlot)
+            }
             if (clearSlot == 2) {
                 ed.remove("parked_lat_p2")
                 ed.remove("parked_lon_p2")
@@ -1227,7 +1236,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                         ed.putString("parked_source", if (isSim) "sim" else "local")
                         lastLocalParkP1Ms = System.currentTimeMillis()
                     }
-                    activeTargetVehicleSlot = syncSlot
+                    if (!(isLeavingSoonActive && (declaredLeavingSlot == 1 || declaredLeavingSlot == 2) && declaredLeavingSlot != syncSlot)) activeTargetVehicleSlot = syncSlot
                     if (!hadSlotBefore || isSim || coordsChanged) {
                         lastMovingStateMs = 0L
                         passedThroughStall = false
@@ -1309,6 +1318,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 declaredLeavingSlot = activeTargetVehicleSlot.coerceIn(1, 2)
             }
             lastLocalConfirmReleaseMs = System.currentTimeMillis()
+            clearReleasedTripGuard()
+            setDeclaredLeavingSlotPersisted(declaredLeavingSlot)
             recomputeDistanceToSlotIfPossible(declaredLeavingSlot)
             ed.putBoolean("p2_leaving_soon", declaredLeavingSlot == 2)
             ed.putBoolean("prompt_release", false)
@@ -1368,6 +1379,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 isLeavingSoonActive = false
                 declaredLeavingSlot = 0
                 activeTargetVehicleSlot = 1
+                setDeclaredLeavingSlotPersisted(0)
+                if (userActivityState != STATE_IN_CAR && getPersistedTripReleasedSlot() == 0) setLastDrivenVehicleSlot(0)
                 prefs.edit().putBoolean("p2_leaving_soon", false).apply()
                 isBetaAutoLeavingSoon = false
                 isScheduledLeavingSoon = false
@@ -1862,6 +1875,14 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             return
         }
         val curLoc = lastKnownUserLocation
+        if (curLoc != null && isLocationFresh(curLoc, 30L) && curLoc.accuracy <= 60f) {
+            inCarBoardingLocation = Location(curLoc)
+            inCarBoardingMs = System.currentTimeMillis()
+        }
+        val preDecl = getPersistedDeclaredLeavingSlot()
+        if ((preDecl == 1 || preDecl == 2) && !(isCarBtConnected && (connectedCarBtSlot == 1 || connectedCarBtSlot == 2) && connectedCarBtSlot != preDecl)) {
+            setLastDrivenVehicleSlot(preDecl)
+        }
         if (curLoc != null && (lastSlowOriginLocation == null || (System.currentTimeMillis() - lastSlowOriginMs) > 90_000L)) {
             if (isLocationFresh(curLoc, 25L) && curLoc.accuracy <= 45f) {
                 lastSlowOriginLocation = Location(curLoc)
@@ -1935,10 +1956,11 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         gpsRestingAfterAnalysis = true
         userActivityState = STATE_IN_CAR
         startPassiveInCarLocation()
-        if (hasActiveParking()) {
+        if (shouldExecuteAutoDepartureOnActiveParking()) {
             completeAutomaticVehicleDeparture()
             inCarDepartureConfirmedForSession = true
         } else {
+            ensureAlreadyReleasedSlotSyncedOnDeparture()
             persistAndBroadcastState(forceNotification = true)
         }
     }
@@ -2204,6 +2226,10 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         prefs.edit().putBoolean("prompt_release", false).apply()
         cancelPromptNotification()
         cancelGracePeriodRearm()
+        activeTargetVehicleSlot = 1
+        declaredLeavingSlot = 1
+        clearReleasedTripGuard()
+        setDeclaredLeavingSlotPersisted(1)
         isLeavingSoonActive = true
         isBetaAutoLeavingSoon = false
         isScheduledLeavingSoon = true
@@ -2231,6 +2257,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         schedRollbackWatchdogRunnable = null
         isLeavingSoonActive = false
         isScheduledLeavingSoon = false
+        declaredLeavingSlot = 0
+        setDeclaredLeavingSlotPersisted(0)
+        if (userActivityState != STATE_IN_CAR && getPersistedTripReleasedSlot() == 0) setLastDrivenVehicleSlot(0)
         lastSentEtaMinutes = -1
         schedWifiReturnStartMs = 0L
         schedMaxEtaStreak = 0
@@ -2740,46 +2769,164 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
     }
 
+    private fun writeSlotPref(k: String, s: Int): Int {
+        val c = if (s == 1 || s == 2) s else 0
+        val ed = prefs.edit()
+        if (c != 0) {
+            ed.putInt(k, c).putLong("${k}_ms", System.currentTimeMillis())
+        } else {
+            ed.remove(k).remove("${k}_ms")
+        }
+        ed.apply()
+        return c
+    }
+
+    private fun readSlotPref(k: String, ram: Int, ttl: Long): Int {
+        val ts = prefs.getLong("${k}_ms", 0L)
+        val ok = ts > 0L && (System.currentTimeMillis() - ts) <= ttl
+        if ((ram == 1 || ram == 2) && (ts == 0L || ok)) return ram
+        val s = prefs.getInt(k, 0)
+        return if ((s == 1 || s == 2) && ok) s else 0
+    }
+
+    private fun setDeclaredLeavingSlotPersisted(s: Int) {
+        writeSlotPref("declared_leaving_slot_persisted", s)
+    }
+
+    private fun getPersistedDeclaredLeavingSlot(): Int =
+        if (isLeavingSoonActive && (declaredLeavingSlot == 1 || declaredLeavingSlot == 2)) {
+            declaredLeavingSlot
+        } else {
+            readSlotPref("declared_leaving_slot_persisted", 0, 30 * 60_000L)
+        }
+
+    private fun setLastDrivenVehicleSlot(s: Int) {
+        lastDrivenVehicleSlot = writeSlotPref("last_driven_vehicle_slot", s)
+    }
+
+    private fun getPersistedLastDrivenVehicleSlot(): Int =
+        readSlotPref("last_driven_vehicle_slot", lastDrivenVehicleSlot, 8 * 3600_000L)
+            .also { lastDrivenVehicleSlot = it }
+
+    private fun setPersistedTripReleasedSlot(s: Int) {
+        tripDepartureReleasedSlot = writeSlotPref("trip_released_vehicle_slot", s)
+    }
+
+    private fun getPersistedTripReleasedSlot(): Int =
+        readSlotPref("trip_released_vehicle_slot", tripDepartureReleasedSlot, 8 * 3600_000L)
+            .also { tripDepartureReleasedSlot = it }
+
+    private fun lockDrivenTripSlot(slot: Int, markReleased: Boolean) {
+        if (slot != 1 && slot != 2) return
+        setLastDrivenVehicleSlot(slot)
+        if (markReleased) {
+            setPersistedTripReleasedSlot(slot)
+            setDeclaredLeavingSlotPersisted(0)
+        }
+    }
+
+    private fun clearReleasedTripGuard() {
+        setPersistedTripReleasedSlot(0)
+        setLastDrivenVehicleSlot(0)
+    }
+
+    private fun clearActiveTripVehicleLock() {
+        setDeclaredLeavingSlotPersisted(0)
+        setLastDrivenVehicleSlot(0)
+        setPersistedTripReleasedSlot(0)
+        inCarBoardingLocation = null
+        inCarBoardingMs = 0L
+    }
+
+    private fun shouldExecuteAutoDepartureOnActiveParking(): Boolean {
+        if (!hasActiveParking()) return false
+        if (isCarBtConnected && (connectedCarBtSlot == 1 || connectedCarBtSlot == 2)) {
+            if (getPersistedTripReleasedSlot() == connectedCarBtSlot) return false
+            return getParkedLatLonForSlot(connectedCarBtSlot) != null
+        }
+        val rel = getPersistedTripReleasedSlot()
+        if (rel == 1 || rel == 2) return false
+        val decl = getPersistedDeclaredLeavingSlot()
+        if (decl == 1 || decl == 2) return getParkedLatLonForSlot(decl) != null
+        val drv = getPersistedLastDrivenVehicleSlot()
+        if ((drv == 1 || drv == 2) && getParkedLatLonForSlot(drv) == null) return false
+        return true
+    }
+
+    private fun ensureAlreadyReleasedSlotSyncedOnDeparture() {
+        val bt = if (isCarBtConnected && (connectedCarBtSlot == 1 || connectedCarBtSlot == 2)) {
+            connectedCarBtSlot
+        } else 0
+        val t = when {
+            bt == 1 || bt == 2 -> bt
+            getPersistedDeclaredLeavingSlot() in 1..2 -> getPersistedDeclaredLeavingSlot()
+            getPersistedLastDrivenVehicleSlot() in 1..2 -> getPersistedLastDrivenVehicleSlot()
+            else -> 0
+        }
+        if (t == 1 || t == 2) {
+            val now = System.currentTimeMillis()
+            val lastRel = if (t == 2) lastLocalReleaseP2Ms else lastLocalReleaseMs
+            if (getPersistedTripReleasedSlot() != t &&
+                getParkedLatLonForSlot(t) == null &&
+                (now - lastRel) > 45_000L) {
+                if (t == 2) lastLocalReleaseP2Ms = now else lastLocalReleaseMs = now
+                triggerServerRelease(minutes = 0, vehicleSlotOverride = t)
+            }
+            lockDrivenTripSlot(t, markReleased = true)
+        }
+    }
+
     private fun resolveActualDepartingSlot(): Int {
-        // 1. Certezza 100%: match MAC Bluetooth dell'auto connessa
         if (isCarBtConnected && (connectedCarBtSlot == 1 || connectedCarBtSlot == 2)) {
             return connectedCarBtSlot
         }
         val p1 = getParkedLatLonForSlot(1)
         val p2 = getParkedLatLonForSlot(2)
-        val declared = if (isLeavingSoonActive && (declaredLeavingSlot == 1 || declaredLeavingSlot == 2)) declaredLeavingSlot else 0
+        val declared = getPersistedDeclaredLeavingSlot()
+        val nowMs = System.currentTimeMillis()
+        val rStall = getRProssimitaStalloM().toFloat()
+        val nearP1 = (nowMs - lastNearStallP1Ms) <= 300_000L
+        val nearP2 = (nowMs - lastNearStallP2Ms) <= 300_000L
 
-        // 2. Solo GPS: per Perrata_auto usa esclusivamente l'origine pedonale verificata (mai la posizione già in marcia)
+        if (declared == 1 && nearP1) return 1
+        if (declared == 2 && nearP2) return 2
+
+        val bRaw = inCarBoardingLocation
+        val bLoc = if (bRaw != null && (nowMs - inCarBoardingMs) <= 180_000L &&
+            bRaw.accuracy <= 60f) bRaw else null
+
         if (p1 != null && p2 != null) {
             val carsDistM = distanceMetersBetween(p1.first, p1.second, p2.first, p2.second)
-            val nowMs = System.currentTimeMillis()
-            val verifiedWalkOrigin = if (lastSlowOriginLocation != null &&
-                (nowMs - lastSlowOriginMs) <= 300_000L &&
-                lastSlowOriginLocation!!.accuracy <= 38f
-            ) lastSlowOriginLocation else null
-            val nearP1WalkRecent = (nowMs - lastNearStallP1Ms) <= 300_000L
-            val nearP2WalkRecent = (nowMs - lastNearStallP2Ms) <= 300_000L
-            val rStall = getRProssimitaStalloM().toFloat()
+            val wRaw = lastSlowOriginLocation
+            val wLoc = if (wRaw != null && (nowMs - lastSlowOriginMs) <= 180_000L &&
+                wRaw.accuracy <= 38f &&
+                (lastLocalConfirmReleaseMs <= 0L ||
+                    lastSlowOriginMs >= (lastLocalConfirmReleaseMs - 5_000L))
+            ) wRaw else null
             val minSep = max(50f, rStall + 20f)
-            if (carsDistM > minSep && verifiedWalkOrigin != null) {
-                val d1w = distanceMetersBetween(verifiedWalkOrigin.latitude, verifiedWalkOrigin.longitude, p1.first, p1.second)
-                val d2w = distanceMetersBetween(verifiedWalkOrigin.latitude, verifiedWalkOrigin.longitude, p2.first, p2.second)
-                if (declared == 1 && d2w <= rStall && d1w > minSep && !nearP1WalkRecent) return 2
-                if (declared == 2 && d1w <= rStall && d2w > minSep && !nearP2WalkRecent) return 1
-            } else if (carsDistM > minSep + 5f) {
-                if (declared == 1 && nearP2WalkRecent && !nearP1WalkRecent) return 2
-                if (declared == 2 && nearP1WalkRecent && !nearP2WalkRecent) return 1
+            val bGate = max(45f, rStall + 15f)
+            if (carsDistM > minSep && wLoc != null && bLoc != null) {
+                val d1w = distanceMetersBetween(wLoc.latitude, wLoc.longitude, p1.first, p1.second)
+                val d2w = distanceMetersBetween(wLoc.latitude, wLoc.longitude, p2.first, p2.second)
+                val d1b = distanceMetersBetween(bLoc.latitude, bLoc.longitude, p1.first, p1.second)
+                val d2b = distanceMetersBetween(bLoc.latitude, bLoc.longitude, p2.first, p2.second)
+                if (declared == 1 && d2w <= rStall && d2b <= bGate &&
+                    d1w > minSep && d1b > minSep && !nearP1) return 2
+                if (declared == 2 && d1w <= rStall && d1b <= bGate &&
+                    d2w > minSep && d2b > minSep && !nearP2) return 1
             }
-            val origin = verifiedWalkOrigin ?: lastKnownUserLocation
+            if (declared == 0 && carsDistM > max(35f, rStall + 10f)) {
+                if (nearP2 && !nearP1) return 2
+                if (nearP1 && !nearP2) return 1
+            }
+            val origin = bLoc ?: wLoc ?: lastKnownUserLocation
             val looseStall = max(35f, rStall + 5f)
             val looseSep = max(40f, looseStall + 5f)
-            if (carsDistM > looseSep && origin != null) {
+            if (declared == 0 && carsDistM > looseSep && origin != null) {
                 val d1 = distanceMetersBetween(origin.latitude, origin.longitude, p1.first, p1.second)
                 val d2 = distanceMetersBetween(origin.latitude, origin.longitude, p2.first, p2.second)
-                if (declared == 0) {
-                    if (d2 <= looseStall && d1 > looseSep) return 2
-                    if (d1 <= looseStall && d2 > looseSep) return 1
-                }
+                if (d2 <= looseStall && d1 > looseSep) return 2
+                if (d1 <= looseStall && d2 > looseSep) return 1
             }
         }
 
@@ -2792,17 +2939,23 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private fun resolveSlotForNewParking(lat: Double, lon: Double): Int {
         val nowMs = System.currentTimeMillis()
         if (connectedCarBtSlot == 1 || connectedCarBtSlot == 2) return connectedCarBtSlot
-        if ((lastDisconnectedCarBtSlot == 1 || lastDisconnectedCarBtSlot == 2) && (nowMs - lastDisconnectedCarBtMs) <= 10 * 60_000L) {
+        if ((lastDisconnectedCarBtSlot == 1 || lastDisconnectedCarBtSlot == 2) &&
+            (nowMs - lastDisconnectedCarBtMs) <= 15 * 60_000L) {
             return lastDisconnectedCarBtSlot
         }
-        if (activeCaptureChannel == "CHARGING_UNPLUG" || activeCaptureMethod.contains("CHARGING", ignoreCase = true)) {
+        val rel = getPersistedTripReleasedSlot()
+        if (rel == 1 || rel == 2) return rel
+        val drv = getPersistedLastDrivenVehicleSlot()
+        if (drv == 1 || drv == 2) return drv
+        val decl = getPersistedDeclaredLeavingSlot()
+        if (decl == 1 || decl == 2) return decl
+        if (prefs.getBoolean("p2_leaving_soon", false)) return 2
+        if (activeCaptureChannel == "CHARGING_UNPLUG" ||
+            activeCaptureMethod.contains("CHARGING", ignoreCase = true)) {
             val p1Chg = prefs.getBoolean("car_p1_use_charging", true)
             val p2Chg = prefs.getBoolean("car_p2_use_charging", true)
             if (hasSecondaryCarConfigured() && !p1Chg && p2Chg) return 2
             if (p1Chg && !p2Chg) return 1
-        }
-        if (lastDrivenVehicleSlot == 1 || lastDrivenVehicleSlot == 2) {
-            return lastDrivenVehicleSlot
         }
         return 1
     }
@@ -3883,7 +4036,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         lastDistanceFromCarMeters = dist
         if (dist <= 30f) passedThroughStall = true
         if (passedThroughStall && isCarBtConnected && !btDeniedUntilDisconnect &&
-            departureCountdownRemainingSec <= 0 && inCarDepartureConfirmedForSession && dist > 15f) {
+            departureCountdownRemainingSec <= 0 && inCarDepartureConfirmedForSession && dist > 15f &&
+            shouldExecuteAutoDepartureOnActiveParking()) {
             completeAutomaticVehicleDeparture(); return
         }
         val r = getGeofenceRadiusMeters()
@@ -4712,9 +4866,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         lastDistanceFromCarMeters = if (uLoc != null) distanceMetersBetween(uLoc.latitude, uLoc.longitude, lat, lon) else 0f
 
         val parkSlot = resolveSlotForNewParking(lat, lon)
-        lastDrivenVehicleSlot = 0
+        clearActiveTripVehicleLock()
         declaredLeavingSlot = 0
-        activeTargetVehicleSlot = 1
+        activeTargetVehicleSlot = parkSlot
         if (parkSlot == 2) {
             lastLocalParkP2Ms = System.currentTimeMillis()
             prefs.edit()
@@ -5277,6 +5431,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         val betaSlot = getEffectiveActiveSlot()
         activeTargetVehicleSlot = betaSlot
         declaredLeavingSlot = betaSlot
+        clearReleasedTripGuard()
+        setDeclaredLeavingSlotPersisted(betaSlot)
         prefs.edit().putBoolean("p2_leaving_soon", betaSlot == 2).apply()
         isLeavingSoonActive = true
         isBetaAutoLeavingSoon = true
@@ -5288,7 +5444,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         awaitingGeofenceExitBeforeTrigger2 = false
         val initEta = computeEtaMinutes(lastDistanceFromCarMeters)
         lastSentEtaMinutes = initEta
-        triggerServerRelease(initEta, "BETA_AUTO_GEOFENCE")
+        triggerServerRelease(initEta, "BETA_AUTO_GEOFENCE", vehicleSlotOverride = betaSlot)
         showBetaAutoLeavingNotification(initEta)
         updateGeofenceApproachMonitor(triggerImmediateCheck = false)
         persistAndBroadcastState(forceNotification = true)
@@ -5306,6 +5462,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         cancelServerRelease("BETA_AUTO_REVOKE_WALKAWAY")
         declaredLeavingSlot = 0
         activeTargetVehicleSlot = 1
+        setDeclaredLeavingSlotPersisted(0)
+        if (userActivityState != STATE_IN_CAR && getPersistedTripReleasedSlot() == 0) setLastDrivenVehicleSlot(0)
         prefs.edit().putBoolean("p2_leaving_soon", false).apply()
         persistAndBroadcastState(forceNotification = false)
     }
@@ -5314,9 +5472,15 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         if (userActivityState == STATE_CO_MOVING) return
         if (shouldRunCoTravelChecks()) sendCoTravelPingAsync("LEADER_CONFIRM", bestAvailableCoTravelLocation())
         lastLocalConfirmReleaseMs = System.currentTimeMillis()
-        val effSlot = if ((selectedSlot == 2 || getParkedLatLonForSlot(1) == null) && getParkedLatLonForSlot(2) != null) 2 else 1
+        val effSlot = when {
+            selectedSlot == 2 && (getParkedLatLonForSlot(2) != null || hasSecondaryCarConfigured()) -> 2
+            selectedSlot != 2 && getParkedLatLonForSlot(1) == null && getParkedLatLonForSlot(2) != null -> 2
+            else -> 1
+        }
         activeTargetVehicleSlot = effSlot
         declaredLeavingSlot = effSlot
+        clearReleasedTripGuard()
+        setDeclaredLeavingSlotPersisted(effSlot)
         recomputeDistanceToSlotIfPossible(effSlot)
         isScheduledLeavingSoon = false
         clearScheduledStageOneState()
@@ -5369,6 +5533,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
         declaredLeavingSlot = 0
         activeTargetVehicleSlot = 1
+        setDeclaredLeavingSlotPersisted(0)
+        if (userActivityState != STATE_IN_CAR && getPersistedTripReleasedSlot() == 0) setLastDrivenVehicleSlot(0)
         prefs.edit().putBoolean("p2_leaving_soon", false).apply()
         lastSentEtaMinutes = -1
         passedThroughStall = false
@@ -5435,10 +5601,15 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     private fun completeAutomaticVehicleDeparture() {
         lastNativeServerReleaseMs = System.currentTimeMillis()
-        val declaredSlot = if (isLeavingSoonActive && (declaredLeavingSlot == 1 || declaredLeavingSlot == 2)) declaredLeavingSlot else 0
+        val persistedDecl = getPersistedDeclaredLeavingSlot()
+        val declaredSlot = when {
+            isLeavingSoonActive && (declaredLeavingSlot == 1 || declaredLeavingSlot == 2) -> declaredLeavingSlot
+            persistedDecl == 1 || persistedDecl == 2 -> persistedDecl
+            else -> 0
+        }
         val actualSlot = resolveActualDepartingSlot()
         val wrongCarTaken = (declaredSlot == 1 || declaredSlot == 2) && actualSlot != declaredSlot
-        lastDrivenVehicleSlot = actualSlot
+        lockDrivenTripSlot(actualSlot, markReleased = true)
 
         cancelPromptNotification()
         cancelInCarPromptNotification()
@@ -6102,7 +6273,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                                     .apply()
                                 stateChanged = true
                             }
-                            if (!p2NowLeaving && isLeavingSoonActive && declaredLeavingSlot == 2 && confirmGraceElapsed) {
+                            val protectLocalP2Confirm = !isOnFixedWifi() && (nowPost - lastLocalConfirmReleaseMs) < 10 * 60_000L
+                            if (!p2NowLeaving && isLeavingSoonActive && declaredLeavingSlot == 2 && confirmGraceElapsed && !protectLocalP2Confirm) {
+                                setDeclaredLeavingSlotPersisted(0)
                                 isLeavingSoonActive = false
                                 isBetaAutoLeavingSoon = false
                                 declaredLeavingSlot = 0
@@ -6121,6 +6294,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                                 stateChanged = true
                             }
                             if (isLeavingSoonActive && declaredLeavingSlot == 2 && confirmGraceElapsed) {
+                                if (spotP2 == null || statusP2 == "FREE") lockDrivenTripSlot(2, markReleased = true)
+                                else setLastDrivenVehicleSlot(2)
                                 isLeavingSoonActive = false
                                 isBetaAutoLeavingSoon = false
                                 declaredLeavingSlot = 0
@@ -6153,7 +6328,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                                 promptShownForCurrentSession = true
                                 homeExitPromptShownForSession = true
                                 stateChanged = true
-                            } else if (status == "OCCUPIED" && isLeavingSoonActive && declaredLeavingSlot != 2 && confirmGraceElapsed) {
+                            } else if (status == "OCCUPIED" && isLeavingSoonActive && declaredLeavingSlot != 2 && confirmGraceElapsed && !(!isOnFixedWifi() && !isScheduledLeavingSoon && (nowPost - lastLocalConfirmReleaseMs) < 10 * 60_000L)) {
+                                setDeclaredLeavingSlotPersisted(0)
                                 isLeavingSoonActive = false
                                 isBetaAutoLeavingSoon = false
                                 isScheduledLeavingSoon = false
@@ -6204,6 +6380,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                             }
                         } else if ((spot == null || status == "FREE") && prev != null && !recentlyReleased && !recentlyParkedP1 && !busyInCar && !hasPendingS1 && !simProtected &&
                             (src == "remote" || isAutoShareEnabled())) {
+                            if ((isLeavingSoonActive && declaredLeavingSlot == 1) || getPersistedDeclaredLeavingSlot() == 1) {
+                                lockDrivenTripSlot(1, markReleased = true)
+                            }
                             resetSessionFlagsAndClearParking(slotToClear = 1, fromRemoteSync = true)
                             if (!hasActiveParking()) { lastDistanceFromCarMeters = null; stopGeofenceApproachMonitor() }
                             syncNativeGeofenceWithActiveParking()
@@ -6527,7 +6706,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 for (d in delays) {
                     if (d > 0L) {
                         try { Thread.sleep(d) } catch (_: Exception) {}
-                        if (isFinalRelease && hasActiveParking()) {
+                        val relSlotCheck = try { JSONObject(body).optInt("vehicleSlot", 1) } catch (_: Exception) { 1 }.coerceIn(1, 2)
+                        if (isFinalRelease && getParkedLatLonForSlot(relSlotCheck) != null) {
                             clearPendingServerReleaseQueue()
                             break
                         }
