@@ -6787,7 +6787,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         coTravelAttachedAtMs = System.currentTimeMillis(); coTravelStepsSinceCheck = 0
         prefs.edit().putString("co_travel_leader_name", coTravelLeaderName).putString("co_travel_leader_user_id", coTravelLeaderUserId ?: "").putBoolean("prompt_release", false).apply()
         stopDepartureCountdown(clearNotif = true); cancelPromptNotification(); cancelReleasePromptNotification(); cancelPendingUnknownWifiPrompt(dismissNotification = true); clearCabinBoardingWindow()
-        stopNoStepGpsWindow(); stopMovingVerifyGps(); stopGeofenceApproachMonitor(); stopPassiveInCarLocation(); stopParkingCaptureSession(); cancelPostDenyProbeAndSchedule(); stopCoTravelLeaderHeartbeat(); cancelCoTravelWifiDetach()
+        stopNoStepGpsWindow(); stopMovingVerifyGps(); stopGeofenceApproachMonitor(); stopPassiveInCarLocation(); stopParkingCaptureSession(); stopCoTravelLeaderHeartbeat(); cancelCoTravelWifiDetach()
         isWalking = false; recentWindowSteps = 0; boutStepsSinceStationary = 0; resetAnchoredStepsCounter()
         transitionUserState(STATE_CO_MOVING); updateDynamicAccelerometerRegistration(shouldListen = true)
         scheduleCoTravelPlus45SpotCheck(leaderInCarAtMs); startCoTravelDormantPoll()
