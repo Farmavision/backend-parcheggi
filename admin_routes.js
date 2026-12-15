@@ -289,6 +289,12 @@ th{background:#f8fafc;font-weight:700}
           <h3>Modifica Profilo &amp; Stato</h3>
           <label>Email</label><input id="udEmail" type="text">
           <label>Telefono</label><input id="udPhone" type="text">
+          <label>Livello Partecipazione</label>
+          <select id="udLevel" style="width:100%;margin-bottom:8px;padding:7px;border:1px solid #cbd5e1;border-radius:6px">
+            <option value="1">1 - Beginner</option>
+            <option value="2">2 - Tester</option>
+            <option value="3">3 - Pioneer</option>
+          </select>
           <label><input type="checkbox" id="udBeta"> Beta Tester</label>
           <label><input type="checkbox" id="udSusp"> Account Sospeso</label>
           <br><button class="sec" onclick="saveUserProfile()">Salva Utente</button>
@@ -498,11 +504,15 @@ async function loadUsers(){
   if(!r.ok){wrap.innerHTML='Errore caricamento utenti';return;}
   const d=await r.json();
   const list=d.users||[];
+  const lvlNames=d.levelNames||{'1':'Beginner','2':'Tester','3':'Pioneer'};
   if(!list.length){wrap.innerHTML='<p>Nessun utente trovato.</p>';return;}
   let html='<table><thead><tr><th>Utente</th><th>Email / Tel</th><th>Crediti</th><th>Auto</th><th>Stallo Attivo</th><th>Azioni</th></tr></thead><tbody>';
   for(const u of list){
     const uid=esc(u.external_user_id);
-    const flags=(u.is_beta_tester?' <span class="badge b-beta">BETA</span>':'')+(u.is_suspended?' <span class="badge b-susp">SOSPESO</span>':'')+(u.is_orphan_vehicle?' <span class="badge b-leav">ORFANO</span>':'');
+    const ul=[1,2,3].includes(Number(u.user_level))?Number(u.user_level):3;
+    const lvlStyle=ul===3?'background:#dcfce7;color:#166534':(ul===2?'background:#dbeafe;color:#1e40af':'background:#f1f5f9;color:#334155');
+    const lvlBadge=' <span class="badge" style="'+lvlStyle+'">L'+ul+' '+esc(lvlNames[String(ul)]||'')+'</span>';
+    const flags=lvlBadge+(u.is_beta_tester?' <span class="badge b-beta">BETA</span>':'')+(u.is_suspended?' <span class="badge b-susp">SOSPESO</span>':'')+(u.is_orphan_vehicle?' <span class="badge b-leav">ORFANO</span>':'');
     const car=[u.car_brand,u.car_model,u.car_plate_visible?('**'+u.car_plate_visible):''].filter(Boolean).join(' ');
     html+='<tr><td><b>'+uid+'</b>'+flags+'</td>'+
       '<td>'+esc(u.email||'-')+'<div class="mono">'+esc(u.phone_number||'')+'</div></td>'+
@@ -528,6 +538,12 @@ async function loadUserDetail(uid){
   const u=d.user||{};
   document.getElementById('udEmail').value=u.email||'';
   document.getElementById('udPhone').value=u.phone_number||'';
+  const ln=d.levelNames||{'1':'Beginner','2':'Tester','3':'Pioneer'};
+  const selLvl=document.getElementById('udLevel');
+  if(selLvl){
+    selLvl.innerHTML='<option value="1">1 - '+esc(ln['1']||'Beginner')+'</option><option value="2">2 - '+esc(ln['2']||'Tester')+'</option><option value="3">3 - '+esc(ln['3']||'Pioneer')+'</option>';
+    selLvl.value=String([1,2,3].includes(Number(u.user_level))?Number(u.user_level):3);
+  }
   document.getElementById('udBeta').checked=Boolean(u.is_beta_tester);
   document.getElementById('udSusp').checked=Boolean(u.is_suspended);
   document.getElementById('udSummary').innerHTML=
@@ -566,6 +582,7 @@ async function saveUserProfile(){
   const body={
     email:document.getElementById('udEmail').value.trim(),
     phoneNumber:document.getElementById('udPhone').value.trim(),
+    userLevel:Number((document.getElementById('udLevel')||{}).value)||3,
     isBetaTester:document.getElementById('udBeta').checked,
     isSuspended:document.getElementById('udSusp').checked
   };
@@ -1158,6 +1175,101 @@ async function deleteUserPrompt(uid){
 
   document.addEventListener('DOMContentLoaded', function(){ setTimeout(ensureMultiCarAdminCard, 600); });
   setInterval(ensureMultiCarAdminCard, 2500);
+})();
+</script>
+<script id="user-levels-admin-v1">
+(function(){
+  if (window.__userLevelsAdminInjectedV1) return;
+  window.__userLevelsAdminInjectedV1 = true;
+  var LVL_FIELDS = [
+    ['user_level_1_name', 'Nome Livello 1 (solo P1 + auto-fix privato)', 'Beginner'],
+    ['user_level_2_name', 'Nome Livello 2 (P1/P2 + fix/rilascio manuale)', 'Tester'],
+    ['user_level_3_name', 'Nome Livello 3 (P1/P2 + automatismi completi)', 'Pioneer']
+  ];
+  var lvlVals = { user_level_1_name: 'Beginner', user_level_2_name: 'Tester', user_level_3_name: 'Pioneer' };
+  function cleanName(v, def){ var s = String(v == null ? '' : v).trim().slice(0, 28); return s || def; }
+  function applyLvlToDom(){
+    LVL_FIELDS.forEach(function(f){
+      var el = document.getElementById('ul_' + f[0]);
+      if (el && document.activeElement !== el) el.value = lvlVals[f[0]];
+    });
+  }
+  function readLvlFromDom(){
+    var out = {};
+    LVL_FIELDS.forEach(function(f){
+      var el = document.getElementById('ul_' + f[0]);
+      var v = el ? cleanName(el.value, f[2]) : lvlVals[f[0]];
+      lvlVals[f[0]] = v;
+      out[f[0]] = v;
+    });
+    return out;
+  }
+  var origF = window.fetch ? window.fetch.bind(window) : null;
+  if (origF) {
+    window.fetch = function(input, init) {
+      var url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+      var method = ((init && init.method) ? init.method : 'GET').toUpperCase();
+      if (method === 'POST' && (url.indexOf('/api/admin/config') !== -1 || url.indexOf('/api/admin/settings') !== -1) && init && typeof init.body === 'string') {
+        try {
+          var parsed = JSON.parse(init.body);
+          var lv = readLvlFromDom();
+          if (parsed && typeof parsed === 'object') {
+            if (parsed.params && typeof parsed.params === 'object') Object.assign(parsed.params, lv);
+            else Object.assign(parsed, lv);
+            init = Object.assign({}, init, { body: JSON.stringify(parsed) });
+          }
+        } catch (_) {}
+      }
+      return origF(input, init).then(function(res){
+        if (method === 'GET' && (url.indexOf('/api/admin/config') !== -1 || url.indexOf('/api/admin/settings') !== -1)) {
+          res.clone().json().then(function(data){
+            var src = (data && data.params) ? data.params : (data || {});
+            LVL_FIELDS.forEach(function(f){ if (src[f[0]]) lvlVals[f[0]] = cleanName(src[f[0]], f[2]); });
+            ensureUserLevelsCard();
+            applyLvlToDom();
+          }).catch(function(){});
+        }
+        return res;
+      });
+    };
+  }
+  function ensureUserLevelsCard(){
+    if (document.getElementById('parknow-userlevels-admin-card')) return;
+    var anchor = document.getElementById('parknow-multicar-admin-card') || document.getElementById('gps-departure-params-panel') || document.querySelector('button[onclick*="saveAll"]');
+    if (!anchor || !anchor.parentElement) return;
+    var card = document.createElement('div');
+    card.id = 'parknow-userlevels-admin-card';
+    card.style.cssText = 'background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:18px;margin:16px 0;box-shadow:0 2px 8px rgba(15,23,42,0.05);font-family:system-ui,-apple-system,sans-serif;';
+    var html = '<h3 style="margin:0 0 6px 0;font-size:17px;color:#0f172a;">Livelli di Partecipazione Utente (Nomi Parametrici)</h3>' +
+      '<p style="margin:0 0 14px 0;font-size:13px;color:#64748b;">Personalizza i nomi mostrati nell\'app e nel backoffice per i 3 livelli additivi di partecipazione.</p>' +
+      '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;">';
+    LVL_FIELDS.forEach(function(f){
+      html += '<div><label style="display:block;font-size:12px;font-weight:600;color:#334155;margin-bottom:4px;">' + f[1] + '</label>' +
+        '<input type="text" maxlength="28" id="ul_' + f[0] + '" value="' + lvlVals[f[0]] + '" style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;" /></div>';
+    });
+    html += '</div><div style="margin-top:12px;display:flex;align-items:center;gap:12px;">' +
+      '<button type="button" id="ul_save_btn" style="background:#0f766e;color:#fff;border:none;border-radius:8px;padding:8px 16px;font-weight:600;cursor:pointer;">Salva Nomi Livelli</button>' +
+      '<span id="ul_save_status" style="font-size:13px;color:#15803d;"></span></div>';
+    card.innerHTML = html;
+    anchor.parentElement.insertBefore(card, anchor);
+    fetch('/api/admin/settings').then(function(r){ return r.json(); }).then(function(d){
+      LVL_FIELDS.forEach(function(f){ if (d && d[f[0]]) lvlVals[f[0]] = cleanName(d[f[0]], f[2]); });
+      applyLvlToDom();
+    }).catch(function(){});
+    var btn = document.getElementById('ul_save_btn');
+    if (btn) {
+      btn.addEventListener('click', function(){
+        var payload = readLvlFromDom();
+        var st = document.getElementById('ul_save_status');
+        if (st) { st.style.color = '#475569'; st.textContent = 'Salvataggio...'; }
+        fetch('/api/admin/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+          .then(function(r){ if (!r.ok) throw new Error('HTTP ' + r.status); if (st) { st.style.color = '#15803d'; st.textContent = 'Salvato!'; setTimeout(function(){ st.textContent = ''; }, 3000); } })
+          .catch(function(){ if (st) { st.style.color = '#b91c1c'; st.textContent = 'Errore salvataggio'; } });
+      });
+    }
+  }
+  document.addEventListener('DOMContentLoaded', function(){ setTimeout(ensureUserLevelsCard, 700); });
+  setInterval(ensureUserLevelsCard, 2500);
 })();
 </script>
 </body></html>`);

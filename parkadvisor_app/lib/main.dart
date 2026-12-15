@@ -177,6 +177,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         final data = json.decode(res.body);
         final remoteBal = (data['credits_balance'] as num?)?.toInt();
         final remoteRad = (data['search_radius_m'] as num?)?.toInt();
+        final remoteLvl = (data['user_level'] as num?)?.toInt();
+        final remoteLvlNames = data['user_level_names'] as Map?;
         if (remoteBal != null) {
           await prefs.setInt('credits_balance', remoteBal);
           setState(() => _creditsBalance = remoteBal);
@@ -184,6 +186,24 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         if (remoteRad != null) {
           await prefs.setInt('search_radius_m', remoteRad);
           setState(() => _searchRadiusM = remoteRad);
+        }
+        if (remoteLvl != null && remoteLvl >= 1 && remoteLvl <= 3) {
+          await prefs.setInt('user_level', remoteLvl);
+          await prefs.setBool('auto_share_enabled', remoteLvl == 3);
+        }
+        if (remoteLvlNames != null) {
+          for (final k in const ['1', '2', '3']) {
+            final val = (remoteLvlNames[k] ?? '').toString().trim();
+            if (val.isNotEmpty) await prefs.setString('user_level_${k}_name', val);
+          }
+        }
+        if (remoteLvl != null && remoteLvl >= 1 && remoteLvl <= 3) {
+          try {
+            await const MethodChannel('parknow/bg_service').invokeMethod('syncConfigToNative', {
+              'userLevel': remoteLvl,
+              'autoShareEnabled': remoteLvl == 3,
+            });
+          } catch (_) {}
         }
       }
     } catch (_) {}

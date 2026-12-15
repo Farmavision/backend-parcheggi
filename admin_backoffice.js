@@ -165,6 +165,7 @@ module.exports = function registerAdminBackoffice(app, { useSupabase, supabase, 
           is_beta_tester: Boolean(u.is_beta_tester),
           is_suspended: Boolean(u.is_suspended),
           is_orphan_vehicle: false,
+          user_level: [1, 2, 3].includes(Number(u.user_level)) ? Number(u.user_level) : 3,
           auto_share_enabled: Boolean(u.auto_share_enabled),
           car_brand: u.car_brand || pv?.brand || '',
           car_model: u.car_model || pv?.model || '',
@@ -188,6 +189,7 @@ module.exports = function registerAdminBackoffice(app, { useSupabase, supabase, 
             is_beta_tester: false,
             is_suspended: false,
             is_orphan_vehicle: true,
+            user_level: 1,
             auto_share_enabled: false,
             car_brand: pv.brand || '',
             car_model: pv.model || '',
@@ -211,7 +213,9 @@ module.exports = function registerAdminBackoffice(app, { useSupabase, supabase, 
         );
       }
 
-      return res.json({ users: result });
+      const _lvlCfg = typeof getSystemSettings === 'function' ? await getSystemSettings() : {};
+      const levelNames = { '1': _lvlCfg.user_level_1_name || 'Beginner', '2': _lvlCfg.user_level_2_name || 'Tester', '3': _lvlCfg.user_level_3_name || 'Pioneer' };
+      return res.json({ users: result, levelNames });
     } catch (err) {
       return res.status(500).json({ error: 'Errore caricamento utenti', details: err.message });
     }
@@ -316,8 +320,12 @@ module.exports = function registerAdminBackoffice(app, { useSupabase, supabase, 
         auditLogs.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
       }
 
+      const _lvlCfg = typeof getSystemSettings === 'function' ? await getSystemSettings() : {};
+      const levelNames = { '1': _lvlCfg.user_level_1_name || 'Beginner', '2': _lvlCfg.user_level_2_name || 'Tester', '3': _lvlCfg.user_level_3_name || 'Pioneer' };
+      const cleanUserLevel = [1, 2, 3].includes(Number(user.user_level)) ? Number(user.user_level) : 3;
       return res.json({
-        user: { ...user, email: user.email || '', is_suspended: Boolean(user.is_suspended) },
+        user: { ...user, email: user.email || '', user_level: cleanUserLevel, is_suspended: Boolean(user.is_suspended) },
+        levelNames,
         activeSpot: activeSpot || null,
         ledger,
         auditLogs,
@@ -334,7 +342,7 @@ module.exports = function registerAdminBackoffice(app, { useSupabase, supabase, 
       if (!externalUserId) return res.status(400).json({ error: 'userId mancante' });
       if (!useSupabase) return res.json({ success: true });
 
-      const { email, phoneNumber, isBetaTester, isSuspended } = req.body || {};
+      const { email, phoneNumber, isBetaTester, isSuspended, userLevel } = req.body || {};
       const nowIso = new Date().toISOString();
 
       const fullPayload = { updated_at: nowIso };
@@ -342,6 +350,10 @@ module.exports = function registerAdminBackoffice(app, { useSupabase, supabase, 
       if (phoneNumber !== undefined) fullPayload.phone_number = String(phoneNumber).trim() || null;
       if (isBetaTester !== undefined) fullPayload.is_beta_tester = Boolean(isBetaTester);
       if (isSuspended !== undefined) fullPayload.is_suspended = Boolean(isSuspended);
+      if (userLevel !== undefined && [1, 2, 3].includes(Number(userLevel))) {
+        fullPayload.user_level = Number(userLevel);
+        fullPayload.auto_share_enabled = (Number(userLevel) === 3);
+      }
 
       let schemaWarning = null;
       let { data, error } = await supabase
@@ -369,7 +381,7 @@ module.exports = function registerAdminBackoffice(app, { useSupabase, supabase, 
       if (typeof logAuditEvent === 'function') {
         await logAuditEvent(externalUserId, 'ADMIN_USER_UPDATE', {
           triggerSource: 'ADMIN_BACKOFFICE',
-          meta: { email: fullPayload.email, is_beta_tester: fullPayload.is_beta_tester, is_suspended: fullPayload.is_suspended },
+          meta: { email: fullPayload.email, is_beta_tester: fullPayload.is_beta_tester, is_suspended: fullPayload.is_suspended, user_level: fullPayload.user_level },
         });
       }
 

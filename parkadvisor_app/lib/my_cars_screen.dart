@@ -29,6 +29,10 @@ class _MyCarsScreenState extends State<MyCarsScreen> {
   String? _errorMsg;
 
   int _creditsBalance = 50;
+  int _userLevel = 3;
+  String _lvl1Name = 'Beginner';
+  String _lvl2Name = 'Tester';
+  String _lvl3Name = 'Pioneer';
   int _feeP1 = 0;
   int _feeP2 = 10;
   int _wrongCarPenalty = 10;
@@ -160,6 +164,10 @@ class _MyCarsScreenState extends State<MyCarsScreen> {
     try {
       final prefs = await SharedPreferences.getInstance();
       _creditsBalance = prefs.getInt('credits_balance') ?? _creditsBalance;
+      _userLevel = (prefs.getInt('user_level') ?? 3).clamp(1, 3);
+      _lvl1Name = prefs.getString('user_level_1_name') ?? 'Beginner';
+      _lvl2Name = prefs.getString('user_level_2_name') ?? 'Tester';
+      _lvl3Name = prefs.getString('user_level_3_name') ?? 'Pioneer';
       if (_p1PlateCtrl.text.trim().isEmpty) {
         _p1PlateCtrl.text = (prefs.getString('car_plate') ?? '').trim().toUpperCase();
       }
@@ -602,6 +610,36 @@ class _MyCarsScreenState extends State<MyCarsScreen> {
   }
 
   Widget _buildSecondaryCarCard() {
+    if (_userLevel == 1) {
+      return Card(
+        elevation: 1,
+        color: Colors.grey.shade100,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              CircleAvatar(backgroundColor: Colors.indigo.shade50, child: Icon(Icons.lock_outline, color: Colors.indigo.shade800)),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Auto Aggiuntiva (P2) • Dal livello $_lvl2Name', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+                    const SizedBox(height: 4),
+                    Text(
+                      'Il livello $_lvl1Name gestisce l\'auto principale (P1) con salvataggio automatico privato del parcheggio. Passa a $_lvl2Name o $_lvl3Name dal Profilo per aggiungere una 2ª targa condivisa.',
+                      style: TextStyle(fontSize: 12.5, color: Colors.grey.shade700),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
     if (_secondaryCar != null) {
       final status = (_secondaryCar!['status'] ?? 'PENDING').toString();
       final ownerName = (_secondaryCar!['ownerDisplayName'] ?? '').toString();

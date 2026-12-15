@@ -1471,7 +1471,25 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
       body: _loadingRemote
           ? const Center(child: CircularProgressIndicator())
           : (fallbackCenter == null && !showPrivacyBanner)
-              ? const Center(child: Text('Nessun parcheggio attivo', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)))
+              ? Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Text('Nessun parcheggio attivo', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+                          if (widget.sensorEngine.userLevel == 2) ...[
+                            const SizedBox(height: 14),
+                            ElevatedButton.icon(
+                              onPressed: () async {
+                                await widget.sensorEngine.simulateParkHere(slot: _selectedSlot);
+                                await _fetchMultiSpots(showSpinner: false);
+                              },
+                              icon: const Icon(Icons.add_location_alt),
+                              label: const Text('Fissa parcheggio qui'),
+                            ),
+                          ],
+                        ],
+                      ),
+                    )
               : Stack(
                   children: [
                     if (fallbackCenter != null)

@@ -69,7 +69,10 @@ const DEFAULT_SCHED_TEXTS = {
   sched_pre_notify_btn_postpone: "Posticipa +{postpone_min}m",
   sched_pre_notify_btn_cancel: "Annulla",
   sched_pin_unconfirmed_msg: "Aggiornamento: rilascio parcheggio non confermato",
-  sched_pin_soon_msg: "Il parcheggio sarà liberato a breve"
+  sched_pin_soon_msg: "Il parcheggio sarà liberato a breve",
+  user_level_1_name: "Beginner",
+  user_level_2_name: "Tester",
+  user_level_3_name: "Pioneer"
 };
 const activeScheduledReleases = new Map();
 const rewardedScheduledOccurrences = new Set();
@@ -90,7 +93,7 @@ function sanitizeNotificationTemplates(raw) {
   }
   const rawSched = (raw && typeof raw._sched_texts === 'object' && raw._sched_texts) ? raw._sched_texts : {};
   const cleanSched = { ...DEFAULT_SCHED_TEXTS };
-  const maxLens = { sched_pre_notify_timeout_mode: 24, label_sched_main: 36, label_sched_find_car: 42, label_sched_today: 48, label_sched_recurring: 48, sched_pre_notify_title: 40, sched_pre_notify_body: 180, sched_pre_notify_btn_confirm: 16, sched_pre_notify_btn_postpone: 32, sched_pre_notify_btn_cancel: 16, sched_pin_unconfirmed_msg: 140, sched_pin_soon_msg: 140 };
+  const maxLens = { sched_pre_notify_timeout_mode: 24, label_sched_main: 36, label_sched_find_car: 42, label_sched_today: 48, label_sched_recurring: 48, sched_pre_notify_title: 40, sched_pre_notify_body: 180, sched_pre_notify_btn_confirm: 16, sched_pre_notify_btn_postpone: 32, sched_pre_notify_btn_cancel: 16, sched_pin_unconfirmed_msg: 140, sched_pin_soon_msg: 140, user_level_1_name: 28, user_level_2_name: 28, user_level_3_name: 28 };
   for (const [k, maxL] of Object.entries(maxLens)) {
     if (typeof rawSched[k] === 'string' && rawSched[k].trim()) cleanSched[k] = rawSched[k].trim().slice(0, maxL);
   }
@@ -281,7 +284,7 @@ async function ensureAndAdjustUserCredits(externalUserId, deltaAmount, transacti
   let { data: user } = await supabase.from('users').select('*').eq('external_user_id', externalUserId).maybeSingle();
   if (!user) {
     const { data: created } = await supabase.from('users')
-      .insert({ external_user_id: externalUserId, credits_balance: 50, auto_share_enabled: true, search_radius_m: 500, is_beta_tester: false })
+      .insert({ external_user_id: externalUserId, credits_balance: 50, auto_share_enabled: false, user_level: 1, search_radius_m: 500, is_beta_tester: false })
       .select().single();
     user = created;
   }
@@ -485,6 +488,7 @@ app.get('/api/parking/nearby', async (req, res) => {
     };
     const nowMs = Date.now();
     const activeRows = rows.filter(r => {
+      if (r.user_id && level1OwnerSet.has(r.user_id)) return false;
       if (r.status !== 'FREE' || !r.updated_at) return true;
       return Math.max(0, nowMs - parseUtcMs(r.updated_at)) < totalFreeWindowMs;
     });
@@ -498,14 +502,16 @@ app.get('/api/parking/nearby', async (req, res) => {
     }
     const cleanRows = _staleWinIds.length > 0 ? activeRows.filter(r => !_staleWinIds.includes(r.id)) : activeRows;
     const betaOwnerSet = new Set();
+    const level1OwnerSet = new Set();
     if (useSupabase && cleanRows.length > 0) {
       try {
         const ownerIds = [...new Set(cleanRows.map(r => r.user_id).filter(Boolean))];
         if (ownerIds.length > 0) {
-          const { data: uRows } = await supabase.from('users').select('external_user_id, is_beta_tester').in('external_user_id', ownerIds);
+          const { data: uRows } = await supabase.from('users').select('external_user_id, is_beta_tester, user_level').in('external_user_id', ownerIds);
           if (Array.isArray(uRows)) {
             for (const u of uRows) {
               if (u && u.is_beta_tester && u.external_user_id) betaOwnerSet.add(u.external_user_id);
+              if (u && u.external_user_id && Number(u.user_level) === 1) level1OwnerSet.add(u.external_user_id);
             }
           }
         }
@@ -538,6 +544,12 @@ app.post('/api/parking/park', async (req, res) => {
   try {
     const { userId, latitude, longitude, detectionMethod = 'SENSOR_FUSION', accuracyM = null, telemetry = null, vehicleId = null, vehicleSlot = 1 } = req.body;
     if (!userId || latitude == null || longitude == null) return res.status(400).json({ error: 'Parametri mancanti' });
+    if (useSupabase) {
+      const { data: uLvlRow } = await supabase.from('users').select('user_level').eq('external_user_id', userId).maybeSingle();
+      if (uLvlRow && Number(uLvlRow.user_level) === 1) {
+        return res.status(200).json({ success: true, privateLocalOnly: true, vehicleSlot: 1, status: 'PRIVATE_LOCAL' });
+      }
+    }
     const resolved = await vehiclesManager.resolveVehicleForAction(userId, { vehicleId, vehicleSlot });
     if (!resolved.allowed) return res.status(403).json({ error: resolved.error || 'Veicolo non autorizzato' });
     const effVehId = resolved.vehicleId || null;
@@ -787,6 +799,13 @@ app.post('/api/parking/cancel-release', async (req, res) => {
 app.post('/api/parking/leaving', async (req, res) => {
   try {
     const { userId, vehicleId = null, vehicleSlot = null, spotId: reqSpotId = null } = req.body;
+    if (useSupabase && userId) {
+      const { data: uLvlRow } = await supabase.from('users').select('user_level').eq('external_user_id', userId).maybeSingle();
+      if (uLvlRow && Number(uLvlRow.user_level) === 1) {
+        const sLvl = await getSystemSettings();
+        return res.status(403).json({ error: `La segnalazione di rilascio è disponibile dal livello ${sLvl.user_level_2_name || 'Tester'} in poi.` });
+      }
+    }
     const cleanEta = Math.max(1, Math.round(Number(req.body?.availableInMinutes) || 2));
     let deadlineExtended = false;
     let effectiveDeadline = null;
@@ -1064,14 +1083,21 @@ app.get('/api/user/profile', async (req, res) => {
     await processExpiredReleaseVerifications();
     const { userId } = req.query;
     if (!userId) return res.status(400).json({ error: 'userId richiesto' });
-    if (!useSupabase) return res.json({ external_user_id: userId, credits_balance: 50, auto_share_enabled: true, search_radius_m: 500, is_beta_tester: false });
+    const _lvlCfg = await getSystemSettings();
+    const user_level_names = {
+      '1': _lvlCfg.user_level_1_name || 'Beginner',
+      '2': _lvlCfg.user_level_2_name || 'Tester',
+      '3': _lvlCfg.user_level_3_name || 'Pioneer',
+    };
+    if (!useSupabase) return res.json({ external_user_id: userId, credits_balance: 50, auto_share_enabled: false, user_level: 1, user_level_names, search_radius_m: 500, is_beta_tester: false });
     let { data: user } = await supabase.from('users').select('*').eq('external_user_id', userId).maybeSingle();
     if (!user) {
       const { data: created } = await supabase.from('users')
-        .insert({ external_user_id: userId, credits_balance: 50, auto_share_enabled: true, search_radius_m: 500, is_beta_tester: false }).select().single();
+        .insert({ external_user_id: userId, credits_balance: 50, auto_share_enabled: false, user_level: 1, search_radius_m: 500, is_beta_tester: false }).select().single();
       user = created;
     }
-    res.json(user);
+    const cleanUserLevel = [1, 2, 3].includes(Number(user?.user_level)) ? Number(user.user_level) : 3;
+    res.json({ ...(user || {}), user_level: cleanUserLevel, user_level_names });
   } catch (err) {
     res.status(500).json({ error: 'Errore profilo' });
   }
@@ -1079,7 +1105,9 @@ app.get('/api/user/profile', async (req, res) => {
 
 app.post('/api/user/profile', async (req, res) => {
   try {
-    const { userId, email, phoneNumber, carBrand, carModel, carColor, carPlate, autoShareEnabled = true, isBetaTester = false, searchRadiusM = 500, homeWifiSsid, carBluetoothMac } = req.body;
+    const { userId, email, phoneNumber, carBrand, carModel, carColor, carPlate, autoShareEnabled = true, isBetaTester = false, userLevel, searchRadiusM = 500, homeWifiSsid, carBluetoothMac } = req.body;
+    const parsedUserLevel = (userLevel !== undefined && [1, 2, 3].includes(Number(userLevel))) ? Number(userLevel) : null;
+    const effectiveAutoShare = parsedUserLevel !== null ? (parsedUserLevel === 3) : Boolean(autoShareEnabled);
     if (!userId) return res.status(400).json({ error: 'userId richiesto' });
     const cleanPlate = (carPlate || '').trim().toUpperCase();
     const visiblePart = cleanPlate.length >= 2 ? cleanPlate.slice(-2) : cleanPlate;
@@ -1092,7 +1120,8 @@ app.post('/api/user/profile', async (req, res) => {
       phone_number: phoneNumber && phoneNumber.trim() !== '' ? phoneNumber.trim() : null,
       car_brand: carBrand || null, car_model: carModel || null, car_color: carColor || null,
       car_plate_encrypted: encryptedPart, car_plate_visible: visiblePart || null,
-      auto_share_enabled: Boolean(autoShareEnabled),
+      auto_share_enabled: effectiveAutoShare,
+      ...(parsedUserLevel !== null ? { user_level: parsedUserLevel } : {}),
       is_beta_tester: Boolean(isBetaTester),
       search_radius_m: [100, 300, 500, 1000].includes(Number(searchRadiusM)) ? Number(searchRadiusM) : 500,
       home_wifi_ssid: homeWifiSsid || null, car_bluetooth_mac: carBluetoothMac || null,

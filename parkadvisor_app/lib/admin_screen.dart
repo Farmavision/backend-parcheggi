@@ -91,6 +91,9 @@ class _AdminScreenState extends State<AdminScreen> {
   final _schedBtnCancelCtrl = TextEditingController(text: 'Annulla');
   final TextEditingController _schedPinUnconfirmedMsgCtrl = TextEditingController(text: 'Aggiornamento: rilascio parcheggio non confermato');
   final TextEditingController _schedPinSoonMsgCtrl = TextEditingController(text: 'Il parcheggio sarà liberato a breve');
+  final TextEditingController _lvl1NameCtrl = TextEditingController(text: 'Beginner');
+  final TextEditingController _lvl2NameCtrl = TextEditingController(text: 'Tester');
+  final TextEditingController _lvl3NameCtrl = TextEditingController(text: 'Pioneer');
   String _schedTimeoutMode = 'EXIT_ONLY_FALLBACK';
 
   void _showSnack(String msg, {bool isError = false}) {
@@ -206,6 +209,9 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
           if (data['sched_pre_notify_btn_cancel'] != null) _schedBtnCancelCtrl.text = data['sched_pre_notify_btn_cancel'].toString();
           if (data['sched_pin_unconfirmed_msg'] != null) _schedPinUnconfirmedMsgCtrl.text = data['sched_pin_unconfirmed_msg'].toString();
           if (data['sched_pin_soon_msg'] != null) _schedPinSoonMsgCtrl.text = data['sched_pin_soon_msg'].toString();
+          if (data['user_level_1_name'] != null && data['user_level_1_name'].toString().trim().isNotEmpty) { _lvl1NameCtrl.text = data['user_level_1_name'].toString().trim(); spLoad.setString('user_level_1_name', _lvl1NameCtrl.text); }
+          if (data['user_level_2_name'] != null && data['user_level_2_name'].toString().trim().isNotEmpty) { _lvl2NameCtrl.text = data['user_level_2_name'].toString().trim(); spLoad.setString('user_level_2_name', _lvl2NameCtrl.text); }
+          if (data['user_level_3_name'] != null && data['user_level_3_name'].toString().trim().isNotEmpty) { _lvl3NameCtrl.text = data['user_level_3_name'].toString().trim(); spLoad.setString('user_level_3_name', _lvl3NameCtrl.text); }
           final rawTm = data['sched_pre_notify_timeout_mode']?.toString() ?? 'EXIT_ONLY_FALLBACK';
           if (['EXIT_ONLY_FALLBACK', 'PROCEED_WINDOW', 'SKIP_TODAY'].contains(rawTm) && mounted) {
             setState(() => _schedTimeoutMode = rawTm);
@@ -350,6 +356,9 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
       'sched_pre_notify_btn_cancel': _schedBtnCancelCtrl.text.trim(),
       'sched_pin_unconfirmed_msg': _schedPinUnconfirmedMsgCtrl.text.trim(),
       'sched_pin_soon_msg': _schedPinSoonMsgCtrl.text.trim(),
+      'user_level_1_name': _lvl1NameCtrl.text.trim().isEmpty ? 'Beginner' : _lvl1NameCtrl.text.trim(),
+      'user_level_2_name': _lvl2NameCtrl.text.trim().isEmpty ? 'Tester' : _lvl2NameCtrl.text.trim(),
+      'user_level_3_name': _lvl3NameCtrl.text.trim().isEmpty ? 'Pioneer' : _lvl3NameCtrl.text.trim(),
       'notifications': {
         'home_exit_release': {'title': _nHomeExitTitleCtrl.text.trim(), 'body': _nHomeExitBodyCtrl.text.trim()},
         'geofence_release': {'title': _nGeofenceTitleCtrl.text.trim(), 'body': _nGeofenceBodyCtrl.text.trim()},
@@ -417,6 +426,9 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
     _monthlyPrimaryCarCtrl.dispose();
     _monthlySecondaryCarCtrl.dispose();
     _pErrataAutoCtrl.dispose();
+    _lvl1NameCtrl.dispose();
+    _lvl2NameCtrl.dispose();
+    _lvl3NameCtrl.dispose();
     _tGpsSenzaPassoCtrl.dispose();
     _nPassiCtrl.dispose();
     _t0PassiSecCtrl.dispose();
@@ -555,6 +567,18 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
                         ),
                       ),
                     ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                const Text('Livelli di Partecipazione Utente (Nomi Parametrici)', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(child: TextField(controller: _lvl1NameCtrl, decoration: const InputDecoration(labelText: 'Livello 1 (P1 privato)', border: OutlineInputBorder(), isDense: true))),
+                    const SizedBox(width: 8),
+                    Expanded(child: TextField(controller: _lvl2NameCtrl, decoration: const InputDecoration(labelText: 'Livello 2 (Manuale)', border: OutlineInputBorder(), isDense: true))),
+                    const SizedBox(width: 8),
+                    Expanded(child: TextField(controller: _lvl3NameCtrl, decoration: const InputDecoration(labelText: 'Livello 3 (Auto)', border: OutlineInputBorder(), isDense: true))),
                   ],
                 ),
                 const SizedBox(height: 14),

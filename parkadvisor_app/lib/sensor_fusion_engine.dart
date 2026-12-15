@@ -59,6 +59,7 @@ class SensorFusionEngine extends ChangeNotifier {
   double? distanceFromCarMeters;
 
   bool autoShareEnabled = true;
+  int userLevel = 3;
   String? targetCarBluetoothMac;
   String? targetCarBluetoothName;
   String? secondaryCarBluetoothMac;
@@ -218,7 +219,7 @@ class SensorFusionEngine extends ChangeNotifier {
           p.setDouble('parked_lat', p1Lat);
           p.setDouble('parked_lon', p1Lon);
         });
-      } else if (hasSpotP1Key && autoShareEnabled) {
+      } else if (hasSpotP1Key && (autoShareEnabled || userLevel == 2)) {
         parkedLat = null;
         parkedLon = null;
         SharedPreferences.getInstance().then((p) {
@@ -804,6 +805,7 @@ class SensorFusionEngine extends ChangeNotifier {
         'uiDetectedWifiSsid': currentConnectedWifiSsid ?? '',
         'carBtMac': targetCarBluetoothMac ?? '',
         'autoShareEnabled': autoShareEnabled,
+        'userLevel': userLevel,
         'ignoredWifis': _ignoredWifis,
         if (vehicleSlot != null) 'vehicleSlot': effSlot,
         // [CARBON_AUDIT_FIX_V3] Allinea slot P1/P2 tra Dart, Kotlin e Backend
@@ -861,7 +863,8 @@ class SensorFusionEngine extends ChangeNotifier {
       p2HiddenByPrivacy = prefs.getBool('p2_hidden_by_privacy') ?? false;
       primaryCarLabel = prefs.getString('car_p1_label') ?? 'Auto 1 (P1)';
       secondaryCarLabel = prefs.getString('car_p2_label') ?? 'Auto 2 (P2)';
-      autoShareEnabled = prefs.getBool('auto_share_enabled') ?? true;
+      userLevel = (prefs.getInt('user_level') ?? 3).clamp(1, 3);
+      autoShareEnabled = prefs.getBool('auto_share_enabled') ?? (userLevel == 3);
       final p1Macs = [prefs.getString('car_bt_mac'), prefs.getString('car_bt_mac_p1')].whereType<String>().map((s) => s.trim()).where((s) => s.isNotEmpty).join(',');
       targetCarBluetoothMac = p1Macs.isEmpty ? null : p1Macs;
       final p2Macs = (prefs.getString('car_bt_mac_p2') ?? '').trim();
@@ -919,7 +922,8 @@ class SensorFusionEngine extends ChangeNotifier {
   Future<void> reloadUserPreferences() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.reload();
-    autoShareEnabled = prefs.getBool('auto_share_enabled') ?? true;
+    userLevel = (prefs.getInt('user_level') ?? 3).clamp(1, 3);
+    autoShareEnabled = prefs.getBool('auto_share_enabled') ?? (userLevel == 3);
     _autoShareSkippedNotified = false;
     final mergedP1Bt = [prefs.getString('car_bt_mac'), prefs.getString('car_bt_mac_p1')].whereType<String>().map((s) => s.trim().toUpperCase()).where((s) => s.isNotEmpty).join(',');
     targetCarBluetoothMac = mergedP1Bt.isEmpty ? null : mergedP1Bt;
@@ -1350,7 +1354,9 @@ class SensorFusionEngine extends ChangeNotifier {
       simLon: targetLon,
     );
     notifyListeners();
-    await onCarParked(targetLat, targetLon, method, vehicleSlot: effSlot);
+    if (userLevel != 1 || method == 'SIMULATION') {
+      await onCarParked(targetLat, targetLon, method, vehicleSlot: effSlot);
+    }
     notifyListeners();
   }
 

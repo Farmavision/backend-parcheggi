@@ -413,7 +413,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 val remoteNewerP1 = remoteUpdP1 > 0L && (localEpochP1 == 0L || remoteUpdP1 > (localEpochP1 + 5_000L))
                 val simProtP1 = (srcP1 == "sim") && !remoteNewerP1 && (nowFast - lastLocalParkP1Ms) < 15 * 60_000L
                 val busyInCarFast = (userActivityState == STATE_IN_CAR) || parkingCaptureGpsActive || activeCaptureChannel.isNotEmpty()
-                val allowFastP1 = !hasPendingS1 && !recentlyRelP1 && !recentlyParkP1 && !busyInCarFast && !simProtP1 &&
+                val curUserLvl = prefs.getInt("user_level", 3).coerceIn(1, 3)
+                val allowFastP1 = curUserLvl != 1 && !hasPendingS1 && !recentlyRelP1 && !recentlyParkP1 && !busyInCarFast && !simProtP1 &&
                     ((prevP1 == null) || (srcP1 == "remote") || remoteNewerP1 || isAutoShareEnabled())
                 if (allowFastP1 && spotP1 != null && (st1 == "OCCUPIED" || st1 == "LEAVING_SOON") && !lat1.isNaN() && !lon1.isNaN()) {
                     val ch1Fast = prevP1 == null || abs(prevP1.first - lat1) > 0.000025 || abs(prevP1.second - lon1) > 0.000025
@@ -1119,6 +1120,11 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             }
         }
         (args["autoShareEnabled"] as? Boolean)?.let { ed.putBoolean("auto_share_enabled", it) }
+        (args["userLevel"] as? Number)?.toInt()?.let {
+            val cleanLvl = it.coerceIn(1, 3)
+            ed.putInt("user_level", cleanLvl)
+            ed.putBoolean("auto_share_enabled", cleanLvl == 3)
+        }
         val triggerBleConnect = args["triggerCarBtConnected"] == true
         val triggerBleDisconnect = args["triggerCarBtDisconnected"] == true
         if (triggerBleConnect) {
@@ -5219,7 +5225,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
         persistAndBroadcastState(forceNotification = true)
 
-        if (isAutoShareEnabled()) {
+        val parkUserLvl = prefs.getInt("user_level", 3).coerceIn(1, 3)
+        if (parkUserLvl != 1 && (isAutoShareEnabled() || parkUserLvl == 2)) {
             postAutoParkedSpotToServer(lat, lon, accuracyM, detectionMethod, telemetry, vehicleSlot = parkSlot)
         }
     }
@@ -5962,6 +5969,11 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             inCarDepartureConfirmedForSession = true
             startPassiveInCarLocation()
         }
+        val finalUserLvl = prefs.getInt("user_level", 3).coerceIn(1, 3)
+        if (finalUserLvl < 3) {
+            persistAndBroadcastState(forceNotification = false)
+            return
+        }
         persistAndBroadcastState(forceNotification = true)
     }
 
@@ -6641,7 +6653,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                         val busyInCar = (userActivityState == STATE_IN_CAR) || parkingCaptureGpsActive || activeCaptureChannel.isNotEmpty()
                         val remoteIsNewer = remoteUpdatedMsP1 > 0L && (localEpochP1 == 0L || remoteUpdatedMsP1 > (localEpochP1 + 5_000L))
                         val simProtected = (src == "sim") && !remoteIsNewer && (nowPost - lastLocalParkP1Ms) < 15 * 60_000L
-                        val allowRemoteOverwrite = !recentlyReleased && !recentlyParkedP1 && !busyInCar && !hasPendingS1 && !simProtected &&
+                        val syncUserLvl = prefs.getInt("user_level", 3).coerceIn(1, 3)
+                        val allowRemoteOverwrite = syncUserLvl != 1 && !recentlyReleased && !recentlyParkedP1 && !busyInCar && !hasPendingS1 && !simProtected &&
                             ((prev == null) || (src == "remote") || remoteIsNewer || isAutoShareEnabled())
 
                         val relUidP1 = spot?.optString("releasing_user_id", "")?.trim() ?: ""
@@ -6841,9 +6854,19 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             if (conn.responseCode in 200..299) {
                 val txt = conn.inputStream.bufferedReader().use { it.readText() }
                 val json = JSONObject(txt)
+                val edProf = prefs.edit()
+                var profChanged = false
                 if (json.has("is_beta_tester")) {
-                    prefs.edit().putBoolean("is_beta_tester", json.optBoolean("is_beta_tester", false)).apply()
+                    edProf.putBoolean("is_beta_tester", json.optBoolean("is_beta_tester", false))
+                    profChanged = true
                 }
+                if (json.has("user_level")) {
+                    val rLvl = json.optInt("user_level", 3).coerceIn(1, 3)
+                    edProf.putInt("user_level", rLvl)
+                    edProf.putBoolean("auto_share_enabled", rLvl == 3)
+                    profChanged = true
+                }
+                if (profChanged) edProf.apply()
             }
             conn.disconnect()
         } catch (_: Exception) {}
@@ -7351,6 +7374,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         persistAndBroadcastState(forceNotification = true)
     }
     private fun showReleasePromptNotification(isHomeExit: Boolean = false, bypassCoTravelPrecheck: Boolean = false) {
+        if (prefs.getInt("user_level", 3).coerceIn(1, 3) < 3) return
         if (userActivityState == STATE_CO_MOVING || userActivityState == STATE_IN_CAR || (isCarBtConnected && !btDeniedUntilDisconnect) || (isDeviceCharging && !chargingIgnoredUntilUnplug)) return
         if (!bypassCoTravelPrecheck && shouldRunCoTravelChecks()) { runCoTravelPrecheckAsync(if (isHomeExit) "HOME_EXIT_PROMPT" else "GEOFENCE_PROMPT") { suppress, leaderName, leaderUid, leaderInCarAtMs -> if (suppress) enterCoMovingState(leaderName, leaderUid, leaderInCarAtMs) else showReleasePromptNotification(isHomeExit, bypassCoTravelPrecheck = true) }; return }
         prefs.edit().putBoolean("prompt_release", true).apply(); cancelPromptNotification(); persistAndBroadcastState(forceNotification = true)

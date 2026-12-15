@@ -21,9 +21,31 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
   bool _autoShare = true;
   bool _isBetaTester = false;
+  int _userLevel = 3;
+  String _lvl1Name = 'Beginner';
+  String _lvl2Name = 'Tester';
+  String _lvl3Name = 'Pioneer';
   int _searchRadius = 500;
   int _creditsBalance = 50;
   bool _isSaving = false;
+
+  Future<void> _onUserLevelSelected(int nextLevel) async {
+    final clean = nextLevel.clamp(1, 3);
+    setState(() {
+      _userLevel = clean;
+      _autoShare = (clean == 3);
+    });
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt('user_level', clean);
+    await prefs.setBool('auto_share_enabled', clean == 3);
+    try {
+      await _bgServiceChannel.invokeMethod('syncConfigToNative', {
+        'userLevel': clean,
+        'autoShareEnabled': clean == 3,
+        'isBetaTester': _isBetaTester,
+      });
+    } catch (_) {}
+  }
 
   final _emailController = TextEditingController();
   final _phoneController = TextEditingController();
@@ -444,7 +466,11 @@ class _ProfileScreenState extends State<ProfileScreen> {
     final prefs = await SharedPreferences.getInstance();
     setState(() {
       _isBetaTester = prefs.getBool('is_beta_tester') ?? false;
-      _autoShare = _isBetaTester ? true : (prefs.getBool('auto_share_enabled') ?? true);
+      _userLevel = (prefs.getInt('user_level') ?? 3).clamp(1, 3);
+      _lvl1Name = prefs.getString('user_level_1_name') ?? 'Beginner';
+      _lvl2Name = prefs.getString('user_level_2_name') ?? 'Tester';
+      _lvl3Name = prefs.getString('user_level_3_name') ?? 'Pioneer';
+      _autoShare = (_userLevel == 3);
       final savedRadius = prefs.getInt('search_radius_m') ?? 500;
       _searchRadius = _allowedRadii.contains(savedRadius) ? savedRadius : 500;
       _creditsBalance = prefs.getInt('credits_balance') ?? 50;
@@ -486,6 +512,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
         final remoteColor = data['car_color'] as String?;
         final remoteAutoShare = data['auto_share_enabled'] as bool?;
         final remoteBetaTester = data['is_beta_tester'] as bool?;
+        final remoteUserLevel = (data['user_level'] as num?)?.toInt();
+        final remoteLvlNames = data['user_level_names'] as Map?;
         final remoteRadius = (data['search_radius_m'] as num?)?.toInt();
         final remoteWifi = data['home_wifi_ssid'] as String?;
         final remoteBt = data['car_bluetooth_mac'] as String?;
@@ -503,8 +531,27 @@ class _ProfileScreenState extends State<ProfileScreen> {
         if (remoteColor != null) await prefs.setString('car_color', remoteColor);
         if (decodedPlate.isNotEmpty) await prefs.setString('car_plate', decodedPlate);
         if (remoteBetaTester != null) await prefs.setBool('is_beta_tester', remoteBetaTester);
-        final effectiveAutoShare = (remoteBetaTester ?? _isBetaTester) ? true : (remoteAutoShare ?? _autoShare);
+        final effectiveLevel = (remoteUserLevel != null && remoteUserLevel >= 1 && remoteUserLevel <= 3)
+            ? remoteUserLevel
+            : ((remoteAutoShare == false && _userLevel == 3) ? 2 : _userLevel);
+        await prefs.setInt('user_level', effectiveLevel);
+        if (remoteLvlNames != null) {
+          final n1 = (remoteLvlNames['1'] ?? '').toString().trim();
+          final n2 = (remoteLvlNames['2'] ?? '').toString().trim();
+          final n3 = (remoteLvlNames['3'] ?? '').toString().trim();
+          if (n1.isNotEmpty) await prefs.setString('user_level_1_name', n1);
+          if (n2.isNotEmpty) await prefs.setString('user_level_2_name', n2);
+          if (n3.isNotEmpty) await prefs.setString('user_level_3_name', n3);
+        }
+        final effectiveAutoShare = (effectiveLevel == 3);
         await prefs.setBool('auto_share_enabled', effectiveAutoShare);
+        try {
+          await _bgServiceChannel.invokeMethod('syncConfigToNative', {
+            'userLevel': effectiveLevel,
+            'autoShareEnabled': effectiveAutoShare,
+            'isBetaTester': remoteBetaTester ?? _isBetaTester,
+          });
+        } catch (_) {}
         if (remoteRadius != null && _allowedRadii.contains(remoteRadius)) await prefs.setInt('search_radius_m', remoteRadius);
         if (remoteWifi != null) await prefs.setString('home_wifi_ssid', remoteWifi);
         if (remoteBt != null) {
@@ -521,7 +568,16 @@ class _ProfileScreenState extends State<ProfileScreen> {
           _colorController.text = remoteColor ?? (prefs.getString('car_color') ?? '');
           _plateController.text = decodedPlate.isNotEmpty ? decodedPlate : (prefs.getString('car_plate') ?? '');
           if (remoteBetaTester != null) _isBetaTester = remoteBetaTester;
-          _autoShare = _isBetaTester ? true : (remoteAutoShare ?? _autoShare);
+          _userLevel = effectiveLevel;
+          if (remoteLvlNames != null) {
+            final n1 = (remoteLvlNames['1'] ?? '').toString().trim();
+            final n2 = (remoteLvlNames['2'] ?? '').toString().trim();
+            final n3 = (remoteLvlNames['3'] ?? '').toString().trim();
+            if (n1.isNotEmpty) _lvl1Name = n1;
+            if (n2.isNotEmpty) _lvl2Name = n2;
+            if (n3.isNotEmpty) _lvl3Name = n3;
+          }
+          _autoShare = (_userLevel == 3);
           if (remoteRadius != null && _allowedRadii.contains(remoteRadius)) _searchRadius = remoteRadius;
           if (remoteWifi != null) _wifiController.text = remoteWifi;
           if (remoteBt != null) _btController.text = remoteBt;
@@ -596,7 +652,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
     if (accepted == true && mounted) {
       setState(() {
         _isBetaTester = true;
-        _autoShare = true;
+        _autoShare = (_userLevel == 3);
       });
     }
   }
@@ -706,10 +762,18 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
   Future<void> _saveProfile() async {
     setState(() => _isSaving = true);
-    if (_isBetaTester) _autoShare = true;
+    _autoShare = (_userLevel == 3);
     final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt('user_level', _userLevel);
     await prefs.setBool('auto_share_enabled', _autoShare);
     await prefs.setBool('is_beta_tester', _isBetaTester);
+    try {
+      await _bgServiceChannel.invokeMethod('syncConfigToNative', {
+        'userLevel': _userLevel,
+        'autoShareEnabled': _autoShare,
+        'isBetaTester': _isBetaTester,
+      });
+    } catch (_) {}
     await prefs.setInt('search_radius_m', _searchRadius);
     await prefs.setString('user_email', _emailController.text.trim());
     await prefs.setString('user_phone', _phoneController.text.trim());
@@ -735,6 +799,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
           'carColor': _colorController.text.trim(),
           'carPlate': _plateController.text.trim().toUpperCase(),
           'autoShareEnabled': _autoShare,
+          'userLevel': _userLevel,
           'isBetaTester': _isBetaTester,
           'searchRadiusM': _searchRadius,
           'homeWifiSsid': _wifiController.text.trim(),
@@ -847,26 +912,73 @@ class _ProfileScreenState extends State<ProfileScreen> {
           ),
           const SizedBox(height: 12),
           Card(
-            color: _isBetaTester ? Colors.grey.shade100 : null,
-            child: SwitchListTile(
-              title: Text(
-                'Condivisione Automatica Parcheggio',
-                style: TextStyle(
-                  fontWeight: FontWeight.bold,
-                  color: _isBetaTester ? Colors.grey.shade700 : null,
-                ),
+            elevation: 2,
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(Icons.workspace_premium, color: Colors.indigo.shade800),
+                      const SizedBox(width: 8),
+                      const Expanded(
+                        child: Text('Livello di Partecipazione', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Ogni livello mantiene le funzioni del precedente aggiungendo nuovi strumenti.',
+                    style: TextStyle(fontSize: 12.5, color: Colors.grey.shade700),
+                  ),
+                  const SizedBox(height: 10),
+                  RadioListTile<int>(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    value: 1,
+                    groupValue: _userLevel,
+                    onChanged: (v) { if (v != null) _onUserLevelSelected(v); },
+                    title: Text('1 • $_lvl1Name (Privato)', style: const TextStyle(fontWeight: FontWeight.bold)),
+                    subtitle: const Text('Ricerca parcheggi • Solo auto P1 • Auto-fix parcheggio automatico privato (visibile solo a te).'),
+                  ),
+                  const Divider(height: 8),
+                  RadioListTile<int>(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    value: 2,
+                    groupValue: _userLevel,
+                    onChanged: (v) { if (v != null) _onUserLevelSelected(v); },
+                    title: Text('2 • $_lvl2Name (Manuale)', style: const TextStyle(fontWeight: FontWeight.bold)),
+                    subtitle: Text('Tutto di $_lvl1Name + 2ª targa (P2) • Tasti manuali Fissa e Rilascia parcheggio con promemoria ETA.'),
+                  ),
+                  const Divider(height: 8),
+                  RadioListTile<int>(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    value: 3,
+                    groupValue: _userLevel,
+                    onChanged: (v) { if (v != null) _onUserLevelSelected(v); },
+                    title: Text('3 • $_lvl3Name (Automatico)', style: const TextStyle(fontWeight: FontWeight.bold)),
+                    subtitle: Text('Tutto di $_lvl2Name + Rilascio automatico, notifiche smart di avvicinamento, Rilascio Programmato e Co-Movimento.'),
+                  ),
+                ],
               ),
-              subtitle: Text(
-                _isBetaTester
-                    ? 'Attiva e obbligatoria in modalità Beta Tester per la raccolta dati.'
-                    : 'Rileva automaticamente sosta e ripartenza tramite sensori',
-              ),
-              value: _isBetaTester ? true : _autoShare,
-              onChanged: _isBetaTester ? null : (v) => setState(() => _autoShare = v),
             ),
           ),
           const SizedBox(height: 12),
-          const ScheduledReleaseEntryCard(),
+          if (_userLevel == 3)
+            const ScheduledReleaseEntryCard()
+          else
+            Card(
+              color: Colors.grey.shade100,
+              child: ListTile(
+                leading: Icon(Icons.lock_clock, color: Colors.grey.shade700),
+                title: const Text('Rilascio Programmato', style: TextStyle(fontWeight: FontWeight.bold)),
+                subtitle: Text('Funzionalità automatica inclusa nel livello $_lvl3Name.'),
+              ),
+            ),
           const SizedBox(height: 12),
           Card(
             child: Padding(
@@ -925,7 +1037,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 backgroundColor: Colors.indigo.shade800,
                 child: const Icon(Icons.directions_car, color: Colors.white),
               ),
-              title: const Text('Le mie Auto (P1 Principale & P2 Aggiuntiva)', style: TextStyle(fontWeight: FontWeight.bold)),
+              title: Text(_userLevel == 1 ? 'La mia Auto (P1 Principale • $_lvl1Name)' : 'Le mie Auto (P1 Principale & P2 Aggiuntiva)', style: const TextStyle(fontWeight: FontWeight.bold)),
               subtitle: const Text('Gestisci targhe, Bluetooth e ricarica per auto, condivisioni e privacy'),
               trailing: const Icon(Icons.chevron_right),
               onTap: () async {

@@ -295,6 +295,14 @@ module.exports = function registerVehiclesModule(app, deps) {
     }
   }
 
+  async function getUserLevelForVehicles(uid) {
+    if (!useSupabase || !uid) return 3;
+    try {
+      const { data } = await supabase.from('users').select('user_level').eq('external_user_id', uid).maybeSingle();
+      return [1, 2, 3].includes(Number(data?.user_level)) ? Number(data.user_level) : 3;
+    } catch (_) { return 3; }
+  }
+
   async function resolveVehicleForAction(userId, opts = {}) {
     const reqVid = opts.vehicleId ? String(opts.vehicleId).trim() : '';
     const reqSlot = Number(opts.vehicleSlot) === 2 ? 2 : 1;
@@ -314,6 +322,10 @@ module.exports = function registerVehiclesModule(app, deps) {
         }
         return { schemaReady: true, vehicleId: veh.id, vehicle: veh, slot: 1, role: 'OWNER', allowed: true };
       }
+      if ((await getUserLevelForVehicles(userId)) === 1) {
+        const sLvl = await getSystemSettings();
+        return { schemaReady: true, vehicleId: veh.id, slot: 2, allowed: false, error: `La gestione della 2ª targa (P2) richiede almeno il livello ${sLvl.user_level_2_name || 'Tester'}.` };
+      }
       const { data: shRows } = await supabase
         .from('vehicle_shares')
         .select('*')
@@ -328,6 +340,10 @@ module.exports = function registerVehiclesModule(app, deps) {
     }
 
     if (reqSlot === 2) {
+      if ((await getUserLevelForVehicles(userId)) === 1) {
+        const sLvl = await getSystemSettings();
+        return { schemaReady: true, vehicleId: null, slot: 2, allowed: false, error: `La gestione della 2ª targa (P2) richiede almeno il livello ${sLvl.user_level_2_name || 'Tester'}.` };
+      }
       const { data: shRows } = await supabase
         .from('vehicle_shares')
         .select('*')
@@ -781,6 +797,13 @@ module.exports = function registerVehiclesModule(app, deps) {
       } = req.body || {};
       const uid = String(userId || '').trim();
       if (!uid) return res.status(400).json({ error: 'userId richiesto' });
+      if ((await getUserLevelForVehicles(uid)) === 1) {
+        const sLvl = await getSystemSettings();
+        const l1 = sLvl.user_level_1_name || 'Beginner';
+        const l2 = sLvl.user_level_2_name || 'Tester';
+        const l3 = sLvl.user_level_3_name || 'Pioneer';
+        return res.status(403).json({ error: `Il livello ${l1} consente solo l'auto principale (P1). Passa a ${l2} o ${l3} dal Profilo per aggiungere una 2ª targa.` });
+      }
       const normPlate = normalizePlate(plate);
       if (normPlate.length < 4) {
         return res.status(400).json({ error: "Inserisci la targa completa dell'auto aggiuntiva." });
