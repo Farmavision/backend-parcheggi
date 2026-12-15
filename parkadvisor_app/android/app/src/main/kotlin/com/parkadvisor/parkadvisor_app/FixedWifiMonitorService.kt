@@ -238,7 +238,19 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private var departureTriggerSource = ""
     private var inCarDepartureConfirmedForSession = false
     private var departureCountdownRunnable: Runnable? = null
+    private var departureCountdownEndElapsedMs: Long = 0L
+    private var departureCountdownWakeLock: android.os.PowerManager.WakeLock? = null
+    private var btDisconnectDebounceRunnable: Runnable? = null
+    private var btDisconnectPendingSlot: Int = 0
+    private var btDisconnectCurbSnapshot: Location? = null
+    private val aclActiveCarMacs = mutableSetOf<String>()
     private var powerUnplugDebounceRunnable: Runnable? = null
+    private val deviceTraceLock = Any()
+    private val deviceTraceBuffer = mutableListOf<JSONObject>()
+    private var lastDeviceTraceFlushMs: Long = 0L
+    private var lastDeviceTraceTsMs: Long = 0L
+    @Volatile private var deviceTraceFlushInFlight: Boolean = false
+    @Volatile private var deviceTraceFlushPending: Boolean = false
     private var cableUnplugFastFixCount: Int = 0
     private var passedThroughStall = false
     private var cabinBoardingArmedUntilMs: Long = 0L
@@ -715,26 +727,94 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 val matchedSlot = resolveCarBtSlotForMac(devMac)
                 if (matchedSlot == 1 || matchedSlot == 2) {
                     if (isConnectEvent) {
+                        if (action == BluetoothDevice.ACTION_ACL_CONNECTED) {
+                            aclActiveCarMacs.add(devMac)
+                        }
                         activelyConnectedUnknownBtMacs.remove(devMac)
                         if (pendingUnknownBtMac == devMac) {
                             pendingUnknownBtMac = null
                             pendingUnknownBtName = null
                             cancelBtPromptNotification()
                         }
+                        val recoveredFromDebounce = (btDisconnectDebounceRunnable != null && (btDisconnectPendingSlot == 0 || btDisconnectPendingSlot == matchedSlot))
+                        if (recoveredFromDebounce) {
+                            btDisconnectDebounceRunnable?.let { handler.removeCallbacks(it) }
+                            btDisconnectDebounceRunnable = null
+                            btDisconnectPendingSlot = 0
+                            btDisconnectCurbSnapshot = null
+                        }
                         val alreadyActive = isCarBtConnected && connectedCarBtSlot == matchedSlot && userActivityState == STATE_IN_CAR
                         isCarBtConnected = true
                         connectedCarBtSlot = matchedSlot
                         btDeniedUntilDisconnect = false
-                        if (!alreadyActive) {
+                        if (recoveredFromDebounce && userActivityState == STATE_IN_CAR) {
+                            logDeviceTrace("DEV_BT_EVENT", "RECONNECTED_IN_DEBOUNCE", mapOf("slot" to matchedSlot, "action" to action, "remSec" to departureCountdownRemainingSec, "inCarConf" to inCarDepartureConfirmedForSession))
+                            persistAndBroadcastState(forceNotification = false)
+                        } else if (!alreadyActive) {
+                            logDeviceTrace("DEV_BT_EVENT", "CONNECTED", mapOf("slot" to matchedSlot, "action" to action, "state" to userActivityState))
                             onCarBluetoothConnected()
                             if (isOnFixedWifi()) persistAndBroadcastState(forceNotification = false)
                         } else {
                             persistAndBroadcastState(forceNotification = false)
                         }
                     } else if (isDisconnectEvent) {
+                        if (action == BluetoothDevice.ACTION_ACL_DISCONNECTED) {
+                            aclActiveCarMacs.remove(devMac)
+                        }
                         if (!isCarBtConnected) return
                         if (connectedCarBtSlot != 0 && connectedCarBtSlot != matchedSlot) return
-                        if (action != BluetoothDevice.ACTION_ACL_DISCONNECTED && isBtDeviceCurrentlyConnected(dev)) {
+                        if (action != BluetoothDevice.ACTION_ACL_DISCONNECTED && (isBtDeviceCurrentlyConnected(dev) || aclActiveCarMacs.contains(devMac))) {
+                            logDeviceTrace("DEV_BT_EVENT", "PROFILE_DISC_ACL_STILL_UP", mapOf("slot" to matchedSlot, "action" to action, "state" to userActivityState))
+                            return
+                        }
+                        if (userActivityState == STATE_IN_CAR) {
+                            if (btDisconnectDebounceRunnable != null && btDisconnectPendingSlot == matchedSlot) return
+                            btDisconnectDebounceRunnable?.let { handler.removeCallbacks(it) }
+                            btDisconnectPendingSlot = matchedSlot
+                            val snapCand = lastPassiveCarLocation?.takeIf { isLocationFresh(it, 15L) && it.accuracy <= 25f }
+                                ?: lastKnownUserLocation?.takeIf { isLocationFresh(it, 15L) && it.accuracy <= 28f }
+                            btDisconnectCurbSnapshot = snapCand?.let { Location(it) }
+                            val targetDev = dev
+                            val targetMac = devMac
+                            val targetAction = action ?: "UNKNOWN"
+                            logDeviceTrace("DEV_BT_EVENT", "DISC_DEBOUNCE_START", mapOf("slot" to matchedSlot, "action" to targetAction, "remSec" to departureCountdownRemainingSec, "inCarConf" to inCarDepartureConfirmedForSession, "spd" to getRecentVehicleSpeedKmh()))
+                            btDisconnectDebounceRunnable = Runnable {
+                                btDisconnectDebounceRunnable = null
+                                btDisconnectPendingSlot = 0
+                                if (aclActiveCarMacs.contains(targetMac) || isBtDeviceCurrentlyConnected(targetDev) || isMacCurrentlyConnected(targetMac)) {
+                                    btDisconnectCurbSnapshot = null
+                                    logDeviceTrace("DEV_BT_EVENT", "DISC_CANCELLED_STILL_CONN", mapOf("slot" to matchedSlot, "action" to targetAction))
+                                    return@Runnable
+                                }
+                                val spd = getRecentVehicleSpeedKmh()
+                                val protectActiveCountdown = departureCountdownRemainingSec > 0 &&
+                                    (departureTriggerSource != "bt" || spd >= 8.0f || (isLeavingSoonActive && !isWalking && recentWindowSteps < 6))
+                                val protectDrivingSession = (inCarDepartureConfirmedForSession || protectActiveCountdown) &&
+                                    (spd >= 10.0f || protectActiveCountdown) && !isWalking
+                                if (userActivityState == STATE_IN_CAR && protectDrivingSession) {
+                                    btDisconnectCurbSnapshot = null
+                                    lastDisconnectedCarBtSlot = matchedSlot
+                                    lastDisconnectedCarBtMs = System.currentTimeMillis()
+                                    isCarBtConnected = false
+                                    connectedCarBtSlot = 0
+                                    btDeniedUntilDisconnect = false
+                                    logDeviceTrace("DEV_BT_EVENT", "DISC_MORATORIUM_HOLD", mapOf("slot" to matchedSlot, "spd" to spd, "remSec" to departureCountdownRemainingSec, "inCarConf" to inCarDepartureConfirmedForSession, "leavingSoon" to isLeavingSoonActive), flushNow = true)
+                                    persistAndBroadcastState(forceNotification = false)
+                                    return@Runnable
+                                }
+                                btDisconnectCurbSnapshot?.let { curb ->
+                                    if (curb.accuracy <= 25f) lastPassiveCarLocation = curb
+                                }
+                                btDisconnectCurbSnapshot = null
+                                lastDisconnectedCarBtSlot = matchedSlot
+                                lastDisconnectedCarBtMs = System.currentTimeMillis()
+                                isCarBtConnected = false
+                                connectedCarBtSlot = 0
+                                btDeniedUntilDisconnect = false
+                                logDeviceTrace("DEV_BT_EVENT", "DISC_CONFIRMED", mapOf("slot" to matchedSlot, "action" to targetAction, "spd" to spd, "remSec" to departureCountdownRemainingSec, "inCarConf" to inCarDepartureConfirmedForSession), flushNow = true)
+                                onCarBluetoothDisconnected()
+                            }
+                            handler.postDelayed(btDisconnectDebounceRunnable!!, 6_500L)
                             return
                         }
                         lastDisconnectedCarBtSlot = matchedSlot
@@ -844,7 +924,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         schedWindowExpiryRunnable?.let { handler.removeCallbacks(it) }
         schedRollbackWatchdogRunnable?.let { handler.removeCallbacks(it) }
         homeRearmRunnable?.let { handler.removeCallbacks(it) }
-        stopDepartureCountdown(clearNotif = false)
+        btDisconnectDebounceRunnable?.let { handler.removeCallbacks(it); btDisconnectDebounceRunnable = null }
+        btDisconnectPendingSlot = 0
+        btDisconnectCurbSnapshot = null
+        aclActiveCarMacs.clear()
+        stopDepartureCountdown(clearNotif = false, reason = "SERVICE_DESTROY")
+        releaseDepartureCountdownWakeLock()
         stopAlarmRingtone()
         powerUnplugDebounceRunnable?.let { handler.removeCallbacks(it) }
         deferredChargingCheckRunnable?.let { handler.removeCallbacks(it) }
@@ -1240,7 +1325,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                     if (!hadSlotBefore || isSim || coordsChanged) {
                         lastMovingStateMs = 0L
                         passedThroughStall = false
-                        inCarDepartureConfirmedForSession = false
+                        if (isSim || userActivityState != STATE_IN_CAR) {
+                            inCarDepartureConfirmedForSession = false
+                        }
                         if (declaredLeavingSlot == syncSlot || declaredLeavingSlot == 0) {
                             isLeavingSoonActive = false
                             declaredLeavingSlot = 0
@@ -1849,15 +1936,191 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         } catch (_: Exception) {}
     }
 
-    private fun stopDepartureCountdown(clearNotif: Boolean = true) {
+    private fun acquireDepartureCountdownWakeLock(durationMs: Long) {
+        try {
+            releaseDepartureCountdownWakeLock()
+            val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager ?: return
+            val wl = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "parknow:departure_countdown_cpu_wl")
+            wl.setReferenceCounted(false)
+            wl.acquire(durationMs.coerceIn(10_000L, 180_000L))
+            departureCountdownWakeLock = wl
+        } catch (_: Exception) {}
+    }
+
+    private fun releaseDepartureCountdownWakeLock() {
+        try {
+            val wl = departureCountdownWakeLock
+            departureCountdownWakeLock = null
+            if (wl != null && wl.isHeld) wl.release()
+        } catch (_: Exception) {}
+    }
+
+    private fun getRecentVehicleSpeedKmh(): Float {
+        val nowNs = SystemClock.elapsedRealtimeNanos()
+        var best = 0f
+        listOf(lastPassiveCarLocation, lastKnownUserLocation).forEach { loc ->
+            if (loc != null && (nowNs - loc.elapsedRealtimeNanos) <= 15_000_000_000L) {
+                if (loc.hasSpeed()) {
+                    val kmh = loc.speed * 3.6f
+                    if (kmh.isFinite() && kmh > best) best = kmh
+                }
+            }
+        }
+        val lastLoc = lastKnownUserLocation
+        if (lastLoc != null && (nowNs - lastLoc.elapsedRealtimeNanos) <= 15_000_000_000L && currentSpeedKmh.isFinite() && currentSpeedKmh > best) {
+            best = currentSpeedKmh
+        }
+        return best
+    }
+
+    private fun logDeviceTrace(eventType: String, triggerSource: String, meta: Map<String, Any?> = emptyMap(), flushNow: Boolean = false) {
+        try {
+            val metaObj = JSONObject()
+            for ((k, v) in meta) {
+                val safeV = when (v) {
+                    null -> JSONObject.NULL
+                    is Float -> if (v.isNaN() || v.isInfinite()) 0.0 else (kotlin.math.round(v * 10.0) / 10.0)
+                    is Double -> if (v.isNaN() || v.isInfinite()) 0.0 else (kotlin.math.round(v * 10.0) / 10.0)
+                    else -> v
+                }
+                metaObj.put(k, safeV)
+            }
+            var shouldFlush = flushNow
+            synchronized(deviceTraceLock) {
+                if (deviceTraceBuffer.isEmpty()) {
+                    val saved = prefs.getString("device_trace_queue", null)
+                    if (!saved.isNullOrBlank()) {
+                        try {
+                            val arr = org.json.JSONArray(saved)
+                            for (i in 0 until arr.length()) {
+                                arr.optJSONObject(i)?.let {
+                                    deviceTraceBuffer.add(it)
+                                    val t = it.optLong("tsMs", 0L)
+                                    if (t > lastDeviceTraceTsMs) lastDeviceTraceTsMs = t
+                                }
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+                val nowMs = System.currentTimeMillis()
+                val monoTs = maxOf(nowMs, lastDeviceTraceTsMs + 1L)
+                lastDeviceTraceTsMs = monoTs
+                val item = JSONObject().apply {
+                    put("eventType", eventType)
+                    put("triggerSource", triggerSource)
+                    put("tsMs", monoTs)
+                    put("meta", metaObj)
+                }
+                deviceTraceBuffer.add(item)
+                while (deviceTraceBuffer.size > 80) {
+                    deviceTraceBuffer.removeAt(0)
+                }
+                val arrOut = org.json.JSONArray()
+                deviceTraceBuffer.forEach { arrOut.put(it) }
+                prefs.edit().putString("device_trace_queue", arrOut.toString()).apply()
+                if (deviceTraceBuffer.size >= 12) shouldFlush = true
+            }
+            if (shouldFlush) flushDeviceTraceBuffer(force = flushNow)
+        } catch (_: Exception) {}
+    }
+
+    private fun flushDeviceTraceBuffer(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (deviceTraceFlushInFlight) {
+            if (force) deviceTraceFlushPending = true
+            return
+        }
+        if (!force && (now - lastDeviceTraceFlushMs) < 8_000L) return
+        val uid = prefs.getString("user_id", null)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: prefs.getString("flutter.user_id", null)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return
+        val batch: List<JSONObject> = synchronized(deviceTraceLock) {
+            if (deviceTraceBuffer.isEmpty()) {
+                val saved = prefs.getString("device_trace_queue", null)
+                if (!saved.isNullOrBlank()) {
+                    try {
+                        val arr = org.json.JSONArray(saved)
+                        for (i in 0 until arr.length()) {
+                            arr.optJSONObject(i)?.let { deviceTraceBuffer.add(it) }
+                        }
+                    } catch (_: Exception) {}
+                }
+            }
+            if (deviceTraceBuffer.isEmpty()) {
+                deviceTraceFlushPending = false
+                return
+            }
+            val copy = deviceTraceBuffer.take(40)
+            repeat(copy.size) { deviceTraceBuffer.removeAt(0) }
+            if (deviceTraceBuffer.isEmpty()) deviceTraceFlushPending = false
+            val arrRem = org.json.JSONArray()
+            deviceTraceBuffer.forEach { arrRem.put(it) }
+            prefs.edit().putString("device_trace_queue", arrRem.toString()).apply()
+            copy
+        }
+        deviceTraceFlushInFlight = true
+        lastDeviceTraceFlushMs = now
+        Thread {
+            var ok = false
+            try {
+                val eventsArr = org.json.JSONArray()
+                batch.forEach { eventsArr.put(it) }
+                val payload = JSONObject().apply {
+                    put("userId", uid)
+                    put("events", eventsArr)
+                }.toString()
+                val conn = (URL("https://parknow-api.onrender.com/api/telemetry/device-trace").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 7000
+                    readTimeout = 7000
+                    setRequestProperty("Content-Type", "application/json")
+                    doOutput = true
+                }
+                conn.outputStream.use { it.write(payload.toByteArray()) }
+                val code = conn.responseCode
+                conn.disconnect()
+                ok = code in 200..299
+            } catch (_: Exception) {
+                ok = false
+            } finally {
+                var rerun = false
+                synchronized(deviceTraceLock) {
+                    if (!ok) {
+                        val restored = (batch + deviceTraceBuffer).takeLast(80)
+                        deviceTraceBuffer.clear()
+                        deviceTraceBuffer.addAll(restored)
+                        val arrOut = org.json.JSONArray()
+                        deviceTraceBuffer.forEach { arrOut.put(it) }
+                        prefs.edit().putString("device_trace_queue", arrOut.toString()).apply()
+                    } else if (deviceTraceFlushPending && deviceTraceBuffer.isNotEmpty()) {
+                        rerun = true
+                    }
+                    deviceTraceFlushPending = false
+                }
+                deviceTraceFlushInFlight = false
+                if (rerun) {
+                    handler.postDelayed({ flushDeviceTraceBuffer(force = true) }, 400L)
+                }
+            }
+        }.start()
+    }
+
+    private fun stopDepartureCountdown(clearNotif: Boolean = true, reason: String = "STOP") {
+        val prevRem = departureCountdownRemainingSec
+        val prevSrc = departureTriggerSource
         departureCountdownRunnable?.let { handler.removeCallbacks(it) }
         departureCountdownRunnable = null
         departureCountdownRemainingSec = 0
+        departureCountdownEndElapsedMs = 0L
         departureTriggerSource = ""
         releaseDepartureWakeLock()
+        releaseDepartureCountdownWakeLock()
         prefs.edit().putBoolean("prompt_in_car", false).apply()
         if (clearNotif) {
             cancelInCarPromptNotification()
+        }
+        if (prevRem > 0 && reason != "COMPLETED") {
+            logDeviceTrace("DEV_CD_STOP", reason, mapOf("remSec" to prevRem, "src" to prevSrc, "state" to userActivityState, "spd" to getRecentVehicleSpeedKmh()), flushNow = true)
         }
     }
 
@@ -1915,6 +2178,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         transitionUserState(STATE_IN_CAR)
 
         if (inCarDepartureConfirmedForSession || departureCountdownRemainingSec > 0) {
+            logDeviceTrace("DEV_CD_MORATORIUM_SKIP", source.uppercase(), mapOf("inCarConf" to inCarDepartureConfirmedForSession, "remSec" to departureCountdownRemainingSec, "btConn" to isCarBtConnected, "charging" to isDeviceCharging, "spd" to getRecentVehicleSpeedKmh()))
             persistAndBroadcastState(forceNotification = false)
             return
         }
@@ -1926,6 +2190,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         } else {
             baseCountdown
         }
+        departureCountdownEndElapsedMs = SystemClock.elapsedRealtime() + (departureCountdownRemainingSec * 1000L)
+        acquireDepartureCountdownWakeLock((departureCountdownRemainingSec + 15) * 1000L)
+        logDeviceTrace("DEV_CD_START", source.uppercase(), mapOf("sec" to departureCountdownRemainingSec, "btConn" to isCarBtConnected, "btSlot" to connectedCarBtSlot, "charging" to isDeviceCharging, "leavingSoon" to isLeavingSoonActive, "activeSlot" to activeTargetVehicleSlot, "declSlot" to declaredLeavingSlot, "spd" to getRecentVehicleSpeedKmh()))
         wakeScreenForDepartureAlert()
         showDepartureCountdownNotification(departureCountdownRemainingSec, isInitial = true)
         persistAndBroadcastState(forceNotification = true)
@@ -1933,17 +2200,18 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         departureCountdownRunnable = object : Runnable {
             override fun run() {
                 if (isOnFixedWifi()) {
-                    stopDepartureCountdown(clearNotif = true)
+                    stopDepartureCountdown(clearNotif = true, reason = "FIXED_WIFI_DURING_CD")
                     evaluateConnectedWifiState()
                     return
                 }
-                departureCountdownRemainingSec--
+                val remMs = departureCountdownEndElapsedMs - SystemClock.elapsedRealtime()
+                departureCountdownRemainingSec = if (remMs <= 250L) 0 else ((remMs + 999L) / 1000L).toInt()
                 if (departureCountdownRemainingSec <= 0) {
                     completeDepartureCountdownAutoAccept()
                 } else {
                     showDepartureCountdownNotification(departureCountdownRemainingSec, isInitial = false)
                     uiStateListener?.invoke(buildSnapshotMap())
-                    handler.postDelayed(this, 1000L)
+                    handler.postDelayed(this, remMs.coerceIn(250L, 1000L))
                 }
             }
         }
@@ -1951,12 +2219,15 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun completeDepartureCountdownAutoAccept() {
-        stopDepartureCountdown(clearNotif = true)
+        val completedSrc = departureTriggerSource.ifEmpty { "UNKNOWN" }
+        stopDepartureCountdown(clearNotif = true, reason = "COMPLETED")
         inCarDepartureConfirmedForSession = true
         gpsRestingAfterAnalysis = true
         userActivityState = STATE_IN_CAR
         startPassiveInCarLocation()
-        if (shouldExecuteAutoDepartureOnActiveParking()) {
+        val willRelease = shouldExecuteAutoDepartureOnActiveParking()
+        logDeviceTrace("DEV_CD_COMPLETE", completedSrc.uppercase(), mapOf("willRelease" to willRelease, "hasActive" to hasActiveParking(), "activeSlot" to activeTargetVehicleSlot, "declSlot" to declaredLeavingSlot, "leavingSoon" to isLeavingSoonActive, "btConn" to isCarBtConnected, "charging" to isDeviceCharging, "spd" to getRecentVehicleSpeedKmh()), flushNow = true)
+        if (willRelease) {
             completeAutomaticVehicleDeparture()
             inCarDepartureConfirmedForSession = true
         } else {
@@ -2002,6 +2273,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         fun onAppForegroundChanged(inForeground: Boolean) {
         checkWallClockScheduledWindowExpiry()
         isAppInForeground = inForeground
+        if (inForeground) flushDeviceTraceBuffer(force = false)
         if (inForeground && isScheduledWindowPinActive && schedActiveWindowEndMs > System.currentTimeMillis()) {
             schedWindowExpiryRunnable?.let { handler.removeCallbacks(it) }
             val expRun = Runnable { syncScheduledWindowEmptyPin(); persistAndBroadcastState(forceNotification = false) }
@@ -3533,9 +3805,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             deferredChargingCheckRunnable?.let { handler.removeCallbacks(it); deferredChargingCheckRunnable = null }
             stopMovingVerifyGps()
             stopNoStepGpsWindow()
-            stopDepartureCountdown(clearNotif = true)
+            stopDepartureCountdown(clearNotif = true, reason = "FIXED_WIFI_ARRIVAL")
             inCarDepartureConfirmedForSession = false
             stopPassiveInCarLocation()
+            if (wasConfirmedInCarBeforeWifi) {
+                logDeviceTrace("DEV_STATE_EXIT_IN_CAR", "FIXED_WIFI_ARRIVAL", mapOf("ssid" to currentConnectedWifiSsid), flushNow = true)
+            }
             if (wasConfirmedInCarBeforeWifi && activeCaptureChannel.isEmpty()) {
                 startOneShotParkingCapture(channel = "WIFI_ARRIVAL", detectionMethod = "AUTO_WIFI_ARRIVAL", timeoutMs = 6_500L)
             }
@@ -3706,6 +3981,16 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun transitionUserState(newState: String) {
+        if (userActivityState == STATE_IN_CAR &&
+            newState != STATE_IN_CAR &&
+            newState != STATE_CO_MOVING &&
+            !isOnFixedWifi() &&
+            !activeWifiIsFixed &&
+            (inCarDepartureConfirmedForSession || departureCountdownRemainingSec > 0 || (isCarBtConnected && !btDeniedUntilDisconnect) || (isDeviceCharging && !chargingIgnoredUntilUnplug))
+        ) {
+            logDeviceTrace("DEV_MORATORIUM_HOLD", "BLOCK_STATE_EXIT", mapOf("blockedTarget" to newState, "inCarConf" to inCarDepartureConfirmedForSession, "remSec" to departureCountdownRemainingSec, "btConn" to isCarBtConnected, "charging" to isDeviceCharging, "spd" to getRecentVehicleSpeedKmh()))
+            return
+        }
         val changed = (userActivityState != newState)
         userActivityState = newState
 
@@ -4265,21 +4550,26 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun onCarBluetoothDisconnected() {
-        val shouldRecordParking = (userActivityState == STATE_IN_CAR && inCarDepartureConfirmedForSession)
+        btDisconnectDebounceRunnable?.let { handler.removeCallbacks(it); btDisconnectDebounceRunnable = null }
+        btDisconnectPendingSlot = 0
+        btDisconnectCurbSnapshot = null
+        val wasInCar = (userActivityState == STATE_IN_CAR)
+        val shouldRecordParking = (wasInCar && inCarDepartureConfirmedForSession)
         btDeniedUntilDisconnect = false
         if (isDeviceCharging) {
             chargingIgnoredUntilUnplug = true
             chargingSessionHandled = true
         }
-        stopDepartureCountdown(clearNotif = true)
+        stopDepartureCountdown(clearNotif = true, reason = "BT_DISCONNECT")
         inCarDepartureConfirmedForSession = false
         stopPassiveInCarLocation()
         gpsRestingAfterAnalysis = false
         carPromptShownInCurrentBout = false
         boutStepsSinceStationary = 0
         recentWindowSteps = 0
-        if (userActivityState == STATE_IN_CAR) {
+        if (wasInCar) {
             userActivityState = STATE_STILL
+            logDeviceTrace("DEV_STATE_EXIT_IN_CAR", "BT_DISCONNECT", mapOf("recordParking" to shouldRecordParking, "charging" to isDeviceCharging, "spd" to getRecentVehicleSpeedKmh()), flushNow = true)
         }
         if (shouldRecordParking) {
             startOneShotParkingCapture(channel = "BT_DISCONNECT", detectionMethod = "AUTO_BT_DISCONNECT", timeoutMs = 6_500L)
@@ -4293,27 +4583,45 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             if (activeCaptureChannel == "CHARGING_UNPLUG") {
                 stopParkingCaptureSession()
             }
+            logDeviceTrace("DEV_POWER_EVENT", "UNPLUG_IGNORED_BT_ACTIVE", mapOf("slot" to connectedCarBtSlot, "state" to userActivityState))
             persistAndBroadcastState(forceNotification = false)
             return
         }
-        val shouldRecordParking = (userActivityState == STATE_IN_CAR && inCarDepartureConfirmedForSession)
-        if (shouldRecordParking && cableUnplugFastFixCount >= 2 && !isWalking) {
+        val spd = getRecentVehicleSpeedKmh()
+        if (userActivityState == STATE_IN_CAR &&
+            departureCountdownRemainingSec > 0 &&
+            (departureTriggerSource != "charging" || spd >= 8.0f || (isLeavingSoonActive && !isWalking && recentWindowSteps < 6))
+        ) {
+            cableUnplugFastFixCount = 0
+            if (activeCaptureChannel == "CHARGING_UNPLUG") {
+                stopParkingCaptureSession()
+            }
+            logDeviceTrace("DEV_POWER_EVENT", "UNPLUG_IGNORED_DURING_CD", mapOf("remSec" to departureCountdownRemainingSec, "src" to departureTriggerSource, "spd" to spd, "steps" to recentWindowSteps), flushNow = true)
+            persistAndBroadcastState(forceNotification = false)
+            return
+        }
+        val wasInCar = (userActivityState == STATE_IN_CAR)
+        val shouldRecordParking = (wasInCar && inCarDepartureConfirmedForSession)
+        if (shouldRecordParking && (cableUnplugFastFixCount >= 1 || spd >= 8.0f) && !isWalking) {
+            val prevFast = cableUnplugFastFixCount
             cableUnplugFastFixCount = 0
             stopParkingCaptureSession()
             startPassiveInCarLocation()
+            logDeviceTrace("DEV_POWER_EVENT", "UNPLUG_MORATORIUM_DRIVING", mapOf("fastFixes" to prevFast, "spd" to spd), flushNow = true)
             persistAndBroadcastState(forceNotification = false)
             return
         }
         cableUnplugFastFixCount = 0
-        stopDepartureCountdown(clearNotif = true)
+        stopDepartureCountdown(clearNotif = true, reason = "POWER_DISCONNECT")
         inCarDepartureConfirmedForSession = false
         stopPassiveInCarLocation()
         gpsRestingAfterAnalysis = false
         carPromptShownInCurrentBout = false
         boutStepsSinceStationary = 0
         recentWindowSteps = 0
-        if (userActivityState == STATE_IN_CAR) {
+        if (wasInCar) {
             userActivityState = STATE_STILL
+            logDeviceTrace("DEV_STATE_EXIT_IN_CAR", "POWER_DISCONNECT", mapOf("recordParking" to shouldRecordParking, "spd" to spd), flushNow = true)
         }
         if (shouldRecordParking) {
             commitCableUnplugCandidateOrFallback()
@@ -4612,13 +4920,24 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     private fun evaluateCanaleCConfirmation(forceCommit: Boolean) {
         if (!canaleCSessionActive) return
+        if ((isCarBtConnected && !btDeniedUntilDisconnect) || (isDeviceCharging && !chargingIgnoredUntilUnplug) || departureCountdownRemainingSec > 0) {
+            logDeviceTrace("DEV_CANALE_C_ABORT", "CAR_LINK_STILL_ACTIVE", mapOf("btConn" to isCarBtConnected, "charging" to isDeviceCharging, "remSec" to departureCountdownRemainingSec))
+            stopParkingCaptureSession()
+            persistAndBroadcastState(forceNotification = false)
+            return
+        }
         val passive = canaleCPassiveCandidate
         val p1 = canaleCP1
         val latest = canaleCLatest
 
         if (passive != null) {
-            val latestSpd = latest?.speedKmh ?: 0f
-            if (latestSpd >= 8.0f && !forceCommit) return
+            val latestSpd = maxOf(latest?.speedKmh ?: 0f, getRecentVehicleSpeedKmh())
+            if (latestSpd >= 8.0f) {
+                logDeviceTrace("DEV_CANALE_C_ABORT", "SPEED_GUARD_PASSIVE", mapOf("spd" to latestSpd, "steps" to canaleCTotalSteps, "force" to forceCommit), flushNow = true)
+                stopParkingCaptureSession()
+                persistAndBroadcastState(forceNotification = false)
+                return
+            }
             exitInCarAfterConfirmedWalkParking()
             finalizeAutoParkingSpot(
                 lat = passive.latitude,
@@ -4688,9 +5007,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         } else {
             0f
         }
-        if (checkSpeedKmh >= 8.0f) {
-            if (checkSpeedKmh >= 12.0f) {
+        val effCheckSpd = maxOf(checkSpeedKmh, getRecentVehicleSpeedKmh())
+        if (effCheckSpd >= 8.0f) {
+            if (effCheckSpd >= 12.0f || forceCommit) {
+                logDeviceTrace("DEV_CANALE_C_ABORT", "SPEED_GUARD_POLY", mapOf("spd" to effCheckSpd, "steps" to canaleCTotalSteps, "force" to forceCommit), flushNow = true)
                 stopParkingCaptureSession()
+                persistAndBroadcastState(forceNotification = false)
             }
             return
         }
@@ -4756,7 +5078,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun exitInCarAfterConfirmedWalkParking() {
-        stopDepartureCountdown(clearNotif = true)
+        logDeviceTrace("DEV_STATE_EXIT_IN_CAR", "WALK_PARKING_CONFIRMED", mapOf("steps" to canaleCTotalSteps, "spd" to getRecentVehicleSpeedKmh()), flushNow = true)
+        stopDepartureCountdown(clearNotif = true, reason = "WALK_PARKING")
         stopPassiveInCarLocation()
         stopNoStepGpsWindow()
         inCarDepartureConfirmedForSession = false
@@ -5665,7 +5988,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 .remove("parked_local_epoch_ms")
         }
         if (!preserveOtherLeaving) {
-            inCarDepartureConfirmedForSession = false
+            if (userActivityState != STATE_IN_CAR) {
+                inCarDepartureConfirmedForSession = false
+            }
             isLeavingSoonActive = false
             lastSentEtaMinutes = -1
             declaredLeavingSlot = 0
@@ -6185,6 +6510,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         ) {
             flushPendingServerReleaseIfAny()
         }
+        flushDeviceTraceBuffer(force = false)
         Thread {
             try {
                 flushPendingParkUploadsBlocking()
@@ -6685,6 +7011,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun executeServerReleaseRequest(endpoint: String, body: String, isFinalRelease: Boolean) {
+        val reqSlotTrace = try { JSONObject(body).optInt("vehicleSlot", 1) } catch (_: Exception) { 1 }.coerceIn(1, 2)
+        logDeviceTrace("DEV_RELEASE_HTTP", if (isFinalRelease) "START_FINAL" else "START_CONFIRM", mapOf("slot" to reqSlotTrace, "isFinal" to isFinalRelease))
         Thread {
             if (isFinalRelease) releaseFlushInFlight = true
             var wl: android.os.PowerManager.WakeLock? = null
@@ -6703,16 +7031,24 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 } else {
                     longArrayOf(0L, 2_500L, 4_500L)
                 }
+                var delivered = false
+                var aborted = false
+                var attemptIdx = 0
                 for (d in delays) {
+                    attemptIdx++
                     if (d > 0L) {
                         try { Thread.sleep(d) } catch (_: Exception) {}
                         val relSlotCheck = try { JSONObject(body).optInt("vehicleSlot", 1) } catch (_: Exception) { 1 }.coerceIn(1, 2)
                         if (isFinalRelease && getParkedLatLonForSlot(relSlotCheck) != null) {
+                            aborted = true
+                            logDeviceTrace("DEV_RELEASE_HTTP", "RETRY_ABORTED_SLOT_PARKED", mapOf("slot" to relSlotCheck, "attempt" to attemptIdx), flushNow = true)
                             clearPendingServerReleaseQueue()
                             break
                         }
                     }
                     var ok = false
+                    var lastHttpCode = -1
+                    var lastErr: String? = null
                     try {
                         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                             requestMethod = "POST"
@@ -6723,15 +7059,25 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                         }
                         conn.outputStream.use { it.write(body.toByteArray()) }
                         val code = conn.responseCode
+                        lastHttpCode = code
                         conn.disconnect()
                         if (code in 200..299 || code == 404) ok = true
-                    } catch (_: Exception) {}
+                    } catch (e: Exception) {
+                        lastErr = e.javaClass.simpleName
+                    }
                     if (ok) {
+                        delivered = true
                         if (isFinalRelease) {
                             clearPendingServerReleaseQueue()
                         }
+                        logDeviceTrace("DEV_RELEASE_HTTP", "HTTP_OK", mapOf("slot" to reqSlotTrace, "isFinal" to isFinalRelease, "code" to lastHttpCode, "attempt" to attemptIdx), flushNow = true)
                         break
+                    } else if (attemptIdx == 1 || attemptIdx == delays.size) {
+                        logDeviceTrace("DEV_RELEASE_HTTP", "HTTP_RETRY_ERR", mapOf("slot" to reqSlotTrace, "isFinal" to isFinalRelease, "code" to lastHttpCode, "err" to lastErr, "attempt" to attemptIdx))
                     }
+                }
+                if (!delivered && !aborted) {
+                    logDeviceTrace("DEV_RELEASE_HTTP", "ALL_RETRIES_FAILED", mapOf("slot" to reqSlotTrace, "isFinal" to isFinalRelease, "attempts" to attemptIdx), flushNow = true)
                 }
             } finally {
                 if (isFinalRelease) releaseFlushInFlight = false

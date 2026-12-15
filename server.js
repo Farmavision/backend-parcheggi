@@ -1249,6 +1249,40 @@ app.get("/api/beta/feedback", (req, res) => {
   return res.json({ feedbacks: betaFeedbacks });
 });
 
+app.post('/api/telemetry/device-trace', async (req, res) => {
+  try {
+    const userId = String(req.body?.userId || '').trim();
+    const events = Array.isArray(req.body?.events) ? req.body.events.slice(0, 60) : [];
+    if (!userId || events.length === 0) {
+      return res.json({ success: true, inserted: 0 });
+    }
+    if (!useSupabase || (await isUserDeleted(userId))) {
+      return res.json({ success: true, inserted: 0 });
+    }
+    const nowMs = Date.now();
+    const rows = events.map((ev, idx) => {
+      const rawType = String(ev?.eventType || 'DEV_EVENT').trim().toUpperCase().slice(0, 64);
+      const eventType = rawType.startsWith('DEV_') ? rawType : `DEV_${rawType}`;
+      const triggerSource = ev?.triggerSource ? String(ev.triggerSource).trim().slice(0, 64) : 'DEVICE';
+      const tsNum = Number(ev?.tsMs);
+      const validTs = Number.isFinite(tsNum) && Math.abs(nowMs - tsNum) <= 24 * 3600 * 1000 ? tsNum : (nowMs + idx);
+      const meta = ev?.meta && typeof ev.meta === 'object' ? ev.meta : {};
+      return {
+        user_id: userId,
+        event_type: eventType,
+        trigger_source: triggerSource,
+        meta,
+        created_at: new Date(validTs).toISOString(),
+      };
+    });
+    const { error } = await supabase.from('user_audit_logs').insert(rows);
+    if (error) return res.status(500).json({ error: error.message });
+    return res.json({ success: true, inserted: rows.length });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
 require('./admin_backoffice')(app, { useSupabase, supabase, getSystemSettings, processExpiredReleaseVerifications, logAuditEvent, logCreditLedger, betaFeedbacks, markUserDeleted, isUserDeleted, purgeDeletedUserRuntimeState });
 
 const registerAdminRoutes = require('./admin_routes');

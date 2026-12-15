@@ -293,7 +293,7 @@ module.exports = function registerAdminBackoffice(app, { useSupabase, supabase, 
           .select('*')
           .eq('user_id', externalUserId)
           .order('created_at', { ascending: false })
-          .limit(100);
+          .limit(250);
         if (aErr) schemaReady = false;
         else auditLogs = aData || [];
       } catch (_) {
