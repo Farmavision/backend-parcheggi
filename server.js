@@ -1122,7 +1122,6 @@ app.post('/api/user/profile', async (req, res) => {
       car_plate_encrypted: encryptedPart, car_plate_visible: visiblePart || null,
       auto_share_enabled: effectiveAutoShare,
       ...(parsedUserLevel !== null ? { user_level: parsedUserLevel } : {}),
-      is_beta_tester: Boolean(isBetaTester),
       search_radius_m: [100, 300, 500, 1000].includes(Number(searchRadiusM)) ? Number(searchRadiusM) : 500,
       home_wifi_ssid: homeWifiSsid || null, car_bluetooth_mac: carBluetoothMac || null,
       updated_at: new Date().toISOString()

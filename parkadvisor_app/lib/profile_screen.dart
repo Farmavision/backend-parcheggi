@@ -879,19 +879,17 @@ class _ProfileScreenState extends State<ProfileScreen> {
               trailing: Text('$_creditsBalance cr', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.blue.shade900)),
             ),
           ),
-          const SizedBox(height: 12),
-          Card(
-            color: Colors.amber.shade50,
-            child: Column(
-              children: [
-                SwitchListTile(
-                  secondary: Icon(Icons.science, color: Colors.amber.shade900),
-                  title: const Text('Modalità Beta Tester', style: TextStyle(fontWeight: FontWeight.bold)),
-                  subtitle: const Text('Abilita il rilascio automatico Silenzio-Assenso e azzera i costi di utilizzo.'),
-                  value: _isBetaTester,
-                  onChanged: _onBetaTesterToggled,
-                ),
-                if (_isBetaTester)
+          if (_isBetaTester) ...[
+            const SizedBox(height: 12),
+            Card(
+              color: Colors.amber.shade50,
+              child: Column(
+                children: [
+                  ListTile(
+                    leading: Icon(Icons.science, color: Colors.amber.shade900),
+                    title: const Text('Account Beta Tester', style: TextStyle(fontWeight: FontWeight.bold)),
+                    subtitle: const Text('Abilitato da Admin • Costi crediti esenti (penalità escluse).'),
+                  ),
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
                     child: SizedBox(
@@ -907,9 +905,10 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       ),
                     ),
                   ),
-              ],
+                ],
+              ),
             ),
-          ),
+          ],
           const SizedBox(height: 12),
           Card(
             elevation: 2,

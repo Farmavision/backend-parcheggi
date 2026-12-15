@@ -464,6 +464,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private var lastNearStallP1Ms: Long = 0L
     private var lastNearStallP2Ms: Long = 0L
     private var isBetaAutoLeavingSoon = false
+    private var precisionGateSuppressedForSession = false
     private var isScheduledLeavingSoon = false
     private var isScheduledWindowPinActive = false
     private var schedNextTickRunnable: Runnable? = null
@@ -4406,36 +4407,42 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             !inHomeExitAntiOverlap &&
             !awaitingGeofenceExitBeforeTrigger2
         if (!isLeavingSoonActive && isBetaAutoLeavingSoon) isBetaAutoLeavingSoon = false
+        if (precisionGateSuppressedForSession && !isLeavingSoonActive && dist >= r + 50f && loc.accuracy <= 45f) {
+            precisionGateSuppressedForSession = false
+        }
         val schedPriorityActive = isScheduledWindowPinActive || ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs)
-        if (!isOnFixedWifi() && !schedPriorityActive && canFireGeofenceTrigger && recentMove && dist <= r) {
-            if (isBetaTester()) {
-                // [BETA_GEOFENCE_V1] Precision Gate (3 fix consecutivi <= 20m) + convergenza (>= 12m) o prossimita (<= 50m)
-                if (userActivityState == STATE_MOVING) applyApproachLocationRequest(2)
-                if (isLocationFresh(loc, 15L) && loc.accuracy <= 20f && loc.time != betaLastApproachFixTime) {
-                    betaLastApproachFixTime = loc.time
-                    if (betaApproachStartDist < 0f) betaApproachStartDist = dist
-                    if (betaPrevDist >= 0f && dist > betaPrevDist + 2.5f) {
-                        // L'utente si sta allontanando rispetto al fix precedente: ricomincia sequenza
-                        betaApproachStreak = 1
-                        betaApproachStartDist = dist
-                    } else {
-                        betaApproachStreak++
-                    }
-                    betaPrevDist = dist
-                    val converged = (betaApproachStartDist - dist) >= 12f
-                    val closeEnough = dist <= 50f
-                    if (betaApproachStreak >= 3 && (converged || closeEnough)) {
-                        handleBetaAutoConfirmRelease()
-                        return
-                    }
-                } else if (isLocationFresh(loc, 15L) && loc.accuracy > 30f) {
-                    betaApproachStreak = 0
-                    betaPrevDist = -1f
-                }
-            } else {
-                if (userActivityState == STATE_MOVING) applyApproachLocationRequest(2) else stopGeofenceApproachMonitor()
+        val canRunPrecisionGate = getUserLevel() >= 3 &&
+            !precisionGateSuppressedForSession &&
+            !isLeavingSoonActive &&
+            !inHomeExitAntiOverlap &&
+            !awaitingGeofenceExitBeforeTrigger2
+        if (!isOnFixedWifi() && !schedPriorityActive && canRunPrecisionGate && recentMove && dist <= r) {
+            if (userActivityState == STATE_MOVING) applyApproachLocationRequest(2)
+            if (canFireGeofenceTrigger) {
                 triggerReleaseConfirmationPrompt()
-                return
+            }
+            // [PIONEER_PRECISION_GATE] Di serie su L3 in parallelo alla notifica 100m:
+            // se l'utente ignora la notifica e continua ad avvicinarsi, auto-conferma LEAVING_SOON senza consensi
+            if (isLocationFresh(loc, 15L) && loc.accuracy <= 20f && loc.time != betaLastApproachFixTime) {
+                betaLastApproachFixTime = loc.time
+                if (betaApproachStartDist < 0f) betaApproachStartDist = dist
+                if (betaPrevDist >= 0f && dist > betaPrevDist + 2.5f) {
+                    // L'utente si sta allontanando rispetto al fix precedente: ricomincia sequenza
+                    betaApproachStreak = 1
+                    betaApproachStartDist = dist
+                } else {
+                    betaApproachStreak++
+                }
+                betaPrevDist = dist
+                val converged = (betaApproachStartDist - dist) >= 12f
+                val closeEnough = dist <= 50f
+                if (betaApproachStreak >= 3 && (converged || closeEnough)) {
+                    handleBetaAutoConfirmRelease()
+                    return
+                }
+            } else if (isLocationFresh(loc, 15L) && loc.accuracy > 30f) {
+                betaApproachStreak = 0
+                betaPrevDist = -1f
             }
         } else if (dist > r + 15f) {
             betaApproachStreak = 0
@@ -4466,6 +4473,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 outsideRearmStreak = 0
                 cancelGracePeriodRearm()
                 promptShownForCurrentSession = false
+                precisionGateSuppressedForSession = false
                 awaitingGeofenceExitBeforeTrigger2 = false
                 armedForDeparturePrompt = true
                 prefs.edit().putBoolean("prompt_release", false).apply()
@@ -4474,11 +4482,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             outsideRearmStreak = 0
         }
         if (userActivityState == STATE_MOVING && !isOnFixedWifi()) {
+            val isL3 = getUserLevel() >= 3
             val delta = getDeltaGpsMeters()
-            val inSchedMacroEligible = !isLeavingSoonActive && dist <= ScheduledReleaseEngine.getMacroRadiusM(prefs) && ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs)
-            val nearParkedCar = dist <= (if (isBetaTester()) 180f else 120f) || inSchedMacroEligible
-            val needSpatialRearmGps = promptShownForCurrentSession && canSpatialRearmOnExit && !isLeavingSoonActive && dist in (r + 25f)..(r + 130f)
-            val allowHighAccForEta = isLeavingSoonActive || nearParkedCar || needSpatialRearmGps || (!promptShownForCurrentSession && !awaitingGeofenceExitBeforeTrigger2)
+            val inSchedMacroEligible = isL3 && !isLeavingSoonActive && dist <= ScheduledReleaseEngine.getMacroRadiusM(prefs) && ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs)
+            val nearParkedCar = isL3 && (dist <= 180f || inSchedMacroEligible)
+            val needSpatialRearmGps = isL3 && promptShownForCurrentSession && canSpatialRearmOnExit && !isLeavingSoonActive && dist in (r + 25f)..(r + 130f)
+            val allowHighAccForEta = isL3 && (isLeavingSoonActive || nearParkedCar || needSpatialRearmGps || (!promptShownForCurrentSession && !awaitingGeofenceExitBeforeTrigger2))
             val desired = if (isLeavingSoonActive || inSchedMacroEligible) {
                 2
             } else if (!allowHighAccForEta) {
@@ -5660,7 +5669,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private fun handleGeofenceEnterEvent(intent: Intent) {
         val event = GeofencingEvent.fromIntent(intent)
         if (event != null && event.hasError()) return
-        if (!hasActiveParking() || isOnFixedWifi() || isLeavingSoonActive || userActivityState == STATE_IN_CAR) return
+        if (getUserLevel() < 3 || !hasActiveParking() || isOnFixedWifi() || isLeavingSoonActive || userActivityState == STATE_IN_CAR) return
         val tr = event?.geofenceTransition ?: Geofence.GEOFENCE_TRANSITION_ENTER
         if (tr != Geofence.GEOFENCE_TRANSITION_EXIT) {
             selectNearestSlotFromGeofenceIntent(intent)
@@ -5703,6 +5712,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             if (promptShownForCurrentSession && canSpatialRearmOnExit && !pendingGraceInitialInsideCheck && d != null && d >= r + 50f && accOk) {
                 cancelGracePeriodRearm()
                 promptShownForCurrentSession = false
+                precisionGateSuppressedForSession = false
                 armedForDeparturePrompt = true
                 prefs.edit().putBoolean("prompt_release", false).apply()
             } else if (userActivityState == STATE_MOVING && promptShownForCurrentSession && canSpatialRearmOnExit) {
@@ -5729,12 +5739,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun triggerReleaseConfirmationPrompt() {
+        if (getUserLevel() < 3) return
         if (prefs.getBoolean("remote_account_deleted", false) || isOnFixedWifi() || isLeavingSoonActive || isScheduledWindowPinActive || userActivityState == STATE_IN_CAR || (isCarBtConnected && !btDeniedUntilDisconnect) || (isDeviceCharging && !chargingIgnoredUntilUnplug) || ScheduledReleaseEngine.hasImminentOrActiveOccurrence(this, prefs)) return
-        if (isBetaTester()) {
-            // [BETA_GEOFENCE_V1] I Beta Tester usano il Precision Gate GPS in evaluateDistanceToParkedCar
-            if (userActivityState == STATE_MOVING) applyApproachLocationRequest(2)
-            return
-        }
         if (fastPromptSyncInFlight) return
 
         fun deliverGeofencePromptNow() {
@@ -5802,6 +5808,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         prefs.edit().putBoolean("p2_leaving_soon", betaSlot == 2).apply()
         isLeavingSoonActive = true
         isBetaAutoLeavingSoon = true
+        precisionGateSuppressedForSession = false
         resetBetaApproachState()
         promptShownForCurrentSession = true
         homeExitPromptShownForSession = true
@@ -5886,6 +5893,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun handleUserDenyRelease() {
+        precisionGateSuppressedForSession = true
+        resetBetaApproachState()
         if (shouldRunCoTravelChecks()) sendCoTravelPingAsync("LEADER_CANCEL", bestAvailableCoTravelLocation())
         val wasLeavingSoon = isLeavingSoonActive
         val wasBetaAuto = isBetaAutoLeavingSoon
@@ -7515,7 +7524,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             Intent(ACTION_DENY_RELEASE).setPackage(packageName),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val title = "Rilascio automatico Beta attivo"
+        val title = "Pre-rilascio automatico attivo"
         val body = "Avvicinamento confermato (ETA ~$etaMin min). Tocca Annulla se non stai partendo."
         val notif = NotificationCompat.Builder(this, CHANNEL_FG)
             .setSmallIcon(android.R.drawable.ic_menu_mylocation)
