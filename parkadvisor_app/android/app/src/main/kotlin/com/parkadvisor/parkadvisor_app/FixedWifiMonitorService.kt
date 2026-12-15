@@ -509,19 +509,23 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private val consecutiveDepartureFixes = mutableListOf<NativeGpsSample>()
     private val recentRealStepTimesMs = mutableListOf<Long>()
     private val rawRunCadenceTimesMs = mutableListOf<Long>()
+    private var lastConfirmedRunMs: Long = 0L
     private fun getUserLevel(): Int = prefs.getInt("user_level", 3).coerceIn(1, 3)
     private fun isActiveJoggingBlockingGpsInCar(speedKmh: Float, nearParkedCar: Boolean, nowMs: Long): Boolean {
         if (userActivityState == STATE_IN_CAR) return false
         if (isCarBtConnected || isDeviceCharging || nearParkedCar) return false
-        if (speedKmh >= 19.0f) return false
+        if (speedKmh >= 22.0f) return false
         while (rawRunCadenceTimesMs.isNotEmpty() && (nowMs - rawRunCadenceTimesMs.first()) > 12_000L) {
             rawRunCadenceTimesMs.removeAt(0)
         }
         val s12 = rawRunCadenceTimesMs.size
-        if (s12 < 20) return false
         val s6 = rawRunCadenceTimesMs.count { (nowMs - it) <= 6_000L }
-        val s3 = rawRunCadenceTimesMs.count { (nowMs - it) <= 3_000L }
-        return s6 >= 10 && s3 >= 4
+        if (s12 >= 18 && s6 >= 8) {
+            lastConfirmedRunMs = nowMs
+            return true
+        }
+        if ((nowMs - lastConfirmedRunMs) <= 45_000L) return true
+        return s6 >= 6
     }
     private var lastHighAccGnssLockMs: Long = 0L
     private var gnssWarmupAnchorNeeded: Boolean = true
@@ -3536,7 +3540,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     private fun onHardwareStepsDetected(stepDelta: Int, eventElapsedNs: Long = SystemClock.elapsedRealtimeNanos()) {
         val now = System.currentTimeMillis()
-        repeat(stepDelta.coerceIn(1, 6)) { rawRunCadenceTimesMs.add(now) }
+        repeat(stepDelta.coerceIn(1, 20)) { rawRunCadenceTimesMs.add(now) }
         while (rawRunCadenceTimesMs.isNotEmpty() && (now - rawRunCadenceTimesMs.first()) > 12_000L) {
             rawRunCadenceTimesMs.removeAt(0)
         }
@@ -5394,10 +5398,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             isLeavingSoonActive ||
             passedThroughStall ||
             boardingWindowActive ||
-            (lastDistanceFromCarMeters != null && lastDistanceFromCarMeters!! <= max(130f, rStall + 90f))
+            (lastDistanceFromCarMeters != null && lastDistanceFromCarMeters!! <= max(45f, rStall + 15f))
         )
-        val farFromParkedCarContext = hasActiveParking() && !nearParkedCarContext &&
-            (lastDistanceFromCarMeters != null && lastDistanceFromCarMeters!! > max(180f, rStall + 140f))
+        val farFromParkedCarContext = !nearParkedCarContext && !isCarBtConnected
 
         while (recentRealStepTimesMs.isNotEmpty() && (nowWallMs - recentRealStepTimesMs.first()) > 8_000L) {
             recentRealStepTimesMs.removeAt(0)
@@ -5413,22 +5416,22 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
         val effVMin = when {
             stillCabinDepartureContext -> baseVMin
+            farFromParkedCarContext -> max(baseVMin + 10.0f, 22.0f)
             stepsLast6s >= 8 && !nearParkedCarContext -> max(baseVMin + 4.0f, baseVMin * 1.25f)
-            farFromParkedCarContext -> max(baseVMin + 2.0f, baseVMin * 1.15f)
             stepsLast6s >= 4 && !nearParkedCarContext -> max(baseVMin + 2.0f, baseVMin * 1.12f)
             else -> baseVMin
         }
         val effNReq = when {
             stillCabinDepartureContext -> baseNReq
+            farFromParkedCarContext -> max(baseNReq + 2, 4)
             stepsLast6s >= 8 && !nearParkedCarContext -> max(baseNReq + 2, 4)
-            farFromParkedCarContext -> max(baseNReq + 1, 3)
             stepsLast6s >= 4 && !nearParkedCarContext -> max(baseNReq + 1, 3)
             else -> baseNReq
         }
         val effDMin = when {
             stillCabinDepartureContext -> baseDMin
+            farFromParkedCarContext -> max(baseDMin, 50f)
             stepsLast6s >= 8 && !nearParkedCarContext -> max(baseDMin + 8f, 32f)
-            farFromParkedCarContext -> max(baseDMin, 30f)
             stepsLast6s >= 4 && !nearParkedCarContext -> max(baseDMin + 4f, 28f)
             else -> baseDMin
         }
@@ -5480,9 +5483,11 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             val anchorDisp = if (preDepartureAnchorLat != null && preDepartureAnchorLon != null && anchorAgeMs <= 120_000L) {
                 distanceMetersBetween(preDepartureAnchorLat!!, preDepartureAnchorLon!!, loc.latitude, loc.longitude)
             } else 0f
-            val netDisplacementOk = max(stallDisp, anchorDisp) >= effDMin
+            val effectiveDisp = if (nearParkedCarContext) max(stallDisp, anchorDisp) else max(anchorDisp, seriesChordM)
+            val netDisplacementOk = effectiveDisp >= effDMin
+            val minSpanSec = if (farFromParkedCarContext) 6.0f else 1.2f
 
-            if (spanSec >= 1.2f && avgSpeedKmh >= effVMin && antiZigzagOk && netDisplacementOk) {
+            if (spanSec >= minSpanSec && avgSpeedKmh >= effVMin && antiZigzagOk && netDisplacementOk) {
                 if (userActivityState != STATE_IN_CAR && !carPromptShownInCurrentBout && !isGpsInCarBlockedByRecentDeny()) {
                     carPromptShownInCurrentBout = true
                     clearCabinBoardingWindow(consumeStillSession = true)
