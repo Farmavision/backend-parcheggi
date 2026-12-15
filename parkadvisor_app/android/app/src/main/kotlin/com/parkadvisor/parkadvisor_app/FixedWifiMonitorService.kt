@@ -507,6 +507,21 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private val recentMotionSamples = mutableListOf<NativeGpsSample>()
     private val consecutiveDepartureFixes = mutableListOf<NativeGpsSample>()
     private val recentRealStepTimesMs = mutableListOf<Long>()
+    private val rawRunCadenceTimesMs = mutableListOf<Long>()
+    private fun getUserLevel(): Int = prefs.getInt("user_level", 3).coerceIn(1, 3)
+    private fun isActiveJoggingBlockingGpsInCar(speedKmh: Float, nearParkedCar: Boolean, nowMs: Long): Boolean {
+        if (userActivityState == STATE_IN_CAR) return false
+        if (isCarBtConnected || isDeviceCharging || nearParkedCar) return false
+        if (speedKmh >= 19.0f) return false
+        while (rawRunCadenceTimesMs.isNotEmpty() && (nowMs - rawRunCadenceTimesMs.first()) > 12_000L) {
+            rawRunCadenceTimesMs.removeAt(0)
+        }
+        val s12 = rawRunCadenceTimesMs.size
+        if (s12 < 20) return false
+        val s6 = rawRunCadenceTimesMs.count { (nowMs - it) <= 6_000L }
+        val s3 = rawRunCadenceTimesMs.count { (nowMs - it) <= 3_000L }
+        return s6 >= 10 && s3 >= 4
+    }
     private var lastHighAccGnssLockMs: Long = 0L
     private var gnssWarmupAnchorNeeded: Boolean = true
     private var preDepartureAnchorLat: Double? = null
@@ -2183,6 +2198,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         startPassiveInCarLocation()
         transitionUserState(STATE_IN_CAR)
 
+        if (getUserLevel() < 3) {
+            inCarDepartureConfirmedForSession = true
+            persistAndBroadcastState(forceNotification = false)
+            return
+        }
+
         if (inCarDepartureConfirmedForSession || departureCountdownRemainingSec > 0) {
             logDeviceTrace("DEV_CD_MORATORIUM_SKIP", source.uppercase(), mapOf("inCarConf" to inCarDepartureConfirmedForSession, "remSec" to departureCountdownRemainingSec, "btConn" to isCarBtConnected, "charging" to isDeviceCharging, "spd" to getRecentVehicleSpeedKmh()))
             persistAndBroadcastState(forceNotification = false)
@@ -2363,6 +2384,10 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun syncScheduledWindowEmptyPin() {
+        if (getUserLevel() < 3) {
+            clearScheduledStageOneState()
+            return
+        }
         if (!hasActiveParking()) {
             if (isScheduledWindowPinActive) {
                 ScheduledReleaseEngine.consumeActiveWindowForManualRelease(this, prefs)
@@ -3510,6 +3535,10 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     private fun onHardwareStepsDetected(stepDelta: Int, eventElapsedNs: Long = SystemClock.elapsedRealtimeNanos()) {
         val now = System.currentTimeMillis()
+        repeat(stepDelta.coerceIn(1, 6)) { rawRunCadenceTimesMs.add(now) }
+        while (rawRunCadenceTimesMs.isNotEmpty() && (now - rawRunCadenceTimesMs.first()) > 12_000L) {
+            rawRunCadenceTimesMs.removeAt(0)
+        }
         val anyHighAccGps = gpsHighAccuracyActive || movingGpsVerifyActive || approachMonitorMode == 2
         // Se siamo già in marcia sopra Vmin con GPS attivo (e fuori In Auto), ignora i colpi di sospensione/pavé come passi
         if (userActivityState != STATE_IN_CAR && !isOnFixedWifi() && anyHighAccGps && currentSpeedKmh >= max(9.5f, getVMinRipartenzaKmh())) {
@@ -4149,7 +4178,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         resetAnchoredStepsCounter()
         anchoredStationaryState = null
 
-        if (reliableVehicleMotion) {
+        val nearForJogCheck = hasActiveParking() && (isLeavingSoonActive || passedThroughStall || (lastDistanceFromCarMeters != null && lastDistanceFromCarMeters!! <= 130f))
+        if (reliableVehicleMotion && !isActiveJoggingBlockingGpsInCar(vIst, nearForJogCheck, System.currentTimeMillis())) {
             clearCabinBoardingWindow(consumeStillSession = true)
             stopNoStepGpsWindow()
             noStepGpsCycleCount = 0
@@ -5365,26 +5395,31 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
         val stepsLast6s = recentRealStepTimesMs.count { (nowWallMs - it) <= 6_000L }
 
+        if (isActiveJoggingBlockingGpsInCar(dopplerKmh, nearParkedCarContext, nowWallMs)) {
+            consecutiveDepartureFixes.clear()
+            return dopplerKmh
+        }
+
         val stillCabinDepartureContext = (userActivityState == STATE_STILL && nearParkedCarContext && stepsLast6s == 0)
 
         val effVMin = when {
             stillCabinDepartureContext -> baseVMin
-            farFromParkedCarContext -> max(baseVMin + 2.0f, baseVMin * 1.15f)
             stepsLast6s >= 8 && !nearParkedCarContext -> max(baseVMin + 4.0f, baseVMin * 1.25f)
+            farFromParkedCarContext -> max(baseVMin + 2.0f, baseVMin * 1.15f)
             stepsLast6s >= 4 && !nearParkedCarContext -> max(baseVMin + 2.0f, baseVMin * 1.12f)
             else -> baseVMin
         }
         val effNReq = when {
             stillCabinDepartureContext -> baseNReq
-            farFromParkedCarContext -> max(baseNReq + 1, 3)
             stepsLast6s >= 8 && !nearParkedCarContext -> max(baseNReq + 2, 4)
+            farFromParkedCarContext -> max(baseNReq + 1, 3)
             stepsLast6s >= 4 && !nearParkedCarContext -> max(baseNReq + 1, 3)
             else -> baseNReq
         }
         val effDMin = when {
             stillCabinDepartureContext -> baseDMin
-            farFromParkedCarContext -> max(baseDMin, 30f)
             stepsLast6s >= 8 && !nearParkedCarContext -> max(baseDMin + 8f, 32f)
+            farFromParkedCarContext -> max(baseDMin, 30f)
             stepsLast6s >= 4 && !nearParkedCarContext -> max(baseDMin + 4f, 28f)
             else -> baseDMin
         }
@@ -5753,6 +5788,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun handleBetaAutoConfirmRelease() {
+        if (getUserLevel() < 3) return
         if (isScheduledWindowPinActive || ScheduledReleaseEngine.hasImminentOrActiveOccurrence(this, prefs)) return
         lastLocalConfirmReleaseMs = System.currentTimeMillis()
         prefs.edit().putBoolean("prompt_release", false).apply()
