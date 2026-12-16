@@ -178,7 +178,10 @@ module.exports = function registerCoTravelRoutes(app, deps) {
           Object.assign(sess, { leaderUserId: leaderId, leaderName, dormantUserId: dormantId, triggerType, isScheduled: Boolean(isScheduled) && !isInCar, leaderLastHeartbeatMs: now, updatedAtMs: now });
           if (isInCar && !sess.leaderInCarAtMs) sess.leaderInCarAtMs = now;
         }
-        if (sess.mode === 'CO_WATCH' && (!sess.isScheduled || isInCar)) {
+        const tDormant = userTelemetry.get(dormantId);
+        const dormantInCar = Boolean(tDormant && tDormant.activityState === 'inCar' && (now - (tDormant.updatedAtMs || 0)) <= 180_000);
+        const leaderInCar = Boolean(isInCar || (sess.leaderInCarAtMs && sess.leaderInCarAtMs > 0));
+        if (sess.mode === 'CO_WATCH' && !dormantInCar && leaderInCar && (!sess.isScheduled || isInCar)) {
           const ev = evaluateCanPromote(sess, dSgancioM);
           if (ev.canPromote) {
             sess.mode = 'CO_MOVING'; sess.dormantAttachedAtMs = now; sess.updatedAtMs = now;
@@ -216,6 +219,7 @@ module.exports = function registerCoTravelRoutes(app, deps) {
         for (const s of ls) {
           s.leaderLastHeartbeatMs = now; s.updatedAtMs = now;
           if (event === 'IN_CAR' || b.activityState === 'inCar') {
+            s.leaderStillSinceMs = 0;
             if (!s.leaderInCarAtMs) s.leaderInCarAtMs = now;
             s.isScheduled = false;
             if ((s.mode === 'CO_WATCH' || s.mode === 'CO_PARKED_TOGETHER') && evaluateCanPromote(s, dSgancioM).canPromote) {
@@ -224,14 +228,18 @@ module.exports = function registerCoTravelRoutes(app, deps) {
           } else if (event === 'PARKED') {
             if (s.mode === 'CO_MOVING') s.mode = 'CO_PARKED_TOGETHER';
             else if (s.mode === 'CO_WATCH') sessions.delete(pairKey(s.leaderUserId, s.dormantUserId));
+          } else if (b.activityState === 'still' && s.mode === 'CO_MOVING') {
+            if (!s.leaderStillSinceMs) s.leaderStillSinceMs = now;
+            if ((now - s.leaderStillSinceMs) > 60_000) sessions.delete(pairKey(s.leaderUserId, s.dormantUserId));
           }
         }
-      } else if (event === 'IN_CAR') {
-        await onLeaderReleaseEvent({ userId: uid, triggerType: 'IN_CAR', vehicleId: b.vehicleId || null, lat: b.lat, lon: b.lon, isScheduled: false });
       }
       const d = findActiveSessionForDormant(uid);
       if (d) {
-        if (d.mode === 'CO_WATCH' && !b.onFixedWifi && evaluateCanPromote(d, dSgancioM).canPromote) { d.mode = 'CO_MOVING'; d.dormantAttachedAtMs = now; d.updatedAtMs = now; }
+        const tLead = userTelemetry.get(d.leaderUserId);
+        const leadStuckStill = d.mode === 'CO_MOVING' && ((tLead && tLead.activityState === 'still' && (now - (d.leaderLastHeartbeatMs || 0)) > 60_000) || (now - (d.leaderLastHeartbeatMs || 0)) > 180_000);
+        if (leadStuckStill) { sessions.delete(pairKey(d.leaderUserId, uid)); return res.json({ success: true, dSgancioM, role: 'NONE', coState: 'NONE', coMoving: false }); }
+        if (d.mode === 'CO_WATCH' && !b.onFixedWifi && b.activityState !== 'inCar' && (d.leaderInCarAtMs || 0) > 0 && evaluateCanPromote(d, dSgancioM).canPromote) { d.mode = 'CO_MOVING'; d.dormantAttachedAtMs = now; d.updatedAtMs = now; }
         return res.json({ success: true, dSgancioM, role: 'DORMANT', coState: d.mode, coMoving: d.mode === 'CO_MOVING' || d.mode === 'CO_PARKED_TOGETHER', leaderUserId: d.leaderUserId, leaderName: d.leaderName, leaderInCarAtMs: d.leaderInCarAtMs || 0 });
       }
       const partners = await getSharedPartners(uid);

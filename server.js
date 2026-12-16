@@ -488,7 +488,6 @@ app.get('/api/parking/nearby', async (req, res) => {
     };
     const nowMs = Date.now();
     const activeRows = rows.filter(r => {
-      if (r.user_id && level1OwnerSet.has(r.user_id)) return false;
       if (r.status !== 'FREE' || !r.updated_at) return true;
       return Math.max(0, nowMs - parseUtcMs(r.updated_at)) < totalFreeWindowMs;
     });
@@ -517,7 +516,8 @@ app.get('/api/parking/nearby', async (req, res) => {
         }
       } catch (_) {}
     }
-    const formatted = cleanRows.map(r => ({
+    const visibleRows = cleanRows.filter(r => !(r.user_id && level1OwnerSet.has(r.user_id)));
+    const formatted = visibleRows.map(r => ({
       id: r.id, userId: r.user_id, latitude: r.latitude, longitude: r.longitude,
       status: r.status,
       isBetaTester: betaOwnerSet.has(r.user_id),

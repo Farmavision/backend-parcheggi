@@ -3158,6 +3158,22 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         if (decl == 1 || decl == 2) return getParkedLatLonForSlot(decl) != null
         val drv = getPersistedLastDrivenVehicleSlot()
         if ((drv == 1 || drv == 2) && getParkedLatLonForSlot(drv) == null) return false
+        val candSlot = resolveActualDepartingSlot()
+        val candCoords = getParkedLatLonForSlot(candSlot) ?: return false
+        val nowMs = System.currentTimeMillis()
+        val nearCand = if (candSlot == 2) (nowMs - lastNearStallP2Ms) <= 300_000L else (nowMs - lastNearStallP1Ms) <= 300_000L
+        if (!nearCand) {
+            val refLoc = listOfNotNull(
+                inCarBoardingLocation?.takeIf { (nowMs - inCarBoardingMs) <= 180_000L && it.accuracy <= 65f },
+                lastSlowOriginLocation?.takeIf { (nowMs - lastSlowOriginMs) <= 180_000L && it.accuracy <= 65f },
+                lastKnownUserLocation?.takeIf { isLocationFresh(it, 120L) && it.accuracy <= 80f }
+            ).firstOrNull()
+            if (refLoc != null) {
+                val dCand = distanceMetersBetween(refLoc.latitude, refLoc.longitude, candCoords.first, candCoords.second)
+                val maxDepDist = max(140f, getRProssimitaStalloM().toFloat() + 110f)
+                if (dCand > maxDepDist) return false
+            }
+        }
         return true
     }
 
@@ -4353,6 +4369,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun evaluateDistanceToParkedCar(loc: Location) {
+        lastKnownUserLocation = loc
         val coords = getParkedLatLon() ?: run {
             lastDistanceFromCarMeters = null; stopGeofenceApproachMonitor(); return
         }
@@ -4987,6 +5004,20 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 persistAndBroadcastState(forceNotification = false)
                 return
             }
+            val walkRef = latest ?: p1
+            val passWalkM = if (walkRef != null) distanceMetersBetween(passive.latitude, passive.longitude, walkRef.lat, walkRef.lon) else 0f
+            val passElapsedSec = ((SystemClock.elapsedRealtimeNanos() - canaleCT0Ns) / 1_000_000_000.0f).coerceAtLeast(0.1f)
+            val passPostSteps = max(0, canaleCTotalSteps - canaleCNPreSteps)
+            val passGpsWalkOk = walkRef != null && passWalkM >= 6.0f && (passPostSteps >= 2 || canaleCTotalSteps >= 12) && latestSpd < 6.5f && passElapsedSec >= 4.5f
+            val passIndoorWalkOk = forceCommit && walkRef == null && canaleCTotalSteps >= 22 && passElapsedSec >= 12.0f && latestSpd < 4.0f
+            if (!passGpsWalkOk && !passIndoorWalkOk) {
+                if (forceCommit) {
+                    logDeviceTrace("DEV_CANALE_C_ABORT", "PASSIVE_NO_WALK", mapOf("steps" to canaleCTotalSteps, "walkM" to passWalkM.toInt(), "spd" to latestSpd))
+                    stopParkingCaptureSession()
+                    persistAndBroadcastState(forceNotification = false)
+                }
+                return
+            }
             exitInCarAfterConfirmedWalkParking()
             finalizeAutoParkingSpot(
                 lat = passive.latitude,
@@ -5012,9 +5043,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             if (!forceCommit) return
             val fb = captureBestFix
             val nowNs = SystemClock.elapsedRealtimeNanos()
+            val p1NullElapsedSec = ((nowNs - canaleCT0Ns) / 1_000_000_000.0f).coerceAtLeast(0.1f)
             val freshSlowFix = fb != null &&
                 (nowNs - fb.elapsedRealtimeNanos) <= 10_000_000_000L &&
-                (!fb.hasSpeed() || (fb.speed * 3.6f) < 8.0f)
+                (!fb.hasSpeed() || (fb.speed * 3.6f) < 4.0f) &&
+                canaleCTotalSteps >= 22 &&
+                p1NullElapsedSec >= 12.0f
             if (freshSlowFix && fb != null) {
                 exitInCarAfterConfirmedWalkParking()
                 finalizeAutoParkingSpot(
@@ -5099,6 +5133,17 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             }
         }
 
+        val walkElapsedSec = ((SystemClock.elapsedRealtimeNanos() - canaleCT0Ns) / 1_000_000_000.0f).coerceAtLeast(0.1f)
+        val stepRate = canaleCTotalSteps.toFloat() / walkElapsedSec
+        val realWalkOk = nPost >= 3 && netWalkM >= 5.5f && effCheckSpd < 6.5f && walkElapsedSec >= 5.0f && stepRate <= 3.5f
+        if (!realWalkOk) {
+            if (forceCommit) {
+                logDeviceTrace("DEV_CANALE_C_ABORT", "INSUFFICIENT_WALK", mapOf("steps" to canaleCTotalSteps, "nPost" to nPost, "netWalkM" to netWalkM.toInt(), "spd" to effCheckSpd))
+                stopParkingCaptureSession()
+                persistAndBroadcastState(forceNotification = false)
+            }
+            return
+        }
         val savedNPre = canaleCNPreSteps
         exitInCarAfterConfirmedWalkParking()
         finalizeAutoParkingSpot(
