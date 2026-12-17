@@ -38,6 +38,45 @@ Widget buildMapSpotBadge(Color color, {int? mins, bool showP = false, String? cu
   );
 }
 
+class _SyncingSpotBadge extends StatefulWidget {
+  final Color color;
+  const _SyncingSpotBadge({super.key, required this.color});
+  @override
+  State<_SyncingSpotBadge> createState() => _SyncingSpotBadgeState();
+}
+
+class _SyncingSpotBadgeState extends State<_SyncingSpotBadge> with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl;
+  late final Animation<double> _turns;
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = AnimationController(vsync: this, duration: const Duration(milliseconds: 1400))..repeat();
+    _turns = Tween<double>(begin: 1.0, end: 0.0).animate(_ctrl);
+  }
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: BoxDecoration(
+        color: widget.color,
+        shape: BoxShape.circle,
+        border: Border.all(color: Colors.white, width: 2.5),
+        boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 4)],
+      ),
+      alignment: Alignment.center,
+      child: RotationTransition(
+        turns: _turns,
+        child: const Icon(Icons.sync, color: Colors.white, size: 22),
+      ),
+    );
+  }
+}
+
 class _BlinkingSpotBadge extends StatefulWidget {
   final Color color;
   final bool showP;
@@ -112,7 +151,7 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
         _tStalloForseLiberoSec = (p.getInt('t_stallo_forselibero_sec') ?? 120).clamp(10, 900);
       });
     });
-    _pollingTimer = Timer.periodic(const Duration(seconds: 15), (_) => _fetchSpots(silent: true));
+    _pollingTimer = Timer.periodic(const Duration(seconds: 5), (_) => _fetchSpots(silent: true));
     _visualTickTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted && _spots.isNotEmpty) setState(() {});
     });
@@ -230,6 +269,9 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
     for (final raw in _spots) {
       if (raw is Map<String, dynamic> && raw['id']?.toString() == spotId) {
         targetSpot = raw;
+        if (raw['status'] == 'RELEASING') {
+          return;
+        }
         if (raw['status'] == 'LEAVING_SOON') {
           final int? rEta = (raw['availableInMinutes'] as num?)?.toInt();
           if (rEta == null || rEta <= 0) {
@@ -350,12 +392,21 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
       final pLat = widget.sensorEngine.parkedLat;
       final pLon = widget.sensorEngine.parkedLon;
       if (pLat != null && pLon != null && Geolocator.distanceBetween(sLat, sLon, pLat, pLon) < -1.0) continue;
+      final bool isReleasing = spot['status'] == 'RELEASING';
+      if (isReleasing) {
+        final int ttlSec = (spot['releasingTtlSec'] as num?)?.toInt() ?? 25;
+        if (DateTime.now().difference(_spotsFetchedAt).inSeconds > ttlSec) {
+          continue;
+        }
+      }
       final bool isLeaving = spot['status'] == 'LEAVING_SOON';
       final int? rawEta = (spot['availableInMinutes'] as num?)?.toInt();
       final int? etaMin = (isLeaving && rawEta != null && rawEta > 0) ? rawEta : null;
       Widget spotBadge;
       final bool winConfirmed = spot['windowConfirmed'] != false;
-      if (isLeaving) {
+      if (isReleasing) {
+        spotBadge = _SyncingSpotBadge(key: ValueKey('sync_${spot['id']}'), color: Colors.green.shade600);
+      } else if (isLeaving) {
         if (etaMin != null) {
           spotBadge = buildMapSpotBadge(Colors.orange.shade600, mins: etaMin);
         } else if (!winConfirmed) {
@@ -394,7 +445,20 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
         width: 46,
         height: 46,
         child: GestureDetector(
-          onTap: () => _showConfirmDialog(spot['id'].toString()),
+          onTap: () {
+            if (isReleasing) {
+              ScaffoldMessenger.of(context).hideCurrentSnackBar();
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: const Text('Stallo in fase di liberazione: attendi la P verde lampeggiante per prenotare.'),
+                  backgroundColor: Colors.green.shade700,
+                  duration: const Duration(seconds: 3),
+                ),
+              );
+              return;
+            }
+            _showConfirmDialog(spot['id'].toString());
+          },
           child: spotBadge,
         ),
       ));

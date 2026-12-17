@@ -235,6 +235,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private var chargingIgnoredUntilUnplug = false
     private var chargingSessionHandled = false
     private var departureCountdownRemainingSec = 0
+    private var countdownPreReleaseSentSlot = 0
+    private var countdownPreReleaseSeq = 0L
     private var departureTriggerSource = ""
     private var inCarDepartureConfirmedForSession = false
     private var departureCountdownRunnable: Runnable? = null
@@ -2131,9 +2133,58 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }.start()
     }
 
+    private fun notifyServerCountdownPreRelease(
+        start: Boolean,
+        slot: Int,
+        seq: Long,
+        countdownSec: Int = 10,
+        source: String = "",
+        reason: String = ""
+    ) {
+        val uid = resolveActiveUserId()
+        if (uid.isBlank() || slot !in 1..2) return
+        val endpoint = if (start) {
+            "https://parknow-api.onrender.com/api/parking/countdown-start"
+        } else {
+            "https://parknow-api.onrender.com/api/parking/countdown-cancel"
+        }
+        val payload = JSONObject().apply {
+            put("userId", uid)
+            put("vehicleSlot", slot)
+            put("clientSeq", seq)
+            if (start) {
+                put("countdownSec", countdownSec)
+                put("triggerSource", source.ifEmpty { "GPS" }.uppercase())
+            } else {
+                put("reason", reason.ifEmpty { "STOP" })
+            }
+        }.toString()
+        Thread {
+            try {
+                val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    setRequestProperty("Content-Type", "application/json")
+                    doOutput = true
+                    connectTimeout = 5000
+                    readTimeout = 5000
+                }
+                conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+                conn.responseCode
+                conn.disconnect()
+            } catch (_: Exception) {}
+        }.start()
+    }
+
     private fun stopDepartureCountdown(clearNotif: Boolean = true, reason: String = "STOP") {
         val prevRem = departureCountdownRemainingSec
         val prevSrc = departureTriggerSource
+        val prevPreSlot = countdownPreReleaseSentSlot
+        val prevPreSeq = countdownPreReleaseSeq
+        countdownPreReleaseSentSlot = 0
+        countdownPreReleaseSeq = 0L
+        if (prevPreSlot in 1..2 && reason != "COMPLETED") {
+            notifyServerCountdownPreRelease(start = false, slot = prevPreSlot, seq = prevPreSeq, reason = reason)
+        }
         departureCountdownRunnable?.let { handler.removeCallbacks(it) }
         departureCountdownRunnable = null
         departureCountdownRemainingSec = 0
@@ -2223,6 +2274,36 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             baseCountdown
         }
         departureCountdownEndElapsedMs = SystemClock.elapsedRealtime() + (departureCountdownRemainingSec * 1000L)
+        if (hasActiveParking() && isAutoShareEnabled() && !isOnFixedWifi()) {
+            val preSlot = when {
+                declaredLeavingSlot == 1 || declaredLeavingSlot == 2 -> declaredLeavingSlot
+                else -> resolveActualDepartingSlot()
+            }
+            val preCoords = if (preSlot in 1..2) getParkedLatLonForSlot(preSlot) else null
+            val uLoc = lastKnownUserLocation
+            val nearPreSlotNow = preCoords != null && (
+                isLeavingSoonActive ||
+                passedThroughStall ||
+                (source == "bt" && connectedCarBtSlot == preSlot) ||
+                isCabinBoardingWindowActive() ||
+                (uLoc != null && isLocationFresh(uLoc, 45L) &&
+                    preCoords.let { (sLat, sLon) ->
+                        distanceMetersBetween(sLat, sLon, uLoc.latitude, uLoc.longitude)
+                    } <= max(120f, getDSgancioM().toFloat() + 40f))
+            )
+            if (preSlot in 1..2 && preCoords != null && getPersistedTripReleasedSlot() != preSlot && nearPreSlotNow) {
+                val seq = System.currentTimeMillis()
+                countdownPreReleaseSentSlot = preSlot
+                countdownPreReleaseSeq = seq
+                notifyServerCountdownPreRelease(
+                    start = true,
+                    slot = preSlot,
+                    seq = seq,
+                    countdownSec = departureCountdownRemainingSec,
+                    source = source
+                )
+            }
+        }
         acquireDepartureCountdownWakeLock((departureCountdownRemainingSec + 15) * 1000L)
         logDeviceTrace("DEV_CD_START", source.uppercase(), mapOf("sec" to departureCountdownRemainingSec, "btConn" to isCarBtConnected, "btSlot" to connectedCarBtSlot, "charging" to isDeviceCharging, "leavingSoon" to isLeavingSoonActive, "activeSlot" to activeTargetVehicleSlot, "declSlot" to declaredLeavingSlot, "spd" to getRecentVehicleSpeedKmh()))
         wakeScreenForDepartureAlert()
@@ -2252,6 +2333,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     private fun completeDepartureCountdownAutoAccept() {
         val completedSrc = departureTriggerSource.ifEmpty { "UNKNOWN" }
+        val preSlotBeforeComplete = countdownPreReleaseSentSlot
+        val preSeqBeforeComplete = countdownPreReleaseSeq
         stopDepartureCountdown(clearNotif = true, reason = "COMPLETED")
         inCarDepartureConfirmedForSession = true
         gpsRestingAfterAnalysis = true
@@ -2263,6 +2346,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             completeAutomaticVehicleDeparture()
             inCarDepartureConfirmedForSession = true
         } else {
+            if (preSlotBeforeComplete in 1..2) {
+                notifyServerCountdownPreRelease(start = false, slot = preSlotBeforeComplete, seq = preSeqBeforeComplete, reason = "NO_AUTO_RELEASE")
+            }
             ensureAlreadyReleasedSlotSyncedOnDeparture()
             persistAndBroadcastState(forceNotification = true)
         }
@@ -4443,8 +4529,13 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 triggerReleaseConfirmationPrompt()
             }
             // [PIONEER_PRECISION_GATE] Di serie su L3 in parallelo alla notifica 100m:
-            // se l'utente ignora la notifica e continua ad avvicinarsi, auto-conferma LEAVING_SOON senza consensi
-            if (isLocationFresh(loc, 15L) && loc.accuracy <= 20f && loc.time != betaLastApproachFixTime) {
+            // se l'utente ignora la notifica e continua ad avvicinarsi entro la micro-geofence parametrica,
+            // auto-conferma LEAVING_SOON (bloccato durante il periodo di grazia post-parcheggio/annullamento)
+            if (graceRearmRunnable != null) {
+                betaApproachStreak = 0
+                betaApproachStartDist = -1f
+                betaPrevDist = -1f
+            } else if (isLocationFresh(loc, 15L) && loc.accuracy <= 20f && loc.time != betaLastApproachFixTime) {
                 betaLastApproachFixTime = loc.time
                 if (betaApproachStartDist < 0f) betaApproachStartDist = dist
                 if (betaPrevDist >= 0f && dist > betaPrevDist + 2.5f) {
@@ -4455,9 +4546,10 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                     betaApproachStreak++
                 }
                 betaPrevDist = dist
-                val converged = (betaApproachStartDist - dist) >= 12f
-                val closeEnough = dist <= 50f
-                if (betaApproachStreak >= 3 && (converged || closeEnough)) {
+                val rMicro = getRProssimitaStalloM().toFloat()
+                val converged = (betaApproachStartDist - dist) >= 8f
+                val veryClose = dist <= min(15f, rMicro * 0.5f) && ((betaApproachStartDist - dist) >= 3f || dist <= 8f)
+                if (betaApproachStreak >= 3 && dist <= rMicro && (converged || veryClose)) {
                     handleBetaAutoConfirmRelease()
                     return
                 }
@@ -5032,6 +5124,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                     p1Lat = p1?.lat ?: passive.latitude,
                     p1Lon = p1?.lon ?: passive.longitude,
                     nPre = canaleCNPreSteps,
+                    nPost = passPostSteps,
+                    netWalkM = passWalkM,
                     accuracyM = passive.accuracy,
                     speedKmh = latestSpd
                 )
@@ -5496,20 +5590,35 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             val spanSec = (lastFix.timestampMs - firstFix.timestampMs) / 1000.0f
             val avgSpeedKmh = consecutiveDepartureFixes.map { it.speedKmh }.average().toFloat()
 
-            // Regola 3 (anti-zigzag semplificata sull'intera serie recente): scarta rimbalzi sul posto
+            // Regola 3 (anti-zigzag): vicino allo stallo valuta gli ultimi campioni della partenza attiva
+            // (almeno 3 punti entro 8s anche con N=2), escludendo drift da fermo e retromarcia iniziale
+            val zigSamples: List<NativeGpsSample> = if (nearParkedCarContext) {
+                val targetCount = max(consecutiveDepartureFixes.size, 3)
+                val tail = ArrayList<NativeGpsSample>(targetCount)
+                for (i in recentMotionSamples.indices.reversed()) {
+                    val s = recentMotionSamples[i]
+                    if ((fixMs - s.timestampMs) > 8_000L) break
+                    tail.add(s)
+                    if (tail.size >= targetCount) break
+                }
+                tail.reverse()
+                if (tail.size >= 2) tail else consecutiveDepartureFixes
+            } else {
+                recentMotionSamples
+            }
             var seriesPathM = 0f
-            for (i in 1 until recentMotionSamples.size) {
+            for (i in 1 until zigSamples.size) {
                 seriesPathM += distanceMetersBetween(
-                    recentMotionSamples[i - 1].lat, recentMotionSamples[i - 1].lon,
-                    recentMotionSamples[i].lat, recentMotionSamples[i].lon
+                    zigSamples[i - 1].lat, zigSamples[i - 1].lon,
+                    zigSamples[i].lat, zigSamples[i].lon
                 )
             }
-            val seriesFirst = recentMotionSamples.firstOrNull()
+            val seriesFirst = zigSamples.firstOrNull()
             val seriesChordM = if (seriesFirst != null) {
                 distanceMetersBetween(seriesFirst.lat, seriesFirst.lon, loc.latitude, loc.longitude)
             } else 0f
-            val minSeriesChordM = max(10f, effDMin * 0.40f)
-            val antiZigzagOk = (recentMotionSamples.size < 2) || (
+            val minSeriesChordM = if (nearParkedCarContext) (if (effNReq <= 2) 4.0f else 6.0f) else max(10f, effDMin * 0.40f)
+            val antiZigzagOk = (zigSamples.size < 2) || (
                 seriesChordM >= minSeriesChordM &&
                 (seriesPathM <= 1.0f || (seriesChordM / seriesPathM) >= 0.65f)
             )
@@ -5529,8 +5638,17 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 distanceMetersBetween(preDepartureAnchorLat!!, preDepartureAnchorLon!!, loc.latitude, loc.longitude)
             } else 0f
             val effectiveDisp = if (nearParkedCarContext) max(stallDisp, anchorDisp) else max(anchorDisp, seriesChordM)
-            val netDisplacementOk = effectiveDisp >= effDMin
-            val minSpanSec = if (farFromParkedCarContext) 6.0f else 1.2f
+            val reqDispM = if (nearParkedCarContext && avgSpeedKmh >= max(baseVMin + 4.0f, 14.0f)) {
+                min(effDMin, max(15f, effDMin * 0.70f))
+            } else {
+                effDMin
+            }
+            val netDisplacementOk = effectiveDisp >= reqDispM
+            val minSpanSec = when {
+                farFromParkedCarContext -> 6.0f
+                nearParkedCarContext && effNReq <= 2 -> 0.8f
+                else -> 1.2f
+            }
 
             if (spanSec >= minSpanSec && avgSpeedKmh >= effVMin && antiZigzagOk && netDisplacementOk) {
                 if (userActivityState != STATE_IN_CAR && !carPromptShownInCurrentBout && !isGpsInCarBlockedByRecentDeny()) {

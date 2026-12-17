@@ -162,6 +162,14 @@ module.exports = function registerParkingRoutes(app, { useSupabase, supabase, db
           return res.status(403).json({ error: 'Servizio non ancora attivo in questa zona' });
         }
       }
+      const pendingMap = app.locals.pendingCountdownReleases;
+      if (pendingMap && pendingMap.has(String(spot.id))) {
+        const pInfo = pendingMap.get(String(spot.id));
+        if (pInfo && pInfo.expiresAtMs > Date.now()) {
+          return res.status(409).json({ error: 'Stallo in fase di liberazione: attendi la P verde lampeggiante.', notBookableYet: true });
+        }
+        pendingMap.delete(String(spot.id));
+      }
       if (spot.status !== 'FREE' && spot.status !== 'LEAVING_SOON') {
         return res.status(409).json({ error: 'Stallo non più disponibile' });
       }

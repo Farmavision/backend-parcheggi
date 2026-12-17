@@ -224,7 +224,11 @@ function purgeDeletedUserRuntimeState(externalUserId, spotIds = []) {
   } catch (_) {}
   try {
     if (typeof finalGraceGrantedSpots !== 'undefined' && finalGraceGrantedSpots) {
-      for (const sid of spotIds) finalGraceGrantedSpots.delete(sid);
+      for (const sid of spotIds) {
+        finalGraceGrantedSpots.delete(sid);
+        betaAutoLeavingSpots.delete(String(sid));
+        pendingCountdownReleases.delete(String(sid));
+      }
     }
   } catch (_) {}
 }
@@ -307,6 +311,28 @@ async function ensureAndAdjustUserCredits(externalUserId, deltaAmount, transacti
 
 const activeApproachTracker = new Map();
 const finalGraceGrantedSpots = new Set();
+const betaAutoLeavingSpots = new Set();
+const pendingCountdownReleases = new Map();
+const lastCancelledCountdownSeqByUser = new Map();
+function pruneExpiredPendingCountdownReleases(nowMs = Date.now()) {
+  for (const [sid, info] of pendingCountdownReleases.entries()) {
+    if (!info || info.expiresAtMs <= nowMs) pendingCountdownReleases.delete(sid);
+  }
+  for (const [uid, entry] of lastCancelledCountdownSeqByUser.entries()) {
+    if (!entry || (nowMs - entry.atMs) > 180000) lastCancelledCountdownSeqByUser.delete(uid);
+  }
+}
+function clearPendingCountdownForUser(userId, vehicleSlot = null) {
+  let cleared = 0;
+  if (!userId) return cleared;
+  for (const [sid, info] of pendingCountdownReleases.entries()) {
+    if (info && String(info.userId) === String(userId) && (vehicleSlot == null || Number(info.vehicleSlot) === Number(vehicleSlot))) {
+      pendingCountdownReleases.delete(sid);
+      cleared++;
+    }
+  }
+  return cleared;
+}
 
 // [CARBON_AUDIT_410_GUARD] Blocco centralizzato anti-resurrezione su tutte le API utente/auto/parcheggio
 app.use(['/api/parking', '/api/user', '/api/vehicles', '/api/beta'], async (req, res, next) => {
@@ -406,6 +432,9 @@ async function processExpiredReleaseVerifications() {
     }
 
     finalGraceGrantedSpots.delete(spot.id);
+    pendingCountdownReleases.delete(String(spot.id));
+    const wasBetaAuto = betaAutoLeavingSpots.has(String(spot.id));
+    betaAutoLeavingSpots.delete(String(spot.id));
     const penaltyTargetUser = spot.releasing_user_id || spot.user_id;
     activeScheduledReleases.delete(spot.id);
     activeScheduledReleases.delete(penaltyTargetUser);
@@ -416,7 +445,13 @@ async function processExpiredReleaseVerifications() {
     };
     if ('releasing_user_id' in spot) revertFields.releasing_user_id = null;
     await supabase.from('parking_spots').update(revertFields).eq('id', spot.id);
-    if (spot.available_in_minutes !== null && penaltyTargetUser) {
+    if (wasBetaAuto && penaltyTargetUser) {
+      await logAuditEvent(penaltyTargetUser, 'RELEASE_CANCELLED', {
+        triggerSource: 'BETA_AUTO_VERIFICATION_EXPIRED',
+        spotId: spot.id,
+        meta: { reverted: true, penaltyApplied: 0, lastEta: spot.available_in_minutes, vehicleId: spot.vehicle_id || null }
+      });
+    } else if (spot.available_in_minutes !== null && penaltyTargetUser) {
       const newBal = await ensureAndAdjustUserCredits(penaltyTargetUser, -penalty, 'PENALTY_FALSE_RELEASE', spot.id);
       await logCreditLedger(penaltyTargetUser, -penalty, newBal, 'PENALTY_FALSE_RELEASE', {
         spotId: spot.id,
@@ -469,6 +504,8 @@ app.get('/api/parking/nearby', async (req, res) => {
     const tStalloForseLiberoSec = Math.max(10, Math.min(900, Number(settings.t_stallo_forselibero_sec || 120)));
     const totalFreeWindowMs = (tStalloLiberoSec + tStalloForseLiberoSec) * 1000;
     const { lat, lon, radius = 500 } = req.query;
+    pruneExpiredPendingCountdownReleases();
+    const pendingIds = [...pendingCountdownReleases.keys()];
     let rows = [];
     if (useSupabase) {
       const expireIso = new Date(Date.now() - totalFreeWindowMs).toISOString();
@@ -476,8 +513,23 @@ app.get('/api/parking/nearby', async (req, res) => {
       const { data, error } = await supabase.from('parking_spots').select('*').in('status', ['LEAVING_SOON', 'FREE']);
       if (error) throw error;
       rows = data || [];
+      if (pendingIds.length > 0) {
+        const existingIdSet = new Set(rows.map(r => String(r.id)));
+        const missingPending = pendingIds.filter(id => !existingIdSet.has(id));
+        if (missingPending.length > 0) {
+          const { data: pRows } = await supabase.from('parking_spots').select('*').in('id', missingPending).eq('status', 'OCCUPIED');
+          if (Array.isArray(pRows) && pRows.length > 0) rows = rows.concat(pRows);
+        }
+      }
     } else {
       rows = db.prepare("SELECT * FROM parking_spots WHERE status IN ('LEAVING_SOON', 'FREE')").all();
+      if (pendingIds.length > 0) {
+        const existingIdSet = new Set(rows.map(r => String(r.id)));
+        const occRows = db.prepare("SELECT * FROM parking_spots WHERE status = 'OCCUPIED'").all();
+        for (const r of occRows) {
+          if (pendingCountdownReleases.has(String(r.id)) && !existingIdSet.has(String(r.id))) rows.push(r);
+        }
+      }
     }
     const parseUtcMs = (ts) => {
       if (!ts) return Date.now();
@@ -499,7 +551,7 @@ app.get('/api/parking/nearby', async (req, res) => {
     if (_staleWinIds.length > 0 && useSupabase) {
       supabase.from('parking_spots').update({ status: 'OCCUPIED', confirmed_at: null, verification_deadline: null, updated_at: new Date().toISOString() }).in('id', _staleWinIds).then(() => {}).catch(() => {});
     }
-    const cleanRows = _staleWinIds.length > 0 ? activeRows.filter(r => !_staleWinIds.includes(r.id)) : activeRows;
+    const cleanRows = _staleWinIds.length > 0 ? activeRows.filter(r => !_staleWinIds.includes(r.id) || pendingCountdownReleases.has(String(r.id))) : activeRows;
     const betaOwnerSet = new Set();
     const level1OwnerSet = new Set();
     if (useSupabase && cleanRows.length > 0) {
@@ -517,17 +569,24 @@ app.get('/api/parking/nearby', async (req, res) => {
       } catch (_) {}
     }
     const visibleRows = cleanRows.filter(r => !(r.user_id && level1OwnerSet.has(r.user_id)));
-    const formatted = visibleRows.map(r => ({
-      id: r.id, userId: r.user_id, latitude: r.latitude, longitude: r.longitude,
-      status: r.status,
-      isBetaTester: betaOwnerSet.has(r.user_id),
-      windowConfirmed: r.status === 'LEAVING_SOON' ? (r.available_in_minutes != null || r.confirmed_at != null) : true,
-      pinBannerMsg: (r.status === 'LEAVING_SOON' && r.available_in_minutes == null) ? (r.confirmed_at != null ? _schedTxt.sched_pin_soon_msg : _schedTxt.sched_pin_unconfirmed_msg) : null,
-      availableInMinutes: r.status === 'LEAVING_SOON' ? (r.available_in_minutes == null ? null : Math.max(1, Number(r.available_in_minutes))) : r.available_in_minutes,
-      elapsedFreeSec: r.status === 'FREE' && r.updated_at ? Math.max(0, Math.floor((nowMs - parseUtcMs(r.updated_at)) / 1000)) : 0,
-      updatedAt: r.updated_at,
-      distanceMeters: (lat && lon) ? Math.round(getDistanceMeters(parseFloat(lat), parseFloat(lon), r.latitude, r.longitude)) : null
-    }));
+    const formatted = visibleRows.map(r => {
+      const pInfo = (r.status === 'OCCUPIED' || r.status === 'LEAVING_SOON') ? pendingCountdownReleases.get(String(r.id)) : null;
+      const isCountdownReleasing = Boolean(pInfo && pInfo.expiresAtMs > nowMs);
+      const effStatus = isCountdownReleasing ? 'RELEASING' : r.status;
+      return {
+        id: r.id, userId: r.user_id, latitude: r.latitude, longitude: r.longitude,
+        status: effStatus,
+        bookable: !isCountdownReleasing && (r.status === 'FREE' || (r.status === 'LEAVING_SOON' && r.available_in_minutes != null && Number(r.available_in_minutes) > 0)),
+        releasingTtlSec: isCountdownReleasing ? Math.max(5, Math.ceil((pInfo.expiresAtMs - nowMs) / 1000)) : null,
+        isBetaTester: betaOwnerSet.has(r.user_id),
+        windowConfirmed: effStatus === 'LEAVING_SOON' ? (r.available_in_minutes != null || r.confirmed_at != null) : true,
+        pinBannerMsg: (effStatus === 'LEAVING_SOON' && r.available_in_minutes == null) ? (r.confirmed_at != null ? _schedTxt.sched_pin_soon_msg : _schedTxt.sched_pin_unconfirmed_msg) : null,
+        availableInMinutes: effStatus === 'LEAVING_SOON' ? (r.available_in_minutes == null ? null : Math.max(1, Number(r.available_in_minutes))) : (effStatus === 'RELEASING' ? 0 : r.available_in_minutes),
+        elapsedFreeSec: effStatus === 'FREE' && r.updated_at ? Math.max(0, Math.floor((nowMs - parseUtcMs(r.updated_at)) / 1000)) : 0,
+        updatedAt: r.updated_at,
+        distanceMeters: (lat && lon) ? Math.round(getDistanceMeters(parseFloat(lat), parseFloat(lon), r.latitude, r.longitude)) : null
+      };
+    });
     const result = (lat && lon)
       ? formatted.filter(s => s.distanceMeters <= parseFloat(radius)).sort((a, b) => a.distanceMeters - b.distanceMeters)
       : formatted;
@@ -669,6 +728,10 @@ app.post('/api/parking/confirm-release', async (req, res) => {
       if (error) throw error;
     }
 
+    if (targetSpotId) {
+      if (triggerSource === 'BETA_AUTO_GEOFENCE') betaAutoLeavingSpots.add(String(targetSpotId));
+      else betaAutoLeavingSpots.delete(String(targetSpotId));
+    }
     const trackKey = targetSpotId || userId;
     if (isSched) {
       const schedEntry = {
@@ -882,6 +945,82 @@ app.post('/api/parking/leaving', async (req, res) => {
   }
 });
 
+app.locals.pendingCountdownReleases = pendingCountdownReleases;
+
+app.post('/api/parking/countdown-start', async (req, res) => {
+  try {
+    const { userId, vehicleId = null, vehicleSlot = 1, countdownSec = 10, triggerSource = 'GPS', clientSeq = 0 } = req.body || {};
+    if (!userId) return res.status(400).json({ error: 'userId richiesto' });
+    if (global.__coTravelManager && global.__coTravelManager.isDormantCoMoving(userId)) {
+      return res.status(409).json({ error: 'Co-Movimento attivo' });
+    }
+    pruneExpiredPendingCountdownReleases();
+    const seqNum = Number(clientSeq) || 0;
+    const lastCancel = lastCancelledCountdownSeqByUser.get(String(userId));
+    if (seqNum > 0 && lastCancel && lastCancel.seq >= seqNum) {
+      return res.json({ success: false, ignoredLateStart: true });
+    }
+    const resolved = await vehiclesManager.resolveVehicleForAction(userId, { vehicleId, vehicleSlot });
+    const effVehId = resolved.vehicleId || null;
+    const effSlot = resolved.slot || 1;
+    let curSpot = null;
+    if (useSupabase) {
+      curSpot = await vehiclesManager.findActiveSpotForVehicleOrUser(userId, effVehId, effSlot, ['OCCUPIED', 'LEAVING_SOON']);
+    } else {
+      curSpot = db.prepare("SELECT * FROM parking_spots WHERE user_id = ? AND status IN ('OCCUPIED', 'LEAVING_SOON') ORDER BY id DESC LIMIT 1").get(userId);
+    }
+    if (!curSpot) return res.json({ success: false, ignored: true });
+    if (resolved.schemaReady && effVehId && curSpot.vehicle_id && String(curSpot.vehicle_id) !== String(effVehId)) {
+      return res.json({ success: false, ignoredWrongVehicle: true });
+    }
+    const nowMs = Date.now();
+    const ttlSec = Math.max(15, Math.min(120, (Number(countdownSec) || 10) + 12));
+    pendingCountdownReleases.set(String(curSpot.id), {
+      startedAtMs: nowMs,
+      expiresAtMs: nowMs + ttlSec * 1000,
+      userId: String(userId),
+      vehicleSlot: effSlot,
+      seq: seqNum,
+      source: String(triggerSource || 'GPS').toUpperCase()
+    });
+    return res.json({ success: true, spotId: curSpot.id, status: 'RELEASING', ttlSec });
+  } catch (err) {
+    return res.status(500).json({ error: 'Errore avvio pre-rilascio countdown' });
+  }
+});
+
+app.post('/api/parking/countdown-cancel', async (req, res) => {
+  try {
+    const { userId, vehicleId = null, vehicleSlot = null, clientSeq = 0 } = req.body || {};
+    if (!userId) return res.status(400).json({ error: 'userId richiesto' });
+    const nowMs = Date.now();
+    const seqNum = Number(clientSeq) || 0;
+    const prevCancel = lastCancelledCountdownSeqByUser.get(String(userId));
+    const effCancelSeq = Math.max(seqNum, prevCancel ? prevCancel.seq : 0);
+    if (effCancelSeq > 0) {
+      lastCancelledCountdownSeqByUser.set(String(userId), { seq: effCancelSeq, atMs: nowMs });
+    }
+    let cleared = clearPendingCountdownForUser(userId, vehicleSlot);
+    if (cleared === 0) {
+      try {
+        const resolved = await vehiclesManager.resolveVehicleForAction(userId, { vehicleId, vehicleSlot: vehicleSlot || 1 });
+        const effVehId = resolved.vehicleId || null;
+        const effSlot = resolved.slot || 1;
+        if (useSupabase) {
+          const curSpot = await vehiclesManager.findActiveSpotForVehicleOrUser(userId, effVehId, effSlot, ['OCCUPIED', 'LEAVING_SOON', 'RESERVED']);
+          if (curSpot && pendingCountdownReleases.delete(String(curSpot.id))) cleared++;
+        }
+      } catch (_) {}
+    }
+    if (cleared === 0 && vehicleSlot == null) {
+      cleared += clearPendingCountdownForUser(userId, null);
+    }
+    return res.json({ success: true, cleared });
+  } catch (err) {
+    return res.status(500).json({ error: 'Errore annullamento pre-rilascio countdown' });
+  }
+});
+
 app.post('/api/parking/release', async (req, res) => {
   try {
     await processExpiredReleaseVerifications();
@@ -903,6 +1042,7 @@ app.post('/api/parking/release', async (req, res) => {
     const resolvedActual = await vehiclesManager.resolveVehicleForAction(userId, { vehicleId, vehicleSlot });
     const actualVehId = resolvedActual.vehicleId || null;
     const actualSlot = resolvedActual.slot || 1;
+    clearPendingCountdownForUser(userId, actualSlot);
     if (global.__coTravelManager) global.__coTravelManager.onLeaderReleaseEvent({ userId, triggerType: 'FINAL_RELEASE', vehicleId: actualVehId, lat: req.body?.lat ?? null, lon: req.body?.lon ?? null, isScheduled: false });
 
     let isWrongCar = Boolean(wrongCarTaken);
@@ -960,6 +1100,8 @@ app.post('/api/parking/release', async (req, res) => {
           activeScheduledReleases.delete(revertedDeclaredSpotId);
           activeApproachTracker.delete(revertedDeclaredSpotId);
           finalGraceGrantedSpots.delete(revertedDeclaredSpotId);
+          betaAutoLeavingSpots.delete(String(revertedDeclaredSpotId));
+          pendingCountdownReleases.delete(String(revertedDeclaredSpotId));
         }
       }
     }
@@ -1002,7 +1144,7 @@ app.post('/api/parking/release', async (req, res) => {
       if (spotId) {
         activeScheduledReleases.delete(spotId);
         activeApproachTracker.delete(spotId);
-        finalGraceGrantedSpots.delete(spotId);
+        finalGraceGrantedSpots.delete(spotId); betaAutoLeavingSpots.delete(String(spotId)); pendingCountdownReleases.delete(String(spotId));
       }
       let newBalance = null;
       if (wrongCarPenalty > 0) {
@@ -1046,7 +1188,7 @@ app.post('/api/parking/release', async (req, res) => {
     if (spotId) {
       activeScheduledReleases.delete(spotId);
       activeApproachTracker.delete(spotId);
-      finalGraceGrantedSpots.delete(spotId);
+      finalGraceGrantedSpots.delete(spotId); betaAutoLeavingSpots.delete(String(spotId)); pendingCountdownReleases.delete(String(spotId));
     }
     activeScheduledReleases.delete(userId);
     activeApproachTracker.delete(userId);
