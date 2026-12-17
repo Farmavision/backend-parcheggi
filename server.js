@@ -374,8 +374,12 @@ function parseDbUtcMs(ts) {
   return Number.isNaN(fallback) ? Date.now() : fallback;
 }
 
+let _expiryVerificationsInFlight = null;
 async function processExpiredReleaseVerifications() {
   if (!useSupabase) return;
+  if (_expiryVerificationsInFlight) return _expiryVerificationsInFlight;
+  _expiryVerificationsInFlight = (async () => {
+  try {
   const now = new Date();
   const nowMs = now.getTime();
   const nowIso = now.toISOString();
@@ -420,14 +424,16 @@ async function processExpiredReleaseVerifications() {
     if (recentlyApproachingNearCar && !finalGraceGrantedSpots.has(spot.id)) {
       finalGraceGrantedSpots.add(spot.id);
       const graceDeadlineIso = new Date(nowMs + 3 * 60 * 1000).toISOString();
-      await supabase.from('parking_spots').update({
+      const { data: extRows } = await supabase.from('parking_spots').update({
         verification_deadline: graceDeadlineIso
-      }).eq('id', spot.id);
-      await logAuditEvent(spot.user_id, 'ANTIFRAUD_GRACE_EXTENDED', {
-        triggerSource: 'NEAR_CAR_FINAL_GRACE',
-        spotId: spot.id,
-        meta: { availableInMinutes: spotEtaNum, newDeadline: graceDeadlineIso, addedMinutes: 3 }
-      });
+      }).eq('id', spot.id).in('status', ['LEAVING_SOON', 'RESERVED']).lt('verification_deadline', nowIso).select('id');
+      if (extRows && extRows.length > 0) {
+        await logAuditEvent(spot.user_id, 'ANTIFRAUD_GRACE_EXTENDED', {
+          triggerSource: 'NEAR_CAR_FINAL_GRACE',
+          spotId: spot.id,
+          meta: { availableInMinutes: spotEtaNum, newDeadline: graceDeadlineIso, addedMinutes: 3 }
+        });
+      }
       continue;
     }
 
@@ -444,7 +450,16 @@ async function processExpiredReleaseVerifications() {
       status: 'OCCUPIED', available_in_minutes: 0, confirmed_at: null, verification_deadline: null, updated_at: nowIso
     };
     if ('releasing_user_id' in spot) revertFields.releasing_user_id = null;
-    await supabase.from('parking_spots').update(revertFields).eq('id', spot.id);
+    const { data: claimedExpired, error: claimErr } = await supabase
+      .from('parking_spots')
+      .update(revertFields)
+      .eq('id', spot.id)
+      .in('status', ['LEAVING_SOON', 'RESERVED'])
+      .lt('verification_deadline', nowIso)
+      .select('id');
+    if (claimErr || !claimedExpired || claimedExpired.length === 0) {
+      continue;
+    }
     if (wasBetaAuto && penaltyTargetUser) {
       await logAuditEvent(penaltyTargetUser, 'RELEASE_CANCELLED', {
         triggerSource: 'BETA_AUTO_VERIFICATION_EXPIRED',
@@ -465,6 +480,11 @@ async function processExpiredReleaseVerifications() {
     }
   }
   await vehiclesManager.processMonthlyVehicleBilling(null);
+  } finally {
+    _expiryVerificationsInFlight = null;
+  }
+  })();
+  return _expiryVerificationsInFlight;
 }
 setInterval(() => processExpiredReleaseVerifications().catch(() => {}), 30000);
 
