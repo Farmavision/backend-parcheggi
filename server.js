@@ -1302,16 +1302,24 @@ app.post('/api/user/profile', async (req, res) => {
       updated_at: new Date().toISOString()
     };
     const normalizedEmail = email !== undefined ? String(email || '').trim().toLowerCase() : '';
+    let existingEmail = '';
+    if (email !== undefined) {
+      const { data: curUser } = await supabase
+        .from('users')
+        .select('email, email_verified')
+        .eq('external_user_id', userId)
+        .maybeSingle();
+      existingEmail = String(curUser?.email || '').trim().toLowerCase();
+    }
     if (normalizedEmail) {
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
         return res.status(400).json({ error: 'Formato email non valido.' });
       }
-      const escMail = normalizedEmail.replace(/[\\%_]/g, (c) => '\\' + c);
       const { data: mailOwners } = await supabase
         .from('users')
-        .select('external_user_id, email')
+        .select('external_user_id, email, email_verified')
         .neq('external_user_id', userId)
-        .ilike('email', escMail)
+        .eq('email', normalizedEmail)
         .limit(5);
       const taken = (mailOwners || []).find(
         (u) =>
@@ -1326,8 +1334,24 @@ app.post('/api/user/profile', async (req, res) => {
         });
       }
     }
-    const fullPayload = email !== undefined ? { ...basePayload, email: normalizedEmail || null } : basePayload;
+    let emailPatch = {};
+    if (email !== undefined) {
+      if (!normalizedEmail) {
+        emailPatch = { email: null, email_verified: false, email_verified_at: null };
+      } else if (normalizedEmail !== existingEmail) {
+        emailPatch = { email: normalizedEmail, email_verified: false, email_verified_at: null };
+      } else {
+        emailPatch = { email: normalizedEmail };
+      }
+    }
+    const fullPayload = { ...basePayload, ...emailPatch };
     let { data, error } = await supabase.from('users').upsert(fullPayload, { onConflict: 'external_user_id' }).select().single();
+    if (error && error.code === '23505') {
+      return res.status(409).json({
+        code: 'EMAIL_ALREADY_IN_USE_RECOVERY',
+        error: "Questa email è già verificata su un altro account ParkNow!. Usa 'Recupera un account esistente'.",
+      });
+    }
     if (error && email !== undefined) {
       const retry = await supabase.from('users').upsert(basePayload, { onConflict: 'external_user_id' }).select().single();
       data = retry.data;

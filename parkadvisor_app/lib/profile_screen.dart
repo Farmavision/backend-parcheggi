@@ -47,7 +47,34 @@ class _ProfileScreenState extends State<ProfileScreen> {
     } catch (_) {}
   }
 
+  bool _emailVerified = false;
+  String _verifiedEmailValue = '';
   final _emailController = TextEditingController();
+
+  bool get _isCurrentEmailVerified {
+    final cur = _emailController.text.trim().toLowerCase();
+    return _emailVerified && cur.isNotEmpty && cur == _verifiedEmailValue.toLowerCase();
+  }
+
+  Future<void> _openVerifyEmailFlow() async {
+    if (_userId.isEmpty) return;
+    final verified = await UserIdentity.showVerifyEmailDialog(
+      context,
+      _backendBaseUrl,
+      _userId,
+      initialEmail: _emailController.text.trim(),
+    );
+    if (verified != null && mounted) {
+      setState(() {
+        _emailController.text = verified;
+        _emailVerified = true;
+        _verifiedEmailValue = verified;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(backgroundColor: Colors.green.shade700, content: Text('Email $verified verificata con successo!')),
+      );
+    }
+  }
   final _phoneController = TextEditingController();
   final _brandController = TextEditingController();
   final _modelController = TextEditingController();
@@ -285,22 +312,39 @@ class _ProfileScreenState extends State<ProfileScreen> {
             ),
             const SizedBox(height: 6),
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
               decoration: BoxDecoration(
-                color: hasRecoveryEmail ? Colors.green.shade100 : Colors.amber.shade100,
+                color: _isCurrentEmailVerified ? Colors.green.shade100 : Colors.amber.shade100,
                 borderRadius: BorderRadius.circular(8),
               ),
               child: Text(
-                hasRecoveryEmail
-                    ? 'Email di recupero attiva (${_emailController.text.trim()})'
-                    : "Salva la tua email qui sotto per poter recuperare l'account se cambi telefono",
+                _isCurrentEmailVerified
+                    ? 'Email verificata e attiva (${_emailController.text.trim()})'
+                    : (hasRecoveryEmail
+                        ? 'Email da verificare (${_emailController.text.trim()}) — conferma con codice OTP'
+                        : "Associa e verifica la tua email per recuperare l'account se cambi o reinstalli l'app"),
                 style: TextStyle(
                   fontSize: 11.5,
                   fontWeight: FontWeight.w700,
-                  color: hasRecoveryEmail ? Colors.green.shade900 : Colors.amber.shade900,
+                  color: _isCurrentEmailVerified ? Colors.green.shade900 : Colors.amber.shade900,
                 ),
               ),
             ),
+            if (!_isCurrentEmailVerified) ...[
+              const SizedBox(height: 8),
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.indigo.shade700,
+                    foregroundColor: Colors.white,
+                  ),
+                  onPressed: _openVerifyEmailFlow,
+                  icon: const Icon(Icons.verified_user_outlined, size: 18),
+                  label: Text(hasRecoveryEmail ? 'Verifica Email ora (OTP)' : 'Associa e Verifica Email (OTP)'),
+                ),
+              ),
+            ],
             const SizedBox(height: 10),
             SizedBox(
               width: double.infinity,
@@ -475,6 +519,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
       _searchRadius = _allowedRadii.contains(savedRadius) ? savedRadius : 500;
       _creditsBalance = prefs.getInt('credits_balance') ?? 50;
       _emailController.text = prefs.getString('user_email') ?? '';
+      _emailVerified = prefs.getBool('email_verified') ?? false;
+      _verifiedEmailValue = _emailVerified ? _emailController.text.trim().toLowerCase() : '';
       _phoneController.text = prefs.getString('user_phone') ?? '';
       _brandController.text = prefs.getString('car_brand') ?? '';
       _modelController.text = prefs.getString('car_model') ?? '';
@@ -506,6 +552,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
         final data = json.decode(res.body);
         final remoteCredits = (data['credits_balance'] as num?)?.toInt();
         final remoteEmail = data['email'] as String?;
+        final remoteEmailVerified = data['email_verified'] == true;
         final remotePhone = data['phone_number'] as String?;
         final remoteBrand = data['car_brand'] as String?;
         final remoteModel = data['car_model'] as String?;
@@ -525,6 +572,13 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
         if (remoteCredits != null) await prefs.setInt('credits_balance', remoteCredits);
         if (remoteEmail != null) await prefs.setString('user_email', remoteEmail);
+        await prefs.setBool('email_verified', remoteEmailVerified);
+        if (mounted) {
+          setState(() {
+            _emailVerified = remoteEmailVerified;
+            _verifiedEmailValue = remoteEmailVerified ? (remoteEmail ?? '').trim().toLowerCase() : '';
+          });
+        }
         if (remotePhone != null) await prefs.setString('user_phone', remotePhone);
         if (remoteBrand != null) await prefs.setString('car_brand', remoteBrand);
         if (remoteModel != null) await prefs.setString('car_model', remoteModel);
@@ -809,13 +863,30 @@ class _ProfileScreenState extends State<ProfileScreen> {
       if (res.statusCode == 200) {
         cloudSynced = true;
         final data = json.decode(res.body);
-        final bal = (data['profile']?['credits_balance'] as num?)?.toInt();
+        final prof = data['profile'];
+        final bal = (prof?['credits_balance'] as num?)?.toInt();
         if (bal != null) {
           await prefs.setInt('credits_balance', bal);
           if (mounted) setState(() => _creditsBalance = bal);
         }
+        final isVer = prof?['email_verified'] == true;
+        final savedMail = (prof?['email'] ?? _emailController.text).toString().trim().toLowerCase();
+        await prefs.setBool('email_verified', isVer);
+        if (mounted) {
+          setState(() {
+            _emailVerified = isVer;
+            _verifiedEmailValue = isVer ? savedMail : '';
+          });
+        }
       } else {
-        syncError = 'HTTP ${res.statusCode}';
+        try {
+          final errBody = json.decode(res.body);
+          syncError = (errBody is Map && errBody['error'] != null)
+              ? errBody['error'].toString()
+              : 'HTTP ${res.statusCode}';
+        } catch (_) {
+          syncError = 'HTTP ${res.statusCode}';
+        }
       }
     } catch (e) {
       syncError = 'Connessione lenta o server in avvio';
@@ -1006,7 +1077,22 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 children: [
                   const Text('Dati Veicolo & Contatto', style: TextStyle(fontWeight: FontWeight.bold)),
                   const SizedBox(height: 12),
-                  TextField(controller: _emailController, keyboardType: TextInputType.emailAddress, decoration: const InputDecoration(labelText: 'Email', border: OutlineInputBorder(), isDense: true)),
+                  TextField(
+                  controller: _emailController,
+                  keyboardType: TextInputType.emailAddress,
+                  onChanged: (_) => setState(() {}),
+                  decoration: InputDecoration(
+                    labelText: 'Email',
+                    border: const OutlineInputBorder(),
+                    isDense: true,
+                    suffixIcon: _isCurrentEmailVerified
+                        ? Icon(Icons.verified, color: Colors.green.shade700, size: 20)
+                        : TextButton(
+                            onPressed: _openVerifyEmailFlow,
+                            child: const Text('Verifica', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                          ),
+                  ),
+                ),
                   const SizedBox(height: 10),
                   TextField(controller: _phoneController, keyboardType: TextInputType.phone, decoration: const InputDecoration(labelText: 'Telefono', border: OutlineInputBorder(), isDense: true)),
                   const SizedBox(height: 10),

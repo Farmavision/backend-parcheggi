@@ -37,6 +37,7 @@ class UserIdentity {
     'car_p2_label',
     'user_email',
     'email',
+    'email_verified',
     'user_phone',
     'phone_number',
     'home_wifi_ssid',
@@ -44,6 +45,7 @@ class UserIdentity {
     'ignored_wifis',
     'ignored_bt_macs',
     'credits_balance',
+    'user_level',
     'is_beta_tester',
     'search_radius_m',
     'auto_share_enabled',
@@ -165,11 +167,42 @@ class UserIdentity {
   static Future<String?> showEmailRecoveryDialog(BuildContext context, String backendBaseUrl) async {
     final idCtrl = TextEditingController();
     final codeCtrl = TextEditingController();
+    final tempIdBeforeSwitch = _cached;
     bool codeSent = false;
     bool busy = false;
     String? infoMsg;
     String? errMsg;
     String? recoveredIdResult;
+
+    Future<void> requestOtp(StateSetter setDlg) async {
+      final ident = idCtrl.text.trim();
+      if (ident.length < 3) {
+        setDlg(() => errMsg = 'Inserisci un ID utente o una email valida.');
+        return;
+      }
+      setDlg(() { busy = true; errMsg = null; infoMsg = null; });
+      try {
+        final res = await http.post(
+          Uri.parse('$backendBaseUrl/api/auth/recovery/request'),
+          headers: {'Content-Type': 'application/json'},
+          body: json.encode({'identifier': ident}),
+        ).timeout(const Duration(seconds: 15));
+        final body = json.decode(res.body);
+        if (res.statusCode == 200 && body is Map && body['success'] == true) {
+          setDlg(() {
+            codeSent = true;
+            codeCtrl.clear();
+            infoMsg = "Codice inviato a ${body['maskedEmail'] ?? 'la tua email'}. Controlla anche Spam.";
+          });
+        } else {
+          setDlg(() => errMsg = (body is Map ? body['error'] : null)?.toString() ?? 'Errore invio codice.');
+        }
+      } catch (e) {
+        setDlg(() => errMsg = 'Errore di rete: $e');
+      } finally {
+        setDlg(() => busy = false);
+      }
+    }
 
     await showDialog<void>(
       context: context,
@@ -185,15 +218,16 @@ class UserIdentity {
                 Text(
                   codeSent
                       ? 'Inserisci il codice a 6 cifre ricevuto via email per collegare questo dispositivo al tuo account.'
-                      : 'Inserisci il tuo ID utente (es. PN-XXXX-XXXX) oppure la tua email registrata. Ti invieremo un codice OTP di verifica.',
+                      : 'Inserisci la tua email registrata oppure il tuo ID utente (es. PN-XXXX-XXXX). Ti invieremo un codice OTP di verifica.',
                   style: const TextStyle(fontSize: 13),
                 ),
                 const SizedBox(height: 12),
                 TextField(
                   controller: idCtrl,
                   enabled: !codeSent && !busy,
+                  keyboardType: TextInputType.emailAddress,
                   decoration: const InputDecoration(
-                    labelText: 'ID Utente o Email registrata',
+                    labelText: 'Email registrata o ID Utente',
                     border: OutlineInputBorder(),
                     isDense: true,
                   ),
@@ -210,6 +244,26 @@ class UserIdentity {
                       border: OutlineInputBorder(),
                       isDense: true,
                     ),
+                  ),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      TextButton(
+                        onPressed: busy
+                            ? null
+                            : () => setDlg(() {
+                                  codeSent = false;
+                                  codeCtrl.clear();
+                                  infoMsg = null;
+                                  errMsg = null;
+                                }),
+                        child: const Text('Cambia email/ID', style: TextStyle(fontSize: 12)),
+                      ),
+                      TextButton(
+                        onPressed: busy ? null : () => requestOtp(setDlg),
+                        child: const Text('Reinvia codice', style: TextStyle(fontSize: 12)),
+                      ),
+                    ],
                   ),
                 ],
                 if (infoMsg != null) ...[
@@ -230,36 +284,7 @@ class UserIdentity {
             ),
             if (!codeSent)
               ElevatedButton(
-                onPressed: busy
-                    ? null
-                    : () async {
-                        final ident = idCtrl.text.trim();
-                        if (ident.length < 3) {
-                          setDlg(() => errMsg = 'Inserisci un ID utente o una email valida.');
-                          return;
-                        }
-                        setDlg(() { busy = true; errMsg = null; infoMsg = null; });
-                        try {
-                          final res = await http.post(
-                            Uri.parse('$backendBaseUrl/api/auth/recovery/request'),
-                            headers: {'Content-Type': 'application/json'},
-                            body: json.encode({'identifier': ident}),
-                          ).timeout(const Duration(seconds: 12));
-                          final body = json.decode(res.body);
-                          if (res.statusCode == 200 && body is Map && body['success'] == true) {
-                            setDlg(() {
-                              codeSent = true;
-                              infoMsg = "Codice inviato a ${body['maskedEmail'] ?? 'la tua email'}. Controlla anche Spam.";
-                            });
-                          } else {
-                            setDlg(() => errMsg = (body is Map ? body['error'] : null)?.toString() ?? 'Errore invio codice.');
-                          }
-                        } catch (e) {
-                          setDlg(() => errMsg = 'Errore di rete: $e');
-                        } finally {
-                          setDlg(() => busy = false);
-                        }
-                      },
+                onPressed: busy ? null : () => requestOtp(setDlg),
                 child: Text(busy ? 'Invio...' : 'Invia Codice'),
               )
             else
@@ -277,12 +302,21 @@ class UserIdentity {
                           final res = await http.post(
                             Uri.parse('$backendBaseUrl/api/auth/recovery/verify'),
                             headers: {'Content-Type': 'application/json'},
-                            body: json.encode({'identifier': idCtrl.text.trim(), 'code': code}),
-                          ).timeout(const Duration(seconds: 12));
+                            body: json.encode({
+                              'identifier': idCtrl.text.trim(),
+                              'code': code,
+                              'discardUserId': tempIdBeforeSwitch,
+                            }),
+                          ).timeout(const Duration(seconds: 15));
                           final body = json.decode(res.body);
                           if (res.statusCode == 200 && body is Map && body['success'] == true && body['userId'] != null) {
                             final recId = body['userId'].toString();
                             await switchToRecoveredUserId(recId);
+                            if (body['email'] != null) {
+                              final prefs = await SharedPreferences.getInstance();
+                              await prefs.setString('user_email', body['email'].toString());
+                              await prefs.setBool('email_verified', body['emailVerified'] == true);
+                            }
                             recoveredIdResult = recId;
                             if (ctx.mounted) Navigator.pop(ctx);
                           } else {
@@ -301,5 +335,176 @@ class UserIdentity {
       ),
     );
     return recoveredIdResult;
+  }
+
+  static Future<String?> showVerifyEmailDialog(
+    BuildContext context,
+    String backendBaseUrl,
+    String userId, {
+    String initialEmail = '',
+  }) async {
+    final mailCtrl = TextEditingController(text: initialEmail.trim());
+    final codeCtrl = TextEditingController();
+    bool codeSent = false;
+    bool busy = false;
+    String? infoMsg;
+    String? errMsg;
+    String? verifiedEmailResult;
+
+    Future<void> requestOtp(StateSetter setDlg) async {
+      final mail = mailCtrl.text.trim().toLowerCase();
+      if (!RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$').hasMatch(mail)) {
+        setDlg(() => errMsg = 'Inserisci un indirizzo email valido.');
+        return;
+      }
+      setDlg(() { busy = true; errMsg = null; infoMsg = null; });
+      try {
+        final res = await http.post(
+          Uri.parse('$backendBaseUrl/api/auth/email/bind/request'),
+          headers: {'Content-Type': 'application/json'},
+          body: json.encode({'userId': userId, 'email': mail}),
+        ).timeout(const Duration(seconds: 15));
+        final body = json.decode(res.body);
+        if (res.statusCode == 200 && body is Map && body['success'] == true) {
+          setDlg(() {
+            codeSent = true;
+            codeCtrl.clear();
+            infoMsg = "Codice inviato a ${body['maskedEmail'] ?? mail}. Controlla anche Spam.";
+          });
+        } else {
+          setDlg(() => errMsg = (body is Map ? body['error'] : null)?.toString() ?? 'Errore invio codice.');
+        }
+      } catch (e) {
+        setDlg(() => errMsg = 'Errore di rete: $e');
+      } finally {
+        setDlg(() => busy = false);
+      }
+    }
+
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          title: const Text('Verifica Email di Recupero'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  codeSent
+                      ? 'Inserisci il codice a 6 cifre ricevuto via email per confermare e proteggere il tuo account.'
+                      : 'Inserisci la tua email personale: ti invieremo un codice OTP a 6 cifre per associarla in modo sicuro a questo account.',
+                  style: const TextStyle(fontSize: 13),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: mailCtrl,
+                  enabled: !codeSent && !busy,
+                  keyboardType: TextInputType.emailAddress,
+                  decoration: const InputDecoration(
+                    labelText: 'La tua email',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+                if (codeSent) ...[
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: codeCtrl,
+                    enabled: !busy,
+                    keyboardType: TextInputType.number,
+                    maxLength: 6,
+                    decoration: const InputDecoration(
+                      labelText: 'Codice OTP a 6 cifre',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      TextButton(
+                        onPressed: busy
+                            ? null
+                            : () => setDlg(() {
+                                  codeSent = false;
+                                  codeCtrl.clear();
+                                  infoMsg = null;
+                                  errMsg = null;
+                                }),
+                        child: const Text('Cambia email', style: TextStyle(fontSize: 12)),
+                      ),
+                      TextButton(
+                        onPressed: busy ? null : () => requestOtp(setDlg),
+                        child: const Text('Reinvia codice', style: TextStyle(fontSize: 12)),
+                      ),
+                    ],
+                  ),
+                ],
+                if (infoMsg != null) ...[
+                  const SizedBox(height: 8),
+                  Text(infoMsg!, style: TextStyle(fontSize: 12.5, color: Colors.green.shade800, fontWeight: FontWeight.w600)),
+                ],
+                if (errMsg != null) ...[
+                  const SizedBox(height: 8),
+                  Text(errMsg!, style: TextStyle(fontSize: 12.5, color: Colors.red.shade700, fontWeight: FontWeight.w600)),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: busy ? null : () => Navigator.pop(ctx),
+              child: const Text('Annulla'),
+            ),
+            if (!codeSent)
+              ElevatedButton(
+                onPressed: busy ? null : () => requestOtp(setDlg),
+                child: Text(busy ? 'Invio...' : 'Invia Codice OTP'),
+              )
+            else
+              ElevatedButton(
+                onPressed: busy
+                    ? null
+                    : () async {
+                        final code = codeCtrl.text.trim();
+                        final mail = mailCtrl.text.trim().toLowerCase();
+                        if (!RegExp(r'^\d{6}$').hasMatch(code)) {
+                          setDlg(() => errMsg = 'Inserisci tutte e 6 le cifre del codice.');
+                          return;
+                        }
+                        setDlg(() { busy = true; errMsg = null; });
+                        try {
+                          final res = await http.post(
+                            Uri.parse('$backendBaseUrl/api/auth/email/bind/verify'),
+                            headers: {'Content-Type': 'application/json'},
+                            body: json.encode({'userId': userId, 'email': mail, 'code': code}),
+                          ).timeout(const Duration(seconds: 15));
+                          final body = json.decode(res.body);
+                          if (res.statusCode == 200 && body is Map && body['success'] == true) {
+                            final confirmed = (body['email'] ?? mail).toString().trim().toLowerCase();
+                            final prefs = await SharedPreferences.getInstance();
+                            await prefs.setString('user_email', confirmed);
+                            await prefs.setBool('email_verified', true);
+                            verifiedEmailResult = confirmed;
+                            if (ctx.mounted) Navigator.pop(ctx);
+                          } else {
+                            setDlg(() => errMsg = (body is Map ? body['error'] : null)?.toString() ?? 'Codice non valido.');
+                          }
+                        } catch (e) {
+                          setDlg(() => errMsg = 'Errore di rete: $e');
+                        } finally {
+                          setDlg(() => busy = false);
+                        }
+                      },
+                child: Text(busy ? 'Verifica...' : 'Conferma Email'),
+              ),
+          ],
+        ),
+      ),
+    );
+    return verifiedEmailResult;
   }
 }
