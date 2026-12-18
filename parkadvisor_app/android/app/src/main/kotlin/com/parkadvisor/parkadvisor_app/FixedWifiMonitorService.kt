@@ -467,6 +467,84 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private var lastNearStallP2Ms: Long = 0L
     private var isBetaAutoLeavingSoon = false
     private var precisionGateSuppressedForSession = false
+    private var denyReleaseMuteUntilMs: Long = 0L
+    private var denyMuteExpireRunnable: Runnable? = null
+
+    private fun isDenyReleaseMuteActive(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (denyReleaseMuteUntilMs == 0L) {
+            val saved = prefs.getLong("deny_release_mute_until_ms", 0L)
+            if (saved > 0L) denyReleaseMuteUntilMs = saved
+        }
+        if (denyReleaseMuteUntilMs <= 0L) return false
+        if (nowMs >= denyReleaseMuteUntilMs) {
+            denyMuteExpireRunnable?.let { handler.removeCallbacks(it) }
+            denyMuteExpireRunnable = null
+            denyReleaseMuteUntilMs = 0L
+            prefs.edit().remove("deny_release_mute_until_ms").apply()
+            precisionGateSuppressedForSession = false
+            if (!isLeavingSoonActive) promptShownForCurrentSession = false
+            return false
+        }
+        val maxAllowedUntil = nowMs + getTGraziaMin() * 60_000L
+        if (denyReleaseMuteUntilMs > maxAllowedUntil) {
+            denyReleaseMuteUntilMs = maxAllowedUntil
+            prefs.edit().putLong("deny_release_mute_until_ms", denyReleaseMuteUntilMs).apply()
+        }
+        return true
+    }
+
+    private fun clearDenyReleaseMute() {
+        denyMuteExpireRunnable?.let { handler.removeCallbacks(it) }
+        denyMuteExpireRunnable = null
+        if (denyReleaseMuteUntilMs != 0L || prefs.contains("deny_release_mute_until_ms")) {
+            denyReleaseMuteUntilMs = 0L
+            prefs.edit().remove("deny_release_mute_until_ms").apply()
+        }
+    }
+
+    private fun startDenyReleaseMute() {
+        denyMuteExpireRunnable?.let { handler.removeCallbacks(it) }
+        cancelGracePeriodRearm()
+        val delayMs = getTGraziaMin() * 60_000L
+        val untilMs = System.currentTimeMillis() + delayMs
+        denyReleaseMuteUntilMs = untilMs
+        prefs.edit().putLong("deny_release_mute_until_ms", untilMs).apply()
+        precisionGateSuppressedForSession = true
+        promptShownForCurrentSession = true
+        canSpatialRearmOnExit = false
+        pendingGraceInitialInsideCheck = false
+        pendingHomeExitFirstFixCheck = false
+        awaitingGeofenceExitBeforeTrigger2 = false
+        schedHomeExitReadyForMacro = false
+        outsideRearmStreak = 0
+        resetBetaApproachState()
+        val r = Runnable {
+            denyMuteExpireRunnable = null
+            denyReleaseMuteUntilMs = 0L
+            prefs.edit().remove("deny_release_mute_until_ms").apply()
+            precisionGateSuppressedForSession = false
+            if (isOnFixedWifi()) {
+                promptShownForCurrentSession = false
+                canSpatialRearmOnExit = false
+                resetHomeExitSessionFlags()
+                prefs.edit().putBoolean("prompt_release", false).apply()
+            } else if (hasActiveParking() && !isLeavingSoonActive) {
+                promptShownForCurrentSession = false
+                awaitingGeofenceExitBeforeTrigger2 = false
+                pendingHomeExitFirstFixCheck = false
+                pendingGraceInitialInsideCheck = false
+                outsideRearmStreak = 0
+                armedForDeparturePrompt = true
+                prefs.edit().putBoolean("prompt_release", false).apply()
+                if (userActivityState == STATE_MOVING) {
+                    updateGeofenceApproachMonitor(triggerImmediateCheck = true)
+                }
+            }
+            persistAndBroadcastState(forceNotification = false)
+        }
+        denyMuteExpireRunnable = r
+        handler.postDelayed(r, delayMs)
+    }
     private var isScheduledLeavingSoon = false
     private var isScheduledWindowPinActive = false
     private var schedNextTickRunnable: Runnable? = null
@@ -1365,6 +1443,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                         armedForDeparturePrompt = true
                         resetHomeExitSessionFlags()
                         ed.putBoolean("prompt_release", false)
+                        clearDenyReleaseMute()
                         scheduleGracePeriodRearm(initiallyInsideGeofence = true)
                         if (isSim) {
                             lastInCarDenyMs = 0L
@@ -1388,6 +1467,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             val simSlot = if (((args["vehicleSlot"] as? Number)?.toInt() ?: 1) == 2) 2 else 1
             activeTargetVehicleSlot = simSlot
             lastDistanceFromCarMeters = ((args["simulateDistanceM"] as? Number)?.toFloat() ?: 45f)
+            clearDenyReleaseMute()
             cancelGracePeriodRearm()
             pendingGraceInitialInsideCheck = false
         }
@@ -1443,6 +1523,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             ed.remove(ScheduledReleaseEngine.ACTIVE_RULE_TYPE_KEY)
             ed.remove(ScheduledReleaseEngine.ACTIVE_OCC_KEY)
             cancelPromptNotification()
+            clearDenyReleaseMute()
             cancelGracePeriodRearm()
             isLeavingSoonActive = true
             isBetaAutoLeavingSoon = false
@@ -1464,15 +1545,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             ed.putBoolean("prompt_release", false)
             cancelPromptNotification()
             if (hasActiveParking()) {
-                awaitingGeofenceExitBeforeTrigger2 = false
-                val fresh = isLocationFresh(lastKnownUserLocation, 20L)
-                if (fresh && lastDistanceFromCarMeters != null) {
-                    pendingGraceInitialInsideCheck = false
-                    scheduleGracePeriodRearm(initiallyInsideGeofence = lastDistanceFromCarMeters!! <= getGeofenceRadiusMeters())
-                } else {
-                    scheduleGracePeriodRearm(initiallyInsideGeofence = false)
-                    pendingGraceInitialInsideCheck = true
-                }
+                startDenyReleaseMute()
             }
         }
         val forceRemoteSync = args["syncRemoteSpot"] == true
@@ -1516,12 +1589,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                     .remove(ScheduledReleaseEngine.ACTIVE_OCC_KEY)
                     .apply()
                 cancelPromptNotification()
-                val fresh = isLocationFresh(lastKnownUserLocation, 20L)
-                if (fresh && lastDistanceFromCarMeters != null) {
-                    scheduleGracePeriodRearm(initiallyInsideGeofence = lastDistanceFromCarMeters!! <= getGeofenceRadiusMeters())
-                } else {
-                    scheduleGracePeriodRearm(initiallyInsideGeofence = false)
-                    pendingGraceInitialInsideCheck = true
+                if (hasActiveParking()) {
+                    startDenyReleaseMute()
                 }
                 if (userActivityState == STATE_MOVING && !isOnFixedWifi() && hasActiveParking()) {
                     updateGeofenceApproachMonitor(triggerImmediateCheck = false)
@@ -2333,6 +2402,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun completeDepartureCountdownAutoAccept() {
+        clearDenyReleaseMute()
         val completedSrc = departureTriggerSource.ifEmpty { "UNKNOWN" }
         val preSlotBeforeComplete = countdownPreReleaseSentSlot
         val preSeqBeforeComplete = countdownPreReleaseSeq
@@ -2740,7 +2810,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun dispatchHomeExitReleasePromptNow(checkedLoc: Location?) {
-        if (isOnFixedWifi() || !hasActiveParking() || isLeavingSoonActive || isScheduledWindowPinActive) return
+        if (isOnFixedWifi() || !hasActiveParking() || isLeavingSoonActive || isScheduledWindowPinActive || isDenyReleaseMuteActive()) return
         cancelGracePeriodRearm()
         promptShownForCurrentSession = false
         homeExitPromptShownForSession = true
@@ -2774,7 +2844,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun proceedAfterHomeExitMacroPass(checkedLoc: Location?) {
-        if (isOnFixedWifi() || !hasActiveParking() || isLeavingSoonActive) return
+        if (isOnFixedWifi() || !hasActiveParking() || isLeavingSoonActive || isDenyReleaseMuteActive()) return
         val schedMacroR = ScheduledReleaseEngine.getMacroRadiusM(prefs)
         if (ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs) && getParkedLatLonForSlot(1) != null) {
             activeTargetVehicleSlot = 1
@@ -2821,6 +2891,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private fun triggerHomeExitReleasePrompt() {
         cancelPendingHomeExitMacroCheck()
         if (userActivityState == STATE_CO_MOVING) return
+        if (isDenyReleaseMuteActive()) return
         if (shouldRunCoTravelChecks()) sendCoTravelPingAsync("HOME_EXIT", bestAvailableCoTravelLocation())
         if (isOnFixedWifi() || isLeavingSoonActive || prefs.getBoolean("remote_account_deleted", false)) return
         val canSyncSecondary = !hasSyncedWithLocationOnce ||
@@ -2967,8 +3038,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         val delayMs = getTGraziaMin() * 60_000L
         graceRearmRunnable = Runnable {
             graceRearmRunnable = null
-            if (hasActiveParking() && !isLeavingSoonActive) {
+            if (hasActiveParking() && !isLeavingSoonActive && !isDenyReleaseMuteActive()) {
                 promptShownForCurrentSession = false
+                precisionGateSuppressedForSession = false
                 awaitingGeofenceExitBeforeTrigger2 = false
                 pendingHomeExitFirstFixCheck = false
                 pendingGraceInitialInsideCheck = false
@@ -3081,6 +3153,16 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
         val slot = getEffectiveActiveSlot()
         return getParkedLatLonForSlot(slot) ?: getParkedLatLonForSlot(1) ?: getParkedLatLonForSlot(2)
+    }
+
+    private fun isOutsideAllParkedCarGeofences(loc: Location?, minDistMeters: Float): Boolean {
+        if (loc == null) return false
+        val p1 = getParkedLatLonForSlot(1)
+        val p2 = if (!prefs.getBoolean("p2_hidden_by_privacy", false)) getParkedLatLonForSlot(2) else null
+        if (p1 == null && p2 == null) return true
+        if (p1 != null && distanceMetersBetween(loc.latitude, loc.longitude, p1.first, p1.second) < minDistMeters) return false
+        if (p2 != null && distanceMetersBetween(loc.latitude, loc.longitude, p2.first, p2.second) < minDistMeters) return false
+        return true
     }
 
     private fun isChargingDetectionAllowedForContext(): Boolean {
@@ -3972,9 +4054,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                         cancelGracePeriodRearm()
                         isLeavingSoonActive = false
                         lastSentEtaMinutes = -1
-                        promptShownForCurrentSession = false
-                        canSpatialRearmOnExit = false
-                        resetHomeExitSessionFlags()
+                        if (!isDenyReleaseMuteActive()) {
+                            promptShownForCurrentSession = false
+                            precisionGateSuppressedForSession = false
+                            canSpatialRearmOnExit = false
+                            resetHomeExitSessionFlags()
+                        }
                         prefs.edit().putBoolean("prompt_release", false).apply()
                     }
                 }
@@ -4000,6 +4085,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
 
         val blockedForWifiPrompt = isWalking ||
+            isDenyReleaseMuteActive() ||
             userActivityState == STATE_IN_CAR ||
             (isCarBtConnected && !btDeniedUntilDisconnect) ||
             (isDeviceCharging && !chargingIgnoredUntilUnplug) ||
@@ -4021,6 +4107,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                     unknownWifiPromptRunnable = null
                     val curSsid = if (isWifiTransportConnected()) detectActiveWifiSsid() else null
                     val stillBlocked = isWalking ||
+                        isDenyReleaseMuteActive() ||
                         userActivityState == STATE_IN_CAR ||
                         (isCarBtConnected && !btDeniedUntilDisconnect) ||
                         (isDeviceCharging && !chargingIgnoredUntilUnplug) ||
@@ -4373,6 +4460,13 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private fun evaluateScheduledMacroGeofence(loc: Location) {
         if (!isLeavingSoonActive && isScheduledLeavingSoon) isScheduledLeavingSoon = false
         if (isOnFixedWifi()) schedHomeExitReadyForMacro = false
+        if (isDenyReleaseMuteActive() && !isLeavingSoonActive) {
+            schedHomeExitReadyForMacro = false
+            schedMacroStreak = 0
+            schedMacroStartDist = -1f
+            schedMacroPrevDist = -1f
+            return
+        }
         val coords = getParkedLatLon() ?: return
         val dist = distanceMetersBetween(loc.latitude, loc.longitude, coords.first, coords.second)
         val schedMacroR = ScheduledReleaseEngine.getMacroRadiusM(prefs)
@@ -4502,9 +4596,10 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         val pendingHomeExitWait = pendingHomeExitFirstFixCheck && (nowMs - lastHomeExitPromptMs) < 35_000L
         val inHomeExitAntiOverlap = homeExitPromptShownForSession && ((nowMs - lastHomeExitPromptMs) < 15_000L || pendingHomeExitWait)
 
+        val denyMuteActive = isDenyReleaseMuteActive(nowMs)
         if (dist <= r) {
             outsideRearmStreak = 0
-            if (!pendingGraceInitialInsideCheck) {
+            if (!pendingGraceInitialInsideCheck && !denyMuteActive) {
                 canSpatialRearmOnExit = true
             }
             if (inHomeExitAntiOverlap && !wasOutsideGeofenceAfterHomeExit) {
@@ -4521,16 +4616,18 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
         val recentMove = (userActivityState == STATE_MOVING) ||
             (userActivityState == STATE_STILL && (nowMs - lastMovingStateMs) < 25_000L)
-        val canFireGeofenceTrigger = !promptShownForCurrentSession &&
+        val canFireGeofenceTrigger = !denyMuteActive &&
+            !promptShownForCurrentSession &&
             !isLeavingSoonActive &&
             !inHomeExitAntiOverlap &&
             !awaitingGeofenceExitBeforeTrigger2
         if (!isLeavingSoonActive && isBetaAutoLeavingSoon) isBetaAutoLeavingSoon = false
-        if (precisionGateSuppressedForSession && !isLeavingSoonActive && dist >= r + 50f && loc.accuracy <= 45f) {
+        if (precisionGateSuppressedForSession && !isLeavingSoonActive && !denyMuteActive && graceRearmRunnable == null && isOutsideAllParkedCarGeofences(loc, r + 50f) && loc.accuracy <= 45f) {
             precisionGateSuppressedForSession = false
         }
         val schedPriorityActive = isScheduledWindowPinActive || ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs)
         val canRunPrecisionGate = getUserLevel() >= 3 &&
+            !denyMuteActive &&
             !precisionGateSuppressedForSession &&
             !isLeavingSoonActive &&
             !inHomeExitAntiOverlap &&
@@ -4591,8 +4688,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
         val accComp = min(loc.accuracy, 45f)
         val dEff = max(0f, dist - accComp)
-        if (!isOnFixedWifi() && !isLeavingSoonActive && promptShownForCurrentSession && canSpatialRearmOnExit &&
-            !pendingGraceInitialInsideCheck && loc.accuracy <= 45f && dist >= r + 50f && dEff >= r + 10f) {
+        val allOutsideRearm = !precisionGateSuppressedForSession || isOutsideAllParkedCarGeofences(loc, r + 50f)
+        if (!isOnFixedWifi() && !isLeavingSoonActive && !denyMuteActive && promptShownForCurrentSession && canSpatialRearmOnExit &&
+            !pendingGraceInitialInsideCheck && loc.accuracy <= 45f && dist >= r + 50f && dEff >= r + 10f && allOutsideRearm) {
             outsideRearmStreak++
             if (outsideRearmStreak >= 2) {
                 outsideRearmStreak = 0
@@ -4609,10 +4707,10 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         if (userActivityState == STATE_MOVING && !isOnFixedWifi()) {
             val isL3 = getUserLevel() >= 3
             val delta = getDeltaGpsMeters()
-            val inSchedMacroEligible = isL3 && !isLeavingSoonActive && dist <= ScheduledReleaseEngine.getMacroRadiusM(prefs) && ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs)
+            val inSchedMacroEligible = isL3 && !denyMuteActive && !isLeavingSoonActive && dist <= ScheduledReleaseEngine.getMacroRadiusM(prefs) && ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs)
             val nearParkedCar = isL3 && (dist <= 180f || inSchedMacroEligible)
-            val needSpatialRearmGps = isL3 && promptShownForCurrentSession && canSpatialRearmOnExit && !isLeavingSoonActive && dist in (r + 25f)..(r + 130f)
-            val allowHighAccForEta = isL3 && (isLeavingSoonActive || nearParkedCar || needSpatialRearmGps || (!promptShownForCurrentSession && !awaitingGeofenceExitBeforeTrigger2))
+            val needSpatialRearmGps = isL3 && !denyMuteActive && promptShownForCurrentSession && canSpatialRearmOnExit && !isLeavingSoonActive && dist in (r + 25f)..(r + 130f)
+            val allowHighAccForEta = isL3 && (isLeavingSoonActive || nearParkedCar || needSpatialRearmGps || (!denyMuteActive && !promptShownForCurrentSession && !awaitingGeofenceExitBeforeTrigger2))
             val desired = if (isLeavingSoonActive || inSchedMacroEligible) {
                 2
             } else if (!allowHighAccForEta) {
@@ -4652,6 +4750,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                         if (loc != null) {
                             lastKnownUserLocation = loc; evaluateDistanceToParkedCar(loc)
                         } else if (prefs.getString("parked_source", "") == "sim" &&
+                            !isDenyReleaseMuteActive() &&
                             !promptShownForCurrentSession &&
                             !awaitingGeofenceExitBeforeTrigger2 &&
                             !(homeExitPromptShownForSession && (System.currentTimeMillis() - lastHomeExitPromptMs) < 15_000L) &&
@@ -4664,10 +4763,11 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         val r = getGeofenceRadiusMeters()
         val delta = getDeltaGpsMeters()
         val dCur = lastDistanceFromCarMeters
-        val hasSchedMacroForMonitor = !isLeavingSoonActive && ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs) && (dCur == null || dCur <= ScheduledReleaseEngine.getMacroRadiusM(prefs))
+        val denyMuteForMonitor = isDenyReleaseMuteActive()
+        val hasSchedMacroForMonitor = !denyMuteForMonitor && !isLeavingSoonActive && ScheduledReleaseEngine.hasEligibleOccurrence(this, prefs) && (dCur == null || dCur <= ScheduledReleaseEngine.getMacroRadiusM(prefs))
         val nearParkedCar = dCur == null || dCur <= 120f
-        val needSpatialRearmGps = promptShownForCurrentSession && canSpatialRearmOnExit && !isLeavingSoonActive && dCur != null && dCur in (r + 25f)..(r + 130f)
-        val allowHighAcc = isLeavingSoonActive || hasSchedMacroForMonitor || nearParkedCar || needSpatialRearmGps || !promptShownForCurrentSession
+        val needSpatialRearmGps = !denyMuteForMonitor && promptShownForCurrentSession && canSpatialRearmOnExit && !isLeavingSoonActive && dCur != null && dCur in (r + 25f)..(r + 130f)
+        val allowHighAcc = isLeavingSoonActive || hasSchedMacroForMonitor || nearParkedCar || needSpatialRearmGps || (!denyMuteForMonitor && !promptShownForCurrentSession)
         val highAccRadiusM = if (isLeavingSoonActive) max(600f, r + delta) else max(120f, r + delta)
         val desired = if (!allowHighAcc) 1 else if (lastDistanceFromCarMeters == null || lastDistanceFromCarMeters!! <= highAccRadiusM) 2 else 1
         if (approachMonitorMode != desired) {
@@ -5387,6 +5487,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         telemetry: JSONObject
     ) {
         if (userActivityState == STATE_CO_MOVING) { stopParkingCaptureSession(); return }
+        clearDenyReleaseMute()
         clearPendingServerReleaseQueue()
         stopParkingCaptureSession()
         lastMovingStateMs = 0L
@@ -5906,7 +6007,11 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             if (homeExitPromptShownForSession && !pendingHomeExitFirstFixCheck && d != null && d > r && !wasOutsideGeofenceAfterHomeExit) {
                 wasOutsideGeofenceAfterHomeExit = true
             }
-            if (promptShownForCurrentSession && canSpatialRearmOnExit && !pendingGraceInitialInsideCheck && d != null && d >= r + 50f && accOk) {
+            if (isDenyReleaseMuteActive()) return
+            val exitLoc = trigLoc ?: lastKnownUserLocation
+            val allOutsideExit = !precisionGateSuppressedForSession ||
+                (if (exitLoc != null) isOutsideAllParkedCarGeofences(exitLoc, r + 50f) else !hasSecondaryCarConfigured())
+            if (promptShownForCurrentSession && canSpatialRearmOnExit && !pendingGraceInitialInsideCheck && d != null && d >= r + 50f && accOk && allOutsideExit) {
                 cancelGracePeriodRearm()
                 promptShownForCurrentSession = false
                 precisionGateSuppressedForSession = false
@@ -5918,6 +6023,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             return
         }
         val nowMs = System.currentTimeMillis()
+        if (isDenyReleaseMuteActive(nowMs)) return
         val pendingHomeExitWait = pendingHomeExitFirstFixCheck && (nowMs - lastHomeExitPromptMs) < 35_000L
         val inHomeExitAntiOverlap = homeExitPromptShownForSession && ((nowMs - lastHomeExitPromptMs) < 15_000L || pendingHomeExitWait)
         if (!pendingGraceInitialInsideCheck) {
@@ -5937,11 +6043,11 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     private fun triggerReleaseConfirmationPrompt() {
         if (getUserLevel() < 3) return
-        if (prefs.getBoolean("remote_account_deleted", false) || isOnFixedWifi() || isLeavingSoonActive || isScheduledWindowPinActive || userActivityState == STATE_IN_CAR || (isCarBtConnected && !btDeniedUntilDisconnect) || (isDeviceCharging && !chargingIgnoredUntilUnplug) || ScheduledReleaseEngine.hasImminentOrActiveOccurrence(this, prefs)) return
+        if (isDenyReleaseMuteActive() || prefs.getBoolean("remote_account_deleted", false) || isOnFixedWifi() || isLeavingSoonActive || isScheduledWindowPinActive || userActivityState == STATE_IN_CAR || (isCarBtConnected && !btDeniedUntilDisconnect) || (isDeviceCharging && !chargingIgnoredUntilUnplug) || ScheduledReleaseEngine.hasImminentOrActiveOccurrence(this, prefs)) return
         if (fastPromptSyncInFlight) return
 
         fun deliverGeofencePromptNow() {
-            if (isOnFixedWifi() || isLeavingSoonActive || isScheduledWindowPinActive || userActivityState == STATE_IN_CAR || (isCarBtConnected && !btDeniedUntilDisconnect) || (isDeviceCharging && !chargingIgnoredUntilUnplug) || ScheduledReleaseEngine.hasImminentOrActiveOccurrence(this, prefs)) return
+            if (isDenyReleaseMuteActive() || isOnFixedWifi() || isLeavingSoonActive || isScheduledWindowPinActive || userActivityState == STATE_IN_CAR || (isCarBtConnected && !btDeniedUntilDisconnect) || (isDeviceCharging && !chargingIgnoredUntilUnplug) || ScheduledReleaseEngine.hasImminentOrActiveOccurrence(this, prefs)) return
             val resolvedSlot = getEffectiveActiveSlot()
             activeTargetVehicleSlot = resolvedSlot
             recomputeDistanceToSlotIfPossible(resolvedSlot)
@@ -6021,6 +6127,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun revokeBetaAutoLeavingSoon() {
+        val revokeSlot = if (declaredLeavingSlot == 1 || declaredLeavingSlot == 2) declaredLeavingSlot else getEffectiveActiveSlot()
         isLeavingSoonActive = false
         isBetaAutoLeavingSoon = false
         lastSentEtaMinutes = -1
@@ -6029,7 +6136,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         awaitingGeofenceExitBeforeTrigger2 = false
         prefs.edit().putBoolean("prompt_release", false).apply()
         cancelPromptNotification()
-        cancelServerRelease("BETA_AUTO_REVOKE_WALKAWAY")
+        cancelServerRelease("BETA_AUTO_REVOKE_WALKAWAY", vehicleSlotOverride = revokeSlot)
         declaredLeavingSlot = 0
         activeTargetVehicleSlot = 1
         setDeclaredLeavingSlotPersisted(0)
@@ -6067,6 +6174,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             .remove(ScheduledReleaseEngine.ACTIVE_OCC_KEY)
             .apply()
         cancelPromptNotification()
+        clearDenyReleaseMute()
         cancelGracePeriodRearm()
         isLeavingSoonActive = true
         isBetaAutoLeavingSoon = false
@@ -6090,8 +6198,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
 
     private fun handleUserDenyRelease() {
-        precisionGateSuppressedForSession = true
-        resetBetaApproachState()
+        val cancelSlot = if (declaredLeavingSlot == 1 || declaredLeavingSlot == 2) declaredLeavingSlot else getEffectiveActiveSlot()
         if (shouldRunCoTravelChecks()) sendCoTravelPingAsync("LEADER_CANCEL", bestAvailableCoTravelLocation())
         val wasLeavingSoon = isLeavingSoonActive
         val wasBetaAuto = isBetaAutoLeavingSoon
@@ -6099,9 +6206,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         cancelPromptNotification()
         isLeavingSoonActive = false
         isBetaAutoLeavingSoon = false
-        resetBetaApproachState()
         if (wasLeavingSoon) {
-            cancelServerRelease(if (wasBetaAuto) "BETA_USER_CANCEL" else "USER_CANCEL")
+            cancelServerRelease(if (wasBetaAuto) "BETA_USER_CANCEL" else "USER_CANCEL", vehicleSlotOverride = cancelSlot)
         }
         declaredLeavingSlot = 0
         activeTargetVehicleSlot = 1
@@ -6110,16 +6216,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         prefs.edit().putBoolean("p2_leaving_soon", false).apply()
         lastSentEtaMinutes = -1
         passedThroughStall = false
-        awaitingGeofenceExitBeforeTrigger2 = false
-        val fresh = isLocationFresh(lastKnownUserLocation, 20L)
-        if (fresh && lastDistanceFromCarMeters != null) {
-            scheduleGracePeriodRearm(initiallyInsideGeofence = lastDistanceFromCarMeters!! <= getGeofenceRadiusMeters())
-        } else {
-            scheduleGracePeriodRearm(initiallyInsideGeofence = false)
-            pendingGraceInitialInsideCheck = true
-        }
+        startDenyReleaseMute()
         if (userActivityState == STATE_MOVING && !isOnFixedWifi() && hasActiveParking()) {
-            updateGeofenceApproachMonitor(triggerImmediateCheck = true)
+            updateGeofenceApproachMonitor(triggerImmediateCheck = false)
         }
         persistAndBroadcastState(forceNotification = false)
     }
@@ -7114,12 +7213,13 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         } catch (_: Exception) {}
     }
 
-    private fun cancelServerRelease(triggerSource: String = "BETA_AUTO_REVOKE") {
+    private fun cancelServerRelease(triggerSource: String = "BETA_AUTO_REVOKE", vehicleSlotOverride: Int? = null) {
         val uid = resolveActiveUserId()
         if (uid.isBlank()) return
+        val effSlot = (vehicleSlotOverride ?: getEffectiveActiveSlot()).coerceIn(1, 2)
         val body = JSONObject().apply {
             put("userId", uid)
-            put("vehicleSlot", getEffectiveActiveSlot())
+            put("vehicleSlot", effSlot)
             put("triggerSource", triggerSource)
         }.toString()
         Thread {
@@ -7617,6 +7717,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     }
     private fun showReleasePromptNotification(isHomeExit: Boolean = false, bypassCoTravelPrecheck: Boolean = false) {
         if (prefs.getInt("user_level", 3).coerceIn(1, 3) < 3) return
+        if (isDenyReleaseMuteActive()) return
         if (userActivityState == STATE_CO_MOVING || userActivityState == STATE_IN_CAR || (isCarBtConnected && !btDeniedUntilDisconnect) || (isDeviceCharging && !chargingIgnoredUntilUnplug)) return
         if (!bypassCoTravelPrecheck && shouldRunCoTravelChecks()) { runCoTravelPrecheckAsync(if (isHomeExit) "HOME_EXIT_PROMPT" else "GEOFENCE_PROMPT") { suppress, leaderName, leaderUid, leaderInCarAtMs -> if (suppress) enterCoMovingState(leaderName, leaderUid, leaderInCarAtMs) else showReleasePromptNotification(isHomeExit, bypassCoTravelPrecheck = true) }; return }
         prefs.edit().putBoolean("prompt_release", true).apply(); cancelPromptNotification(); persistAndBroadcastState(forceNotification = true)

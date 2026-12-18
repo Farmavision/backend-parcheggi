@@ -687,8 +687,9 @@ final ritNot = int.tryParse(_xtRitNotSecCtrl.text) ?? 15;
           controller: _tGraziaMinCtrl,
           keyboardType: TextInputType.number,
           decoration: const InputDecoration(
-            labelText: 'Tgrazia — Tempo di grazia riarmo geofence (minuti)',
-            helperText: 'Default: 5 min (1-60m). Attesa prima di richiedere il rilascio se resti dentro il geofence dopo il parcheggio o un rifiuto.',
+            labelText: 'Tgrazia — Grazia post-sosta e silenzio post-NEGA (minuti)',
+            helperText: 'Default: 5 min (1-60m). Duplice utilizzo: 1) Post-parcheggio: sospende Trigger 2 e Precision Gate vicino allo stallo (riarmo anticipato oltre Rgeofence+50m o Wi-Fi fisso). 2) Post-NEGA: silenzia ogni notifica e pre-rilascio automatico (P1/P2) per tutti i Tgrazia minuti, senza riarmo spaziale.',
+            helperMaxLines: 4,
             border: OutlineInputBorder(),
           ),
         ),
