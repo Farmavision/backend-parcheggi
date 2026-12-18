@@ -139,6 +139,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 "t0PassiSec" to p.getInt("t0_passi_sec", 30).coerceIn(5, 300),
                 "tGpsNoStepSec" to if (hasParked) NO_STEP_GPS_WINDOW_ACTIVE_PARKING_SEC else NO_STEP_GPS_WINDOW_DEFAULT_SEC,
                 "tCountdownSec" to p.getInt("t_countdown_sec", 30).coerceIn(5, 120),
+                "dtCountdownMin" to p.getInt("dt_countdown_min", 5).coerceIn(1, 60),
                 "dSgancioM" to p.getInt("d_sgancio_m", 80).coerceIn(40, 300),
                 "coTravelLeaderName" to (p.getString("co_travel_leader_name", null) ?: ""),
                 "coTravelLeaderUserId" to (p.getString("co_travel_leader_user_id", null) ?: ""),
@@ -1121,6 +1122,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             "tGpsNoStepSec" to getTGpsNoStepSec(),
             "tGraziaMin" to getTGraziaMin(),
             "tCountdownSec" to getTCountdownSec(),
+            "dtCountdownMin" to getDTCountdownMin(),
             "dSgancioM" to getDSgancioM(),
             "coTravelLeaderName" to (coTravelLeaderName ?: ""),
             "coTravelLeaderUserId" to (coTravelLeaderUserId ?: ""),
@@ -1191,6 +1193,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         (args["deltaGpsM"] as? Number)?.toInt()?.let { ed.putInt("delta_gps_m", it.coerceIn(50, 500)) }
         (args["tGraziaMin"] as? Number)?.toInt()?.let { ed.putInt("t_grazia_min", it.coerceIn(1, 60)) }
         (args["tCountdownSec"] as? Number)?.toInt()?.let { ed.putInt("t_countdown_sec", it.coerceIn(5, 120)) }
+        (args["dtCountdownMin"] as? Number)?.toInt()?.let { ed.putInt("dt_countdown_min", it.coerceIn(1, 60)) }
         (args["dSgancioM"] as? Number)?.toInt()?.let { ed.putInt("d_sgancio_m", it.coerceIn(40, 300)) }
         (args["kRetroProiezioneParcheggio"] as? Number)?.toFloat()?.let {
             ed.putFloat("k_retro_proiezione_parcheggio", it.coerceIn(0.0f, 2.5f))
@@ -1684,6 +1687,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private fun getDeltaGpsMeters(): Float = prefs.getInt("delta_gps_m", 150).coerceIn(50, 500).toFloat()
     private fun getTGraziaMin(): Int = prefs.getInt("t_grazia_min", 5).coerceIn(1, 60)
     private fun getTCountdownSec(): Int = prefs.getInt("t_countdown_sec", 30).coerceIn(5, 120)
+    private fun getDTCountdownMin(): Int = prefs.getInt("dt_countdown_min", 5).coerceIn(1, 60)
     private fun getDSgancioM(): Int = prefs.getInt("d_sgancio_m", 80).coerceIn(40, 300)
     private fun getNotifText(key: String, field: String, fallback: String): String {
         val v = prefs.getString("notif_${key}_${field}", null)?.trim()
@@ -5849,6 +5853,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                         syncInt("delta_gps_m", 50, 500, 150)
                         syncInt("t_grazia_min", 1, 60, 5)
                         syncInt("t_countdown_sec", 5, 120, 30)
+                        syncInt("dt_countdown_min", 1, 60, 5)
                         syncInt("d_sgancio_m", 40, 300, 80)
                         refreshCoTravelStatusAsync()
                         syncInt("auto_release_delay_s", 5, 600, 60)
@@ -6254,7 +6259,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     private fun isGpsInCarBlockedByRecentDeny(): Boolean {
         if (lastInCarDenyMs <= 0L) return false
-        if ((System.currentTimeMillis() - lastInCarDenyMs) >= 360_000L) {
+        if ((System.currentTimeMillis() - lastInCarDenyMs) >= getDTCountdownMin() * 60_000L) {
             lastInCarDenyMs = 0L
             return false
         }

@@ -5,27 +5,45 @@ const LOCAL_ZONES_FILE = path.join(__dirname, 'service_zones.json');
 
 const PARAM_DEFAULTS = {
   initial_credits: 50,
+  fee_search: 5,
   search_fee: 5,
-  release_reward: 4,
-  cancellation_penalty: 2,
-  release_delta_minutes: 5,
-  reservation_hold_minutes: 10,
-  free_spot_ttl_minutes: 15,
-  polling_interval_seconds: 5,
-  search_radius_meters: 500,
-  arrival_verification_meters: 25,
-  self_booking_block_enabled: 0,
+  reward_release: 10,
+  release_reward: 10,
+  penalty_false_release: 15,
+  cancellation_penalty: 15,
+  monthly_credits_primary_car: 0,
+  monthly_credits_secondary_car: 10,
+  p_errata_auto: 10,
+  self_booking_block_enabled: 1,
   geofence_enabled: 0,
+  search_radius_meters: 500,
+  release_delta_minutes: 5,
+  free_spot_ttl_minutes: 15,
+  n_passi: 50,
+  t0_passi_sec: 30,
   geofence_radius_m: 100,
   delta_gps_m: 150,
   t_grazia_min: 5,
+  auto_release_delay_s: 60,
   t_countdown_sec: 30,
   dt_countdown_min: 5,
   d_sgancio_m: 80,
+  k_retro_proiezione_parcheggio: 1.0,
+  r_prossimita_stallo_m: 30,
+  t_imbarco_auto_sec: 180,
+  v_min_ripartenza_kmh: 10.0,
+  n_misure_ripartenza: 3,
+  d_min_ripartenza_m: 25,
   t_stallo_libero_sec: 60,
   t_stallo_forselibero_sec: 120,
-  n_passi: 50,
-  t0_passi_sec: 30,
+  fin_rilascio_min: 30,
+  r_geofence_rilascioprogrammato_m: 1000,
+  sched_pre_notify_min: 15,
+  sched_postpone_step_min: 15,
+  sched_max_eta_cancel_min: 20,
+  sched_eta_alert_delta_min: 4,
+  reward_sched_today: 5,
+  reward_sched_recurring: 5,
 };
 
 function haversineKm(lat1, lon1, lat2, lon2) {
@@ -97,8 +115,9 @@ module.exports = function registerAdminRoutes(app, { useSupabase, supabase, db, 
   async function getFullConfig() {
     const raw = await getSystemSettings();
     const params = { ...PARAM_DEFAULTS, ...raw };
-    if (raw.fee_search !== undefined && raw.search_fee === undefined) params.search_fee = Number(raw.fee_search);
-    if (raw.reward_release !== undefined && raw.release_reward === undefined) params.release_reward = Number(raw.reward_release);
+    if (raw.fee_search !== undefined) { params.fee_search = Number(raw.fee_search); params.search_fee = Number(raw.fee_search); }
+    if (raw.reward_release !== undefined) { params.reward_release = Number(raw.reward_release); params.release_reward = Number(raw.reward_release); }
+    if (raw.penalty_false_release !== undefined) { params.penalty_false_release = Number(raw.penalty_false_release); params.cancellation_penalty = Number(raw.penalty_false_release); }
     const zones = await loadZones();
     return { params, zones };
   }
@@ -182,8 +201,12 @@ module.exports = function registerAdminRoutes(app, { useSupabase, supabase, db, 
       const { params, zones } = req.body || {};
       if (params && typeof params === 'object') {
         const merged = { ...params };
-        if (merged.search_fee !== undefined) merged.fee_search = Number(merged.search_fee);
-        if (merged.release_reward !== undefined) merged.reward_release = Number(merged.release_reward);
+        if (merged.fee_search !== undefined) merged.search_fee = Number(merged.fee_search);
+        else if (merged.search_fee !== undefined) merged.fee_search = Number(merged.search_fee);
+        if (merged.reward_release !== undefined) merged.release_reward = Number(merged.reward_release);
+        else if (merged.release_reward !== undefined) merged.reward_release = Number(merged.reward_release);
+        if (merged.penalty_false_release !== undefined) merged.cancellation_penalty = Number(merged.penalty_false_release);
+        else if (merged.cancellation_penalty !== undefined) merged.penalty_false_release = Number(merged.cancellation_penalty);
         for (const [k, v] of Object.entries(merged)) {
           const num = Number(v);
           if (!Number.isFinite(num)) continue;
@@ -237,13 +260,24 @@ th{background:#f8fafc;font-weight:700}
 .b-occ{background:#455a64}.b-leav{background:#ef6c00}.b-free{background:#2e7d32}.b-susp{background:#c62828}.b-beta{background:#1565c0}
 .pos{color:#2e7d32;font-weight:700}.neg{color:#c62828;font-weight:700}
 .mono{font-family:ui-monospace,monospace;font-size:12px;color:#475569;word-break:break-word}
-.param-sec{margin-top:18px;margin-bottom:10px;padding-bottom:6px;border-bottom:2px solid #e2e8f0;color:#1b5e20;font-size:16px;font-weight:800}
-.param-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}
+textarea{width:100%;padding:9px;border:1px solid #ccd3db;border-radius:8px;box-sizing:border-box;font-family:inherit;font-size:13px}
+.jump-nav{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px;padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px}
+.jump-pill{background:#fff;color:#0f172a;border:1px solid #cbd5e1;padding:6px 11px;border-radius:999px;font-size:12px;font-weight:700;text-decoration:none;cursor:pointer}
+.jump-pill:hover{background:#e2e8f0}
+.sec-card{background:#fff;border:1px solid #dbe3ec;border-radius:14px;padding:18px;margin-bottom:16px;box-shadow:0 1px 3px rgba(15,23,42,0.04)}
+.sec-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;padding-bottom:10px;margin-bottom:12px;border-bottom:2px solid #e2e8f0;flex-wrap:wrap}
+.sec-title{margin:0;font-size:17px;font-weight:800;color:#0f172a}
+.sec-sub{margin:4px 0 0;font-size:12.5px;color:#475569;line-height:1.4}
+.sec-tag{font-size:11px;font-weight:800;padding:4px 10px;border-radius:999px;text-transform:uppercase;letter-spacing:0.4px}
+.sub-sec{margin:16px 0 10px;padding:6px 10px;background:#f1f5f9;border-left:4px solid #334155;border-radius:6px;font-size:13px;font-weight:800;color:#1e293b}
+.param-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:12px}
 .param-box{background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:12px;display:flex;flex-direction:column;justify-content:space-between}
-.param-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:6px}
-.param-title{font-size:14px;font-weight:700;color:#0f172a}
+.param-head{display:flex;justify-content:space-between;align-items:flex-start;gap:8px;margin-bottom:6px}
+.param-title{font-size:13.5px;font-weight:700;color:#0f172a}
 .param-meta{font-size:11px;font-weight:700;color:#1565c0;background:#e3f2fd;padding:2px 7px;border-radius:10px;white-space:nowrap}
 .param-desc{font-size:12px;line-height:1.45;color:#475569;margin:0 0 10px}
+.notif-card{background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:12px;margin-bottom:10px}
+.sticky-save{position:sticky;bottom:12px;z-index:20;background:rgba(15,23,42,0.94);color:#fff;padding:12px 16px;border-radius:14px;display:flex;justify-content:space-between;align-items:center;gap:12px;box-shadow:0 8px 20px rgba(15,23,42,0.22);flex-wrap:wrap}
 @media(max-width:640px){.kpis{grid-template-columns:repeat(2,1fr)}}
 </style></head><body>
 <h1>ParkNow! — Hub Amministratore Web</h1>
@@ -344,61 +378,232 @@ th{background:#f8fafc;font-weight:700}
     </div>
   </div>
 
-  <!-- TAB 3: PARAMETRI & ZONE -->
+  <!-- TAB 3: PARAMETRI & ZONE (8 SEZIONI RIORGANIZZATE) -->
   <div id="tab_params" style="display:none">
-    <div class="card"><h2>Limitazione Zone Geografiche</h2><label><input type="checkbox" id="geofence_enabled"> Attiva funzionamento SOLO nelle zone abilitate</label>
-    <div id="zonesList"></div><hr><div class="grid"><div><label>Nome Zona</label><input id="zName" type="text" placeholder="Es. Roma - Tuscolano"></div><div><label>Raggio (km)</label><input id="zRad" type="number" step="0.1" value="1.5"></div><div><label>Latitudine</label><input id="zLat" type="number" step="0.00001"></div><div><label>Longitudine</label><input id="zLon" type="number" step="0.00001"></div></div><br><button class="sec" onclick="addZone()">+ Aggiungi Zona</button></div>
-    <div class="card"><h2>Parametri Operativi &amp; Algoritmo</h2><p style="margin-top:0;font-size:13px;color:#475569">Ogni modifica viene salvata su database e applicata al backend e all\'app. I badge blu indicano default e range consigliato.</p><div id="paramsGrid"></div></div>
-    <button onclick="saveAll()" style="width:100%;font-size:16px">Salva Tutte le Impostazioni</button>
+    <div class="jump-nav">
+      <a class="jump-pill" href="#sec_1">1. Geofence &amp; Casa</a>
+      <a class="jump-pill" href="#sec_2">2. Ripartenza &amp; In Auto</a>
+      <a class="jump-pill" href="#sec_3">3. Mappa &amp; Ricerca</a>
+      <a class="jump-pill" href="#sec_4">4. Rilascio Programmato</a>
+      <a class="jump-pill" href="#sec_5">5. Crediti &amp; Multi-Auto</a>
+      <a class="jump-pill" href="#sec_6">6. Livelli &amp; Privacy P2</a>
+      <a class="jump-pill" href="#sec_7">7. Notifiche Live</a>
+      <a class="jump-pill" href="#sec_8">8. Zone di Servizio</a>
+    </div>
+
+    <div id="paramsGrid"></div>
+
+    <div class="sec-card" id="sec_8">
+      <div class="sec-head">
+        <div>
+          <h2 class="sec-title">8. Zone Geografiche di Servizio</h2>
+          <p class="sec-sub">Limita opzionalmente l’operatività di ParkNow! a specifici quartieri o comuni durante le fasi di rollout.</p>
+        </div>
+        <span class="sec-tag" style="background:#e0f2fe;color:#0369a1">Copertura Territoriale</span>
+      </div>
+      <label style="display:flex;align-items:center;gap:8px;font-weight:700;color:#0f172a;margin-bottom:10px">
+        <input type="checkbox" id="geofence_enabled" style="width:18px;height:18px">
+        Limita operatività del servizio SOLO alle Zone Geografiche attive nell’elenco sottostante
+      </label>
+      <div id="zonesList"></div>
+      <hr style="border:0;border-top:1px solid #e2e8f0;margin:14px 0">
+      <div class="grid">
+        <div><label style="font-size:12px;font-weight:700">Nome Zona</label><input id="zName" type="text" placeholder="Es. Roma - Centro / Prati"></div>
+        <div><label style="font-size:12px;font-weight:700">Raggio copertura (km)</label><input id="zRad" type="number" step="0.1" min="0.1" value="1.5"></div>
+        <div><label style="font-size:12px;font-weight:700">Latitudine centro</label><input id="zLat" type="number" step="0.00001"></div>
+        <div><label style="font-size:12px;font-weight:700">Longitudine centro</label><input id="zLon" type="number" step="0.00001"></div>
+      </div>
+      <div style="margin-top:10px"><button class="sec" type="button" onclick="addZone()">+ Aggiungi Zona</button></div>
+    </div>
+
+    <div class="sticky-save">
+      <div>
+        <b style="font-size:14px">Salvataggio Unificato Cloud</b>
+        <div id="saveStatusMsg" style="font-size:12px;color:#cbd5e1">Salva in un clic parametri algoritmo, rilascio programmato, banner privacy P2, notifiche live e zone.</div>
+      </div>
+      <button type="button" onclick="saveAll()" style="background:#22c55e;color:#052e16;font-size:15px;padding:11px 22px">Salva Tutte le Impostazioni</button>
+    </div>
   </div>
 </div>
 
 <script>
-let PIN='', CFG={params:{},zones:[]}, ACTIVE_UID='';
-const PARAM_SECTIONS=[
+let PIN='', CFG={params:{},zones:[]}, SETTINGS={}, ACTIVE_UID='';
+
+const ADMIN_SECTIONS = [
   {
-    title:'1. Algoritmo Rilascio, Geofence & Stato In Auto',
-    items:[
-      {k:'n_passi',title:'Npassi — Soglia passi uscita Casa/Lavoro',meta:'Default: 50 | Range: 5–500',desc:'Numero di passi consecutivi necessari, quando il Wi-Fi Casa/Lavoro è scollegato, per sbloccare lo stato stazionario in "In Movimento" e attivare il Trigger 1 di richiesta rilascio.'},
-      {k:'t0_passi_sec',title:'T0passi — Reset contatore passi ancorati (s)',meta:'Default: 30s | Range: 5–300s',desc:'Tempo di inattività dopo il quale il contatore dei passi ancorati a Casa/Lavoro (Npassi) si azzera automaticamente se l’utente smette di camminare.'},
-      {k:'geofence_radius_m',title:'Rgeofence — Raggio Geofence auto (m)',meta:'Default: 100m | Range: 20–2000m',desc:'Raggio circolare attorno allo stallo parcheggiato entro cui scatta il Trigger 2 di richiesta rilascio (e rete di sicurezza se la 1ª notifica da Casa è stata ignorata).'},
-      {k:'delta_gps_m',title:'DeltaGps — Fascia radar GPS alta precisione (m)',meta:'Default: 150m | Range: 50–500m',desc:'Margine esterno al Geofence (Rgeofence + DeltaGps) entro cui il servizio passa dal GPS a risparmio energetico al GPS ad alta precisione (Mode 2) per rilevare l’ingresso e aggiornare i minuti live.'},
-      {k:'t_grazia_min',title:'Tgrazia — Grazia post-sosta & Silenzio post-NEGA (min)',meta:'Default: 5m | Range: 1–60m',desc:'Duplice utilizzo: (1) Post-parcheggio: sospende Trigger 2 e Precision Gate vicino allo stallo appena registrato, con riarmo anticipato uscendo oltre Rgeofence + 50m o rientrando sotto Wi-Fi fisso per 30s; (2) Post-rifiuto ("Nega / Non parto"): attiva un silenzio temporale assoluto di Tgrazia minuti su tutte le notifiche di rilascio e sul Precision Gate (P1/P2), ignorando il riarmo spaziale mentre cammini vicino alle auto (resta sempre attivo il rilevamento di ripartenza reale via Bluetooth, Ricarica o GPS).'},
-      {k:'t_countdown_sec',title:'Tcountdown — Countdown ripartenza In Auto (s)',meta:'Default: 30s | Range: 5–120s',desc:'Durata dell’avviso full-screen "Il sistema ha rilevato la ripartenza" (solo tasto NEGA) quando entra lo stato In Auto (Bluetooth, Ricarica USB/Qi/12V o GPS). A 0 conferma e libera lo stallo in FREE.'},
-      {k:'dt_countdown_min',title:'DTcountdown — Pausa post-NEGA e sonda GPS (min)',meta:'Default: 5m | Range: 1–60m',desc:'Pausa del rilevamento Solo-GPS dopo aver premuto NEGA sul countdown ripartenza. Allo scadere avvia una sonda GPS ad alta precisione (max 60s): al primo fix > 10 km/h spegne il GPS, resta in MOVING e rinnova DTcountdown; altrimenti riarma il sistema.'},
-      {k:'d_sgancio_m',title:'Dsgancio — Distanza sgancio Co-Movimento (m)',meta:'Default: 80m | Range: 40–300m',desc:'Distanza massima tra due utenti con targa condivisa per mantenere lo stato agganciato "In movimento con [X]". Se uno spot-check GPS supera Dsgancio, il profilo dormiente si sgancia.'}
+    id: 'sec_1',
+    title: '1. Uscita Casa/Lavoro & Geofence Avvicinamento (A Piedi)',
+    tag: 'Trigger 1 & Trigger 2',
+    tagBg: '#dcfce7', tagFg: '#166534',
+    sub: 'Governa il rilevamento a piedi quando l’utente lascia un Wi-Fi fisso (Casa/Lavoro) o si avvicina allo stallo parcheggiato, inclusa la finestra di grazia e il silenzio post-NEGA.',
+    groups: [
+      {
+        label: 'Sblocco Wi-Fi Casa/Lavoro & Avvicinamento Auto',
+        items: [
+          {k:'n_passi', type:'int', min:5, max:500, def:50, title:'Npassi — Soglia passi uscita Casa/Lavoro', meta:'Default: 50 | 5–500', desc:'Passi consecutivi necessari dopo lo sgancio del Wi-Fi Casa/Lavoro per passare a In Movimento e inviare la richiesta di rilascio (Trigger 1).'},
+          {k:'t0_passi_sec', type:'int', min:5, max:300, def:30, title:'T0passi — Reset contatore passi per pausa (s)', meta:'Default: 30s | 5–300s', desc:'Secondi di sosta oltre i quali il contatore dei passi ancorati a Casa/Lavoro viene azzerato per evitare falsi inneschi.'},
+          {k:'geofence_radius_m', type:'int', min:20, max:2000, def:100, title:'Rgeofence — Raggio Geofence auto (m)', meta:'Default: 100m | 20–2000m', desc:'Raggio attorno all’auto parcheggiata entro cui scatta la richiesta di conferma rilascio in avvicinamento (Trigger 2).'},
+          {k:'delta_gps_m', type:'int', min:50, max:500, def:150, title:'DeltaGps — Fascia pre-attivazione GPS 1Hz (m)', meta:'Default: 150m | 50–500m', desc:'Margine esterno (Rgeofence + DeltaGps) entro cui il telefono passa dal monitoraggio celle/Wi-Fi al GPS ad alta precisione.'},
+          {k:'t_grazia_min', type:'int', min:1, max:60, def:5, title:'Tgrazia — Grazia post-sosta & Silenzio post-NEGA (min)', meta:'Default: 5m | 1–60m', desc:'Duplice funzione: (1) dopo un parcheggio sospende Trigger 2 vicino allo stallo (con riarmo oltre Rgeofence+50m); (2) dopo tap su NEGA silenzia notifiche e Precision Gate per tutti i Tgrazia minuti senza riarmo spaziale.'},
+          {k:'auto_release_delay_s', type:'int', min:5, max:600, def:60, title:'Timer Silenzio-Assenso in prossimità (s)', meta:'Default: 60s | 5–600s', desc:'Secondi di attesa dopo la notifica in prossimità dello stallo prima dell’attivazione in silenzio-assenso (utenti abilitati).'}
+        ]
+      }
     ]
   },
   {
-    title:'2. Ciclo Icone Mappa (Stallo Liberato FREE)',
-    items:[
-      {k:'t_stallo_libero_sec',title:'Tstallo_libero — Durata P verde lampeggiante (s)',meta:'Default: 60s | Range: 10–600s',desc:'Secondi durante i quali lo stallo appena liberato (FREE) appare sulla mappa come segnaposto "P" verde lampeggiante (alta probabilità che sia ancora disponibile).'},
-      {k:'t_stallo_forselibero_sec',title:'Tstallo_forselibero — Durata icona rossa ? (s)',meta:'Default: 120s | Range: 10–900s',desc:'Secondi successivi a Tstallo_libero in cui lo stallo passa a icona rossa con "?" (forse occupato da terzi non iscritti). Scaduta la somma dei due tempi, lo stallo viene rimosso dalla mappa.'}
+    id: 'sec_2',
+    title: '2. Ripartenza, Stato In Auto & Punto di Parcheggio',
+    tag: 'Sensori Veicolo & GNSS',
+    tagBg: '#dbeafe', tagFg: '#1e40af',
+    sub: 'Parametri dedicati esclusivamente al riconoscimento della partenza in veicolo (Bluetooth, Ricarica o Solo-GPS), al Co-Movimento familiare e alla precisione del punto di sosta.',
+    groups: [
+      {
+        label: 'A. Countdown Ripartenza, Co-Movimento & Fissaggio Stallo',
+        items: [
+          {k:'t_countdown_sec', type:'int', min:5, max:120, def:30, title:'Tcountdown — Conto alla rovescia ripartenza In Auto (s)', meta:'Default: 30s | 5–120s', desc:'Durata dell’avviso full-screen con solo tasto NEGA all’ingresso nello stato In Auto. Allo scadere libera automaticamente lo stallo in FREE.'},
+          {k:'dt_countdown_min', type:'int', min:1, max:60, def:5, title:'DTcountdown — Pausa rilevamento GPS post-NEGA In Auto (min)', meta:'Default: 5m | 1–60m', desc:'Minuti di blocco del rilevamento In Auto Solo-GPS dopo aver premuto NEGA sul countdown (es. passeggero su bus/taxi; si sblocca prima se fai 20 passi a piedi o agganci il BT auto).'},
+          {k:'d_sgancio_m', type:'int', min:40, max:300, def:80, title:'Dsgancio — Distanza sgancio Co-Movimento (m)', meta:'Default: 80m | 40–300m', desc:'Distanza massima tra due utenti con targa condivisa per restare nello stato "In movimento con [X]" prima dello sgancio automatico.'},
+          {k:'k_retro_proiezione_parcheggio', type:'float', step:'0.05', min:0, max:2.5, def:1.0, title:'K_retro — Fattore retro-proiezione punto parcheggio', meta:'Default: 1.0 | 0.0–2.5', desc:'Corregge il ritardo tra arresto dell’auto e conferma a piedi riproiettando indietro la coordinata dello stallo (0 = disattivato, 1.0 = nominale).'}
+        ]
+      },
+      {
+        label: 'B. Catena Ripartenza Solo-GPS (Auto senza Bluetooth né Ricarica)',
+        items: [
+          {k:'r_prossimita_stallo_m', type:'int', min:10, max:80, def:30, title:'R_prossimita_stallo — Raggio imbarco e Precision Gate P1/P2 (m)', meta:'Default: 30m | 10–80m', desc:'Distanza entro cui certifica l’arrivo vicino a P1 o P2, attiva il Precision Gate e arma la finestra GPS da fermo a bordo.'},
+          {k:'t_imbarco_auto_sec', type:'int', min:30, max:600, def:180, title:'T_imbarco_auto — Tenuta GPS caldo a bordo prima di partire (s)', meta:'Default: 180s | 30–600s', desc:'Secondi per cui mantiene attivo il GPS ad alta frequenza dopo esserti seduto in auto, così da cogliere istantaneamente l’avvio della marcia.'},
+          {k:'v_min_ripartenza_kmh', type:'float', step:'0.5', min:6, max:25, def:10.0, title:'Vmin_ripartenza — Velocità minima conferma marcia (km/h)', meta:'Default: 10.0 | 6–25 km/h', desc:'Soglia Doppler minima per aprire la sequenza di conferma In Auto quando non sono presenti Bluetooth o cavo di ricarica.'},
+          {k:'n_misure_ripartenza', type:'int', min:2, max:8, def:3, title:'Nmisure_ripartenza — Fix GPS consecutivi sopra Vmin', meta:'Default: 3 fix | 2–8', desc:'Numero di campioni GPS consecutivi sopra Vmin_ripartenza richiesti per certificare che il veicolo è realmente in marcia.'},
+          {k:'d_min_ripartenza_m', type:'int', min:10, max:100, def:25, title:'Dmin_ripartenza — Allontanamento minimo dallo stallo (m)', meta:'Default: 25m | 10–100m', desc:'Spostamento reale minimo dal punto di sosta richiesto per confermare la liberazione dello stallo.'}
+        ]
+      }
     ]
   },
   {
-    title:'3. Ricerca, Prenotazione & Verifiche Server',
-    items:[
-      {k:'search_radius_meters',title:'Raggio ricerca parcheggi (m)',meta:'Default: 500m',desc:'Distanza massima predefinita attorno alla posizione dell’utente usata da "Cerca Parcheggio" per mostrare stalli in rilascio o liberi.'},
-      {k:'release_delta_minutes',title:'Preavviso uscita / Verifica rilascio (min)',meta:'Default: 5m',desc:'Finestra massima (verification_deadline) concessa allo stallo in stato LEAVING_SOON prima che il sistema consideri scaduto il mancato rilascio.'},
-      {k:'reservation_hold_minutes',title:'Max attesa prenotazione (min)',meta:'Default: 10m',desc:'Tempo massimo in cui una prenotazione stallo rimane bloccata a favore dell’utente che ha prenotato prima di decadere automaticamente.'},
-      {k:'arrival_verification_meters',title:'Tolleranza GPS arrivo allo stallo (m)',meta:'Default: 35m',desc:'Distanza GPS entro la quale il sistema considera confermato l’arrivo dell’utente prenotante sul posto auto.'},
-      {k:'polling_interval_seconds',title:'Intervallo polling stato (s)',meta:'Default: 15s',desc:'Frequenza di aggiornamento periodico dello stato stalli tra app e backend.'},
-      {k:'free_spot_ttl_minutes',title:'TTL pulizia stalli liberi backoffice (min)',meta:'Default: 15m',desc:'Soglia di sicurezza usata dalla pulizia periodica del database per rimuovere eventuali record FREE residui.'}
+    id: 'sec_3',
+    title: '3. Ciclo Icone Mappa, Ricerca & Verifiche Stallo',
+    tag: 'Mappa & Scadenze',
+    tagBg: '#e0e7ff', tagFg: '#3730a3',
+    sub: 'Controlla la durata delle icone degli stalli appena liberati sulla mappa, il raggio predefinito di ricerca e le finestre di verifica e pulizia lato server.',
+    groups: [
+      {
+        label: 'Visibilità Stalli Liberati & Parametri Ricerca',
+        items: [
+          {k:'t_stallo_libero_sec', type:'int', min:10, max:600, def:60, title:'Tstallo_libero — Durata icona P verde lampeggiante (s)', meta:'Default: 60s | 10–600s', desc:'Secondi in cui uno stallo appena liberato (FREE) lampeggia in verde sulla mappa ad alta probabilità di disponibilità.'},
+          {k:'t_stallo_forselibero_sec', type:'int', min:10, max:900, def:120, title:'Tstallo_forselibero — Durata icona rossa con "?" (s)', meta:'Default: 120s | 10–900s', desc:'Secondi successivi al verde in cui il pin diventa rosso con "?" prima di scomparire definitivamente dalla mappa.'},
+          {k:'release_delta_minutes', type:'int', min:1, max:60, def:5, title:'Finestra verifica rilascio LEAVING_SOON (min)', meta:'Default: 5m | 1–60m', desc:'Tempo massimo concesso dopo la conferma di uscita perché l’auto lasci effettivamente lo stallo prima della scadenza verifica.'},
+          {k:'search_radius_meters', type:'int', min:100, max:5000, def:500, title:'Raggio ricerca parcheggi predefinito (m)', meta:'Default: 500m | 100–5000m', desc:'Raggio iniziale assegnato ai profili per la ricerca di stalli liberi o in rilascio in "Trova parcheggio".'},
+          {k:'free_spot_ttl_minutes', type:'int', min:2, max:120, def:15, title:'TTL pulizia backoffice stalli FREE residui (min)', meta:'Default: 15m | 2–120m', desc:'Soglia di sicurezza usata dal server per ripulire dal database eventuali record FREE orfani.'}
+        ]
+      }
     ]
   },
   {
-    title:'4. Economia, Crediti & Regole Antifrode',
-    items:[
-      {k:'initial_credits',title:'Crediti iniziali nuovo utente',meta:'Default: 50 cr',desc:'Saldo crediti assegnato automaticamente alla prima creazione del profilo di un nuovo utente.'},
-      {k:'search_fee',title:'Costo prenotazione stallo (crediti)',meta:'Default: 5 cr',desc:'Crediti scalati all’utente quando conferma la prenotazione di un parcheggio su "Cerca Parcheggio".'},
-      {k:'release_reward',title:'Premio rilascio stallo (crediti)',meta:'Default: 4–10 cr',desc:'Crediti accreditati all’utente che libera effettivamente lo stallo (passaggio a FREE confermato).'},
-      {k:'cancellation_penalty',title:'Penale annullamento / falso rilascio (crediti)',meta:'Default: 15 cr',desc:'Crediti detratti in caso di annullamento tardivo o mancata liberazione dello stallo oltre la scadenza di verifica.'},
-      {k:'self_booking_block_enabled',title:'Blocco auto-prenotazione (1 = Sì, 0 = No)',meta:'Default: 1',desc:'Se impostato a 1 impedisce a un utente di prenotare il proprio stesso stallo; impostare a 0 solo durante i test con un singolo dispositivo.'}
+    id: 'sec_4',
+    title: '4. Rilascio Programmato (Finestre Orarie, Premi & Testi)',
+    tag: 'Pianificazione Oraria',
+    tagBg: '#ffedd5', tagFg: '#9a3412',
+    sub: 'Sezione dedicata unicamente alle regole di uscita programmata (Oggi / Ricorrente), alla pre-notifica di conferma e ai messaggi sui pin arancioni.',
+    groups: [
+      {
+        label: 'A. Finestra Oraria, Macro-Geofence & Soglie ETA',
+        items: [
+          {k:'fin_rilascio_min', type:'int', min:5, max:180, def:30, title:'Fin_rilascio — Ampiezza finestra programmata (min)', meta:'Default: 30m | 5–180m', desc:'Durata della fascia oraria entro cui l’utente programma l’uscita dallo stallo.'},
+          {k:'r_geofence_rilascioprogrammato_m', type:'int', min:200, max:3000, def:1000, title:'Rgeofence_rilascioprogrammato & Raggio Privacy P2 (m)', meta:'Default: 1000m | 200–3000m', desc:'Raggio macro-geofence usato sia per validare la presenza in zona nel Rilascio Programmato sia come distanza massima entro cui è visibile sulla mappa la posizione dell’auto secondaria P2.'},
+          {k:'sched_pre_notify_min', type:'int', min:5, max:60, def:15, title:'Anticipo invio Pre-notifica (min)', meta:'Default: 15m | 5–60m', desc:'Minuti prima dell’inizio finestra in cui viene mostrata la pre-notifica con i tasti Conferma / Posticipa / Annulla.'},
+          {k:'sched_postpone_step_min', type:'int', min:5, max:60, def:15, title:'Step tasto Posticipa (min)', meta:'Default: 15m | 5–60m', desc:'Minuti aggiunti all’orario programmato ogni volta che l’utente tocca Posticipa sulla pre-notifica.'},
+          {k:'sched_pre_notify_timeout_mode', type:'select', def:'EXIT_ONLY_FALLBACK', options:[
+            {v:'EXIT_ONLY_FALLBACK', l:'EXIT_ONLY_FALLBACK — Attiva solo se rileva uscita reale Casa/Geofence'},
+            {v:'PROCEED_WINDOW', l:'PROCEED_WINDOW — Attiva comunque la finestra con avviso non confermato (?)'},
+            {v:'SKIP_TODAY', l:'SKIP_TODAY — Ignora e salta la finestra odierna se non confermata'}
+          ], title:'Comportamento se l’utente ignora la Pre-notifica', meta:'Modalità Timeout', desc:'Definisce cosa accade se l’utente non risponde alla pre-notifica entro l’inizio della fascia programmata.'},
+          {k:'sched_max_eta_cancel_min', type:'int', min:5, max:60, def:20, title:'Soglia Max ETA per rollback automatico (min)', meta:'Default: 20m | 5–60m', desc:'Se la distanza stimata a piedi dall’auto supera questa soglia durante la finestra attiva, annulla l’annuncio evitando attese inutili.'},
+          {k:'sched_eta_alert_delta_min', type:'int', min:2, max:15, def:4, title:'Delta avviso ritardo ETA (min)', meta:'Default: 4m | 2–15m', desc:'Scostamento in minuti oltre il quale aggiorna l’avviso di ritardo sullo stallo programmato.'}
+        ]
+      },
+      {
+        label: 'B. Premi Crediti Dedicati al Rilascio Programmato',
+        items: [
+          {k:'reward_sched_today', type:'int', min:0, max:100, def:5, title:'Premio rilascio programmato OGGI (crediti)', meta:'Default: 5 cr | 0–100', desc:'Bonus crediti aggiuntivo riconosciuto quando viene rispettato un rilascio programmato singolo giornaliero.'},
+          {k:'reward_sched_recurring', type:'int', min:0, max:100, def:5, title:'Premio rilascio programmato RICORRENTE (crediti)', meta:'Default: 5 cr | 0–100', desc:'Bonus crediti riconosciuto quando viene rispettata una regola settimanale ricorrente.'}
+        ]
+      },
+      {
+        label: 'C. Testi Pre-notifica, Bottoni, Etichette UI & Banner Pin Mappa',
+        items: [
+          {k:'sched_pre_notify_title', type:'text', maxLen:40, def:'Rilascio parcheggio programmato', title:'Pre-notifica — Titolo', meta:'Max 40 car.', desc:'Titolo della notifica anticipata prima della finestra oraria.'},
+          {k:'sched_pre_notify_body', type:'textarea', maxLen:200, def:'Confermi che stai per liberare il parcheggio nella fascia {window_start}–{window_end}?', title:'Pre-notifica — Testo', meta:'Usa {window_start}, {window_end}', desc:'Corpo della pre-notifica con orario inizio e fine fascia.'},
+          {k:'sched_pre_notify_btn_confirm', type:'text', maxLen:16, def:'Conferma', title:'Testo bottone Conferma', meta:'Max 16 car.', desc:'Azione rapida di conferma sulla pre-notifica.'},
+          {k:'sched_pre_notify_btn_postpone', type:'text', maxLen:32, def:'Posticipa +{postpone_min}m', title:'Testo bottone Posticipa', meta:'Usa {postpone_min}', desc:'Azione rapida per slittare l’uscita dello step configurato.'},
+          {k:'sched_pre_notify_btn_cancel', type:'text', maxLen:16, def:'Annulla', title:'Testo bottone Annulla', meta:'Max 16 car.', desc:'Azione rapida per disattivare l’uscita programmata del giorno.'},
+          {k:'label_sched_main', type:'text', maxLen:36, def:'Rilascio programmato', title:'Etichetta pulsante schermata principale', meta:'Max 36 car.', desc:'Testo mostrato sul pulsante di accesso rapido al Rilascio Programmato.'},
+          {k:'label_sched_find_car', type:'text', maxLen:42, def:'Rilascio parcheggio programmato', title:'Etichetta pulsante in Trova la mia auto', meta:'Max 42 car.', desc:'Testo del comando mostrato nella vista mappa dell’auto parcheggiata.'},
+          {k:'label_sched_today', type:'text', maxLen:48, def:'Programma rilascio parcheggio oggi', title:'Titolo Scheda 1 (Oggi)', meta:'Max 48 car.', desc:'Intestazione della scheda per la programmazione singola giornaliera.'},
+          {k:'label_sched_recurring', type:'text', maxLen:48, def:'Programma rilascio parcheggio ricorrente', title:'Titolo Scheda 2 (Ricorrente)', meta:'Max 48 car.', desc:'Intestazione della scheda per la programmazione settimanale.'},
+          {k:'sched_pin_unconfirmed_msg', type:'text', maxLen:140, def:'Aggiornamento: rilascio parcheggio non confermato', title:'Messaggio banner PIN con "?" (non confermato)', meta:'Max 140 car.', desc:'Avviso mostrato in mappa a chi osserva uno stallo programmato non confermato esplicitamente.'},
+          {k:'sched_pin_soon_msg', type:'text', maxLen:140, def:'Il parcheggio sarà liberato a breve', title:'Messaggio banner PIN arancione in rilascio', meta:'Max 140 car.', desc:'Avviso mostrato sul dettaglio dello stallo programmato confermato.'}
+        ]
+      }
+    ]
+  },
+  {
+    id: 'sec_5',
+    title: '5. Economia, Crediti, Multi-Auto (P1 / P2) & Antifrode',
+    tag: 'Crediti & Regole',
+    tagBg: '#fef9c3', tagFg: '#854d0e',
+    sub: 'Gestisce saldo iniziale, premi, costi ricerca, penali per mancato rilascio o auto errata e canoni mensili per auto principale (P1) e condivisa (P2).',
+    groups: [
+      {
+        label: 'Parametri Crediti, Canoni Veicoli & Blocchi Antifrode',
+        items: [
+          {k:'initial_credits', type:'int', min:0, max:1000, def:50, title:'Crediti iniziali nuovo utente', meta:'Default: 50 cr', desc:'Saldo di benvenuto assegnato automaticamente alla creazione di un nuovo profilo utente.'},
+          {k:'reward_release', type:'int', min:0, max:200, def:10, title:'Premio rilascio stallo completato (crediti)', meta:'Default: 10 cr', desc:'Crediti accreditati all’utente quando libera effettivamente il posto auto (transizione a FREE verificata).'},
+          {k:'fee_search', type:'int', min:0, max:200, def:5, title:'Costo prenotazione / ricerca stallo (crediti)', meta:'Default: 5 cr', desc:'Crediti scalati per la ricerca/prenotazione (gratuito per profili con flag Beta Tester).'},
+          {k:'penalty_false_release', type:'int', min:0, max:200, def:15, title:'Penale falso rilascio / scadenza verifica (crediti)', meta:'Default: 15 cr', desc:'Crediti detratti se un rilascio confermato manualmente scade senza che l’auto lasci lo stallo (0 per auto-attivazioni Beta revocate).'},
+          {k:'p_errata_auto', type:'int', min:0, max:200, def:10, title:'Perrata_auto — Penale partenza con auto diversa (crediti)', meta:'Default: 10 cr', desc:'Penale applicata se l’utente annuncia il rilascio di un’auto (es. P1) ma riparte effettivamente con l’altra (P2).'},
+          {k:'monthly_credits_primary_car', type:'int', min:0, max:500, def:0, title:'Canone mensile Auto Principale P1 (cr/mese)', meta:'Default: 0 cr/mese', desc:'Costo ricorrente ogni 30 giorni per il mantenimento dell’auto principale P1.'},
+          {k:'monthly_credits_secondary_car', type:'int', min:0, max:500, def:10, title:'Canone mensile Auto Secondaria P2 (cr/mese)', meta:'Default: 10 cr/mese', desc:'Costo ricorrente ogni 30 giorni a carico dell’utente ospite dopo l’approvazione della 2ª targa P2.'},
+          {k:'self_booking_block_enabled', type:'select', def:1, isNumSelect:true, options:[
+            {v:'1', l:'1 — Attivo (Impedisce di prenotare il proprio stallo)'},
+            {v:'0', l:'0 — Disattivato (Consenti per test su singolo telefono)'}
+          ], title:'Blocco auto-prenotazione antifrode', meta:'Default: Attivo (1)', desc:'Impedisce a uno stesso utente di prenotare il proprio stallo in rilascio per generare movimenti fittizi.'}
+        ]
+      }
+    ]
+  },
+  {
+    id: 'sec_6',
+    title: '6. Livelli Utente & Privacy Auto Secondaria (Banner P2)',
+    tag: 'UX & Privacy P2',
+    tagBg: '#f3e8ff', tagFg: '#6b21a8',
+    sub: 'Personalizza i nomi commerciali dei 3 livelli di partecipazione e i messaggi mostrati in "Trova la mia auto" quando P2 è parcheggiata fuori dal raggio privacy.',
+    groups: [
+      {
+        label: 'A. Nomi Parametrici Livelli di Partecipazione',
+        items: [
+          {k:'user_level_1_name', type:'text', maxLen:28, def:'Beginner', title:'Nome Livello 1 (Solo P1 ad uso privato)', meta:'Default: Beginner', desc:'Mostrato nel Profilo e nei messaggi informativi per chi usa solo il promemoria privato della propria auto P1.'},
+          {k:'user_level_2_name', type:'text', maxLen:28, def:'Tester', title:'Nome Livello 2 (P1/P2 manuale)', meta:'Default: Tester', desc:'Livello intermedio con supporto 2ª auto P2 e segnalazioni manuali.'},
+          {k:'user_level_3_name', type:'text', maxLen:28, def:'Pioneer', title:'Nome Livello 3 (P1/P2 automatismi completi)', meta:'Default: Pioneer', desc:'Livello completo con rilevamento automatico parcheggio, geofence e rilascio.'}
+        ]
+      },
+      {
+        label: 'B. Testi Banner Privacy Auto Secondaria P2 in "Trova la mia auto" (segnaposto {raggio})',
+        items: [
+          {k:'p2_privacy_banner_compact', type:'textarea', maxLen:220, def:"Parcheggio P2 registrato ma non visibile per privacy dell'altro utente (oltre {raggio} m di distanza).", title:'Banner compatto P2 (visibile già sulla vista iniziale P1)', meta:'Usa {raggio}', desc:'Compare sotto l’indicatore di P1 quando anche P2 ha un parcheggio registrato ma l’utente si trova oltre il raggio macro-geofence (es. 1000 m).'},
+          {k:'p2_privacy_banner_title', type:'text', maxLen:140, def:"Parcheggio P2 registrato ma non visibile per privacy dell'altro utente", title:'Card estesa scheda P2 — Titolo in grassetto', meta:'Usa {raggio} opz.', desc:'Titolo dell’avviso giallo mostrato selezionando il selettore P2 quando lo stallo è protetto per privacy.'},
+          {k:'p2_privacy_banner_body', type:'textarea', maxLen:240, def:"La posizione apparirà automaticamente sulla mappa quando sarai entro {raggio} m dall'auto.", title:'Card estesa scheda P2 — Testo esplicativo', meta:'Usa {raggio}', desc:'Sottotitolo esplicativo sotto il titolo nella scheda P2; {raggio} viene sostituito automaticamente coi metri di Rgeofence_rilascioprogrammato.'}
+        ]
+      }
     ]
   }
 ];
-const ALL_PARAM_KEYS=PARAM_SECTIONS.flatMap(sec=>sec.items.map(it=>it.k));
+
+const LIVE_NOTIF_SPECS = [
+  { key: 'home_exit_release', label: '1. Uscita da Casa / Lavoro (Trigger 1 dopo Npassi)', meta: 'Richiesta conferma', hint: 'Inviata quando l’utente lascia il Wi-Fi Casa/Lavoro e supera Npassi consecutivi.', defTitle: "Stai andando a prendere l'auto?", defBody: "Hai appena lasciato casa o lavoro. Conferma se stai per liberare il tuo parcheggio." },
+  { key: 'geofence_release', label: '2. Avvicinamento Auto (Trigger 2 Geofence)', meta: 'Rete di sicurezza', hint: 'Inviata entrando a piedi entro Rgeofence dall’auto parcheggiata.', defTitle: "Stai lasciando il parcheggio?", defBody: "Ti stai avvicinando alla tua auto. Conferma per segnalare lo stallo in rilascio." },
+  { key: 'departure_countdown', label: '3. Ripartenza Rilevata In Auto (Countdown)', meta: 'Supporta {sec}', hint: 'Mostrata durante Tcountdown all’ingresso nello stato In Auto. {sec} mostra i secondi residui.', defTitle: "Il sistema ha rilevato la ripartenza", defBody: "Conferma automatica tra {sec}s • Premi NEGA se non sei in auto." },
+  { key: 'unknown_wifi', label: '4. Nuova Rete Wi-Fi Stazionaria Rilevata', meta: 'Supporta {ssid}', hint: 'Chiede se classificare una nuova rete Wi-Fi stabile come Casa o Lavoro.', defTitle: "Nuova rete Wi-Fi: {ssid}", defBody: "È Casa o Lavoro?" },
+  { key: 'departure_released', label: '5. Conferma Parcheggio Liberato (Silenziosa)', meta: 'Senza suono/vibrazione', hint: 'Notifica discreta emessa a liberazione completata (passaggio stallo a FREE).', defTitle: "Parcheggio liberato", defBody: "Segnaposto P attivato sulla mappa: stallo segnalato come libero." }
+];
 
 function esc(v){return String(v??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
 function fmtDate(iso){if(!iso)return '-';try{return new Date(iso).toLocaleString('it-IT');}catch(_){return String(iso);}}
@@ -424,38 +629,176 @@ async function unlock(){
   loadUsers();
 }
 
+function resolveFieldVal(it){
+  if(SETTINGS && SETTINGS[it.k] !== undefined && SETTINGS[it.k] !== null) return SETTINGS[it.k];
+  if(CFG.params && CFG.params[it.k] !== undefined && CFG.params[it.k] !== null) return CFG.params[it.k];
+  return it.def;
+}
+
 async function loadConfig(){
-  const r=await fetch('/api/admin/config');
-  CFG=await r.json();
-  document.getElementById('geofence_enabled').checked=Number(CFG.params.geofence_enabled)===1;
-  const g=document.getElementById('paramsGrid');g.innerHTML='';
-  for(const sec of PARAM_SECTIONS){
-    let h='<div class="param-sec">'+esc(sec.title)+'</div><div class="param-grid">';
-    for(const it of sec.items){
-      const val=(CFG.params[it.k]??0);
-      h+='<div class="param-box"><div><div class="param-head"><span class="param-title">'+esc(it.title)+'</span><span class="param-meta">'+esc(it.meta)+'</span></div><p class="param-desc">'+esc(it.desc)+'</p></div><input type="number" id="p_'+it.k+'" value="'+val+'"></div>';
+  const [rCfg, rSet] = await Promise.all([
+    fetch('/api/admin/config', {headers:{'x-admin-pin':PIN}}),
+    fetch('/api/admin/settings', {headers:{'x-admin-pin':PIN}})
+  ]);
+  CFG = await rCfg.json();
+  SETTINGS = await rSet.json();
+  document.getElementById('geofence_enabled').checked = Number(CFG.params.geofence_enabled) === 1;
+
+  const g = document.getElementById('paramsGrid');
+  let html = '';
+
+  for (const sec of ADMIN_SECTIONS) {
+    html += '<div class="sec-card" id="'+esc(sec.id)+'">';
+    html += '<div class="sec-head"><div><h2 class="sec-title">'+esc(sec.title)+'</h2><p class="sec-sub">'+esc(sec.sub)+'</p></div>';
+    html += '<span class="sec-tag" style="background:'+sec.tagBg+';color:'+sec.tagFg+'">'+esc(sec.tag)+'</span></div>';
+
+    for (const grp of sec.groups) {
+      if (sec.groups.length > 1 || grp.label) {
+        html += '<div class="sub-sec">'+esc(grp.label)+'</div>';
+      }
+      html += '<div class="param-grid">';
+      for (const it of grp.items) {
+        const val = resolveFieldVal(it);
+        html += '<div class="param-box"><div><div class="param-head"><span class="param-title">'+esc(it.title)+'</span><span class="param-meta">'+esc(it.meta)+'</span></div><p class="param-desc">'+esc(it.desc)+'</p></div>';
+        if (it.type === 'select') {
+          html += '<select id="p_'+esc(it.k)+'">';
+          for (const opt of it.options) {
+            const sel = String(val) === String(opt.v) ? ' selected' : '';
+            html += '<option value="'+esc(opt.v)+'"'+sel+'>'+esc(opt.l)+'</option>';
+          }
+          html += '</select>';
+        } else if (it.type === 'textarea') {
+          html += '<textarea id="p_'+esc(it.k)+'" rows="2" maxlength="'+(it.maxLen||240)+'">'+esc(val)+'</textarea>';
+        } else if (it.type === 'text') {
+          html += '<input type="text" id="p_'+esc(it.k)+'" maxlength="'+(it.maxLen||120)+'" value="'+esc(val)+'">';
+        } else {
+          const stepAttr = it.step ? ' step="'+esc(it.step)+'"' : ' step="1"';
+          const minAttr = it.min !== undefined ? ' min="'+it.min+'"' : '';
+          const maxAttr = it.max !== undefined ? ' max="'+it.max+'"' : '';
+          html += '<input type="number" id="p_'+esc(it.k)+'"'+stepAttr+minAttr+maxAttr+' value="'+esc(val)+'">';
+        }
+        html += '</div>';
+      }
+      html += '</div>';
     }
-    h+='</div>';
-    g.innerHTML+=h;
+    html += '</div>';
   }
+
+  const notifs = (SETTINGS && SETTINGS.notifications) || {};
+  html += '<div class="sec-card" id="sec_7">';
+  html += '<div class="sec-head"><div><h2 class="sec-title">7. Notifiche di Sistema (Modificabili Live)</h2>';
+  html += '<p class="sec-sub">I testi si aggiornano automaticamente sui telefoni Android/iOS senza rilasciare un nuovo APK. Segnaposto dinamici: <b>{sec}</b> (countdown), <b>{ssid}</b> (nome rete Wi-Fi).</p></div>';
+  html += '<span class="sec-tag" style="background:#fce7f3;color:#9d174d">Live Push &amp; Avvisi</span></div>';
+  for (const n of LIVE_NOTIF_SPECS) {
+    const cur = notifs[n.key] || {};
+    const tVal = (cur.title && String(cur.title).trim()) ? cur.title : n.defTitle;
+    const bVal = (cur.body && String(cur.body).trim()) ? cur.body : n.defBody;
+    html += '<div class="notif-card"><div class="param-head"><span class="param-title">'+esc(n.label)+'</span><span class="param-meta">'+esc(n.meta)+'</span></div>';
+    html += '<p class="param-desc">'+esc(n.hint)+'</p>';
+    html += '<div class="grid"><div><label style="font-size:11.5px;font-weight:700;color:#334155">Titolo notifica</label><input type="text" id="notif_'+esc(n.key)+'_title" maxlength="120" value="'+esc(tVal)+'"></div>';
+    html += '<div><label style="font-size:11.5px;font-weight:700;color:#334155">Messaggio notifica</label><textarea id="notif_'+esc(n.key)+'_body" rows="2" maxlength="280">'+esc(bVal)+'</textarea></div></div></div>';
+  }
+  html += '</div>';
+
+  g.innerHTML = html;
   renderZones();
 }
+
 function renderZones(){
   const el=document.getElementById('zonesList');el.innerHTML='';
+  if(!CFG.zones || !CFG.zones.length){
+    el.innerHTML='<p style="font-size:12.5px;color:#64748b;margin:4px 0">Nessuna zona configurata.</p>';
+    return;
+  }
   CFG.zones.forEach((z,i)=>{
-    el.innerHTML+='<div class="zone"><div><input type="checkbox" '+(z.active?'checked':'')+' onchange="CFG.zones['+i+'].active=this.checked"> <b>'+esc(z.name)+'</b> ('+z.lat+', '+z.lon+' · '+z.radius_km+' km)</div><button class="del" onclick="CFG.zones.splice('+i+',1);renderZones()">Elimina</button></div>';
+    el.innerHTML+='<div class="zone"><div><input type="checkbox" '+(z.active?'checked':'')+' onchange="CFG.zones['+i+'].active=this.checked"> <b>'+esc(z.name)+'</b> ('+z.lat+', '+z.lon+' · '+z.radius_km+' km)</div><button class="del" type="button" onclick="CFG.zones.splice('+i+',1);renderZones()">Elimina</button></div>';
   });
 }
+
 function addZone(){
   const name=document.getElementById('zName').value.trim(),lat=parseFloat(document.getElementById('zLat').value),lon=parseFloat(document.getElementById('zLon').value),radius_km=parseFloat(document.getElementById('zRad').value)||1.5;
-  if(!name||!isFinite(lat)||!isFinite(lon))return alert('Compila nome e coordinate');
-  CFG.zones.push({id:'z_'+Date.now(),name,lat,lon,radius_km,active:true});renderZones();
+  if(!name||!isFinite(lat)||!isFinite(lon))return alert('Compila nome e coordinate della zona');
+  CFG.zones.push({id:'z_'+Date.now(),name,lat,lon,radius_km,active:true});
+  document.getElementById('zName').value='';
+  renderZones();
 }
+
 async function saveAll(){
-  CFG.params.geofence_enabled=document.getElementById('geofence_enabled').checked?1:0;
-  for(const k of ALL_PARAM_KEYS){CFG.params[k]=Number(document.getElementById('p_'+k).value);}
-  const r=await fetch('/api/admin/config',{method:'POST',headers:{'Content-Type':'application/json','x-admin-pin':PIN},body:JSON.stringify(CFG)});
-  if(r.ok)alert('Configurazione salvata!');else alert('Errore salvataggio');
+  const statusEl = document.getElementById('saveStatusMsg');
+  statusEl.textContent = 'Salvataggio in corso...';
+  statusEl.style.color = '#fde047';
+
+  const settingsPayload = {};
+  const numericParamsForConfig = {
+    geofence_enabled: document.getElementById('geofence_enabled').checked ? 1 : 0
+  };
+  settingsPayload.geofence_enabled = numericParamsForConfig.geofence_enabled;
+
+  for (const sec of ADMIN_SECTIONS) {
+    for (const grp of sec.groups) {
+      for (const it of grp.items) {
+        const el = document.getElementById('p_' + it.k);
+        if (!el) continue;
+        if (it.type === 'int') {
+          let n = parseInt(el.value, 10);
+          if (!isFinite(n)) n = it.def;
+          if (it.min !== undefined) n = Math.max(it.min, n);
+          if (it.max !== undefined) n = Math.min(it.max, n);
+          settingsPayload[it.k] = n;
+          numericParamsForConfig[it.k] = n;
+        } else if (it.type === 'float') {
+          let n = parseFloat(String(el.value).replace(',', '.'));
+          if (!isFinite(n)) n = it.def;
+          if (it.min !== undefined) n = Math.max(it.min, n);
+          if (it.max !== undefined) n = Math.min(it.max, n);
+          n = Math.round(n * 1000) / 1000;
+          settingsPayload[it.k] = n;
+          numericParamsForConfig[it.k] = n;
+        } else if (it.type === 'select' && it.isNumSelect) {
+          const n = parseInt(el.value, 10) || 0;
+          settingsPayload[it.k] = n;
+          numericParamsForConfig[it.k] = n;
+        } else {
+          const s = el.value.trim() || String(it.def);
+          settingsPayload[it.k] = s;
+        }
+      }
+    }
+  }
+
+  const notifications = {};
+  for (const n of LIVE_NOTIF_SPECS) {
+    const tEl = document.getElementById('notif_' + n.key + '_title');
+    const bEl = document.getElementById('notif_' + n.key + '_body');
+    notifications[n.key] = {
+      title: (tEl && tEl.value.trim()) ? tEl.value.trim() : n.defTitle,
+      body: (bEl && bEl.value.trim()) ? bEl.value.trim() : n.defBody
+    };
+  }
+  settingsPayload.notifications = notifications;
+
+  const [r1, r2] = await Promise.all([
+    fetch('/api/admin/settings', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json', 'x-admin-pin': PIN},
+      body: JSON.stringify(settingsPayload)
+    }),
+    fetch('/api/admin/config', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json', 'x-admin-pin': PIN},
+      body: JSON.stringify({ params: numericParamsForConfig, zones: CFG.zones })
+    })
+  ]);
+
+  if (r1.ok && r2.ok) {
+    statusEl.textContent = 'Tutte le impostazioni, notifiche, testi P2 e zone sono state salvate con successo!';
+    statusEl.style.color = '#86efac';
+    await loadConfig();
+  } else {
+    statusEl.textContent = 'Errore durante il salvataggio. Verifica il PIN o la connessione.';
+    statusEl.style.color = '#fca5a5';
+    alert('Errore salvataggio configurazione');
+  }
 }
 
 async function loadSpots(){
@@ -625,653 +968,7 @@ async function deleteUserPrompt(uid){
   loadUsers();
 }
 </script>
-<script id="kretro-web-admin-v1">
-(function(){
-  function parseKRetro(v){
-    var n = parseFloat(String(v == null ? '1' : v).replace(',', '.'));
-    if (isNaN(n)) n = 1.0;
-    return Math.round(Math.max(0, Math.min(2.5, n)) * 1000) / 1000;
-  }
-  function ensureKRetroInput(){
-    var existing = document.querySelector('[name="k_retro_proiezione_parcheggio"], #k_retro_proiezione_parcheggio, [data-key="k_retro_proiezione_parcheggio"], [data-setting="k_retro_proiezione_parcheggio"]');
-    if (existing) {
-      existing.setAttribute('step', '0.05');
-      existing.setAttribute('min', '0');
-      existing.setAttribute('max', '2.5');
-      return existing;
-    }
-    var anchor = document.querySelector('[name="t_countdown_sec"], #t_countdown_sec, [data-key="t_countdown_sec"], [data-setting="t_countdown_sec"], [name="auto_release_delay_s"], #auto_release_delay_s, [data-key="auto_release_delay_s"], [name="reward_release"], #reward_release');
-    if (!anchor) {
-      var inputs = Array.from(document.querySelectorAll('input[type="number"]'));
-      anchor = inputs.length ? inputs[inputs.length - 1] : null;
-    }
-    if (!anchor) return null;
-    var wrap = anchor.closest('.form-group, .field, .param-item, .setting-row, tr, div') || anchor.parentElement;
-    if (!wrap || !wrap.parentElement) return null;
-    var clone = wrap.cloneNode(true);
-    var inp = clone.querySelector('input');
-    if (!inp) return null;
-    inp.id = 'k_retro_proiezione_parcheggio';
-    inp.name = 'k_retro_proiezione_parcheggio';
-    inp.setAttribute('data-key', 'k_retro_proiezione_parcheggio');
-    inp.setAttribute('data-setting', 'k_retro_proiezione_parcheggio');
-    inp.setAttribute('type', 'number');
-    inp.setAttribute('step', '0.05');
-    inp.setAttribute('min', '0');
-    inp.setAttribute('max', '2.5');
-    inp.value = window.__kRetroCachedVal != null ? String(window.__kRetroCachedVal) : '1';
-    var lbl = clone.querySelector('label, th, td:first-child, .label, strong, span');
-    if (lbl && lbl !== inp) {
-      lbl.textContent = 'K retro proiezione parcheggio (default 1.0, 0-2.5)';
-    }
-    var small = clone.querySelector('small, .hint, .desc, p');
-    if (small && small !== lbl) {
-      small.textContent = 'Fattore sperimentale amplificazione retro-proiezione punto parcheggio (0 = disattivato, 1 = 1:1).';
-    }
-    wrap.parentElement.insertBefore(clone, wrap.nextSibling);
-    return inp;
-  }
-  var origFetch = window.fetch;
-  if (origFetch) {
-    window.fetch = function(input, init){
-      var url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
-      if (url.indexOf('/api/admin/settings') !== -1 && init && String(init.method || 'GET').toUpperCase() === 'POST' && init.body) {
-        try {
-          var el = ensureKRetroInput();
-          var bodyObj = JSON.parse(init.body);
-          if (el) bodyObj.k_retro_proiezione_parcheggio = parseKRetro(el.value);
-          else if (bodyObj.k_retro_proiezione_parcheggio != null) bodyObj.k_retro_proiezione_parcheggio = parseKRetro(bodyObj.k_retro_proiezione_parcheggio);
-          init = Object.assign({}, init, { body: JSON.stringify(bodyObj) });
-        } catch (_e) {}
-      }
-      var p = origFetch.apply(this, [input, init]);
-      if (url.indexOf('/api/admin/settings') !== -1 && (!init || String(init.method || 'GET').toUpperCase() === 'GET')) {
-        p.then(function(r){ return r.clone().json(); }).then(function(d){
-          var src = (d && d.settings) ? d.settings : d;
-          if (src && src.k_retro_proiezione_parcheggio != null) {
-            window.__kRetroCachedVal = src.k_retro_proiezione_parcheggio;
-            var el = ensureKRetroInput();
-            if (el) el.value = String(src.k_retro_proiezione_parcheggio);
-          } else {
-            ensureKRetroInput();
-          }
-        }).catch(function(){});
-      }
-      return p;
-    };
-  }
-  document.addEventListener('DOMContentLoaded', function(){ setTimeout(ensureKRetroInput, 350); });
-  setInterval(ensureKRetroInput, 2000);
-})();
-</script>
 
-<script id="live-notifs-web-admin-v1">
-(function(){
-  var NOTIF_SPECS = [
-    { key: 'home_exit_release', label: '1. Uscita da Casa/Lavoro (dopo Npassi)', hint: 'Avviso prioritario all’uscita da casa o lavoro.', defTitle: "Stai andando a prendere l’auto?", defBody: "Hai appena lasciato casa o lavoro. Conferma se stai per liberare il tuo parcheggio." },
-    { key: 'geofence_release', label: '2. Avvicinamento Auto (Geofence)', hint: 'Rete di sicurezza quando entri entro Rgeofence dall’auto.', defTitle: "Stai lasciando il parcheggio?", defBody: "Ti stai avvicinando alla tua auto. Conferma per segnalare lo stallo in rilascio." },
-    { key: 'departure_countdown', label: '3. Ripartenza In Auto (Tcountdown + Full-Screen)', hint: 'Supporta il segnaposto {sec} per i secondi residui.', defTitle: "Il sistema ha rilevato la ripartenza", defBody: "Conferma automatica tra {sec}s • Premi NEGA se non sei in auto." },
-    { key: 'unknown_wifi', label: '4. Nuova Rete Wi-Fi Sconosciuta', hint: 'Supporta il segnaposto {ssid} per il nome della rete.', defTitle: "Nuova rete Wi-Fi: {ssid}", defBody: "È Casa o Lavoro?" },
-    { key: 'departure_released', label: '5. Conferma Parcheggio Liberato (Silenziosa)', hint: 'Notifica silenziosa (senza suono né vibrazione) a rilascio completato.', defTitle: "Parcheggio liberato", defBody: "Segnaposto P attivato sulla mappa: stallo segnalato come libero." }
-  ];
-
-  function ensureNotifPanel(){
-    var panel = document.getElementById('live-notifications-panel');
-    if (panel) return panel;
-    var saveBtn = document.querySelector('button[onclick*="saveAll"]');
-    if (!saveBtn || !saveBtn.parentElement) return null;
-    panel = document.createElement('div');
-    panel.id = 'live-notifications-panel';
-    panel.style.cssText = 'margin:18px 0;padding:16px;border:1px solid #cbd5e1;border-radius:10px;background:#f8fafc;';
-    var html = '<h3 style="margin:0 0 6px 0;font-size:16px;color:#0f172a;">Notifiche di Sistema (Modificabili Live)</h3>' +
-      '<p style="margin:0 0 14px 0;font-size:12px;color:#475569;">Le modifiche vengono applicate automaticamente sui telefoni entro 45s senza rigenerare l’APK.</p>';
-    NOTIF_SPECS.forEach(function(s){
-      var cached = (window.__liveNotifsCache && window.__liveNotifsCache[s.key]) || {};
-      var tVal = (cached.title || s.defTitle).replace(/"/g, '&quot;');
-      var bVal = (cached.body || s.defBody).replace(/</g, '&lt;').replace(/>/g, '&gt;');
-      html += '<div style="margin-bottom:12px;padding:10px;background:#fff;border:1px solid #e2e8f0;border-radius:8px;">' +
-        '<div style="font-weight:700;font-size:13px;color:#1e293b;margin-bottom:2px;">' + s.label + '</div>' +
-        '<div style="font-size:11px;color:#64748b;margin-bottom:8px;">' + s.hint + '</div>' +
-        '<label style="display:block;font-size:11px;font-weight:600;margin-bottom:2px;">Titolo</label>' +
-        '<input type="text" id="notif_' + s.key + '_title" value="' + tVal + '" style="width:100%;box-sizing:border-box;padding:7px 9px;margin-bottom:6px;border:1px solid #cbd5e1;border-radius:6px;" />' +
-        '<label style="display:block;font-size:11px;font-weight:600;margin-bottom:2px;">Testo</label>' +
-        '<textarea id="notif_' + s.key + '_body" rows="2" style="width:100%;box-sizing:border-box;padding:7px 9px;border:1px solid #cbd5e1;border-radius:6px;font-family:inherit;">' + bVal + '</textarea>' +
-      '</div>';
-    });
-    panel.innerHTML = html;
-    saveBtn.parentElement.insertBefore(panel, saveBtn);
-    return panel;
-  }
-
-  function applyNotifsToInputs(notifs){
-    if (!notifs || typeof notifs !== 'object') return;
-    window.__liveNotifsCache = notifs;
-    ensureNotifPanel();
-    NOTIF_SPECS.forEach(function(s){
-      var item = notifs[s.key];
-      if (!item) return;
-      var tEl = document.getElementById('notif_' + s.key + '_title');
-      var bEl = document.getElementById('notif_' + s.key + '_body');
-      if (tEl && item.title) tEl.value = item.title;
-      if (bEl && item.body) bEl.value = item.body;
-    });
-  }
-
-  function collectNotifsFromInputs(){
-    var panel = ensureNotifPanel();
-    if (!panel) return null;
-    var out = {};
-    NOTIF_SPECS.forEach(function(s){
-      var tEl = document.getElementById('notif_' + s.key + '_title');
-      var bEl = document.getElementById('notif_' + s.key + '_body');
-      out[s.key] = {
-        title: (tEl && tEl.value.trim()) ? tEl.value.trim() : s.defTitle,
-        body: (bEl && bEl.value.trim()) ? bEl.value.trim() : s.defBody
-      };
-    });
-    return out;
-  }
-
-  var prevFetch = window.fetch;
-  if (prevFetch) {
-    window.fetch = function(input, init){
-      var url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
-      if (url.indexOf('/api/admin/settings') !== -1 && init && String(init.method || 'GET').toUpperCase() === 'POST' && init.body) {
-        try {
-          var bodyObj = JSON.parse(init.body);
-          var collected = collectNotifsFromInputs();
-          if (collected) bodyObj.notifications = collected;
-          init = Object.assign({}, init, { body: JSON.stringify(bodyObj) });
-        } catch (_e) {}
-      }
-      var p = prevFetch.apply(this, [input, init]);
-      if (url.indexOf('/api/admin/settings') !== -1 && (!init || String(init.method || 'GET').toUpperCase() === 'GET')) {
-        p.then(function(r){ return r.clone().json(); }).then(function(d){
-          var src = (d && d.settings) ? d.settings : d;
-          if (src && src.notifications) applyNotifsToInputs(src.notifications);
-          else ensureNotifPanel();
-        }).catch(function(){});
-      }
-      return p;
-    };
-  }
-  document.addEventListener('DOMContentLoaded', function(){ setTimeout(ensureNotifPanel, 450); });
-  setInterval(ensureNotifPanel, 2500);
-})();
-</script>
-
-<script id="gps-departure-web-admin-v1">
-(function(){
-  function clampNum(v, minV, maxV, defV, dec){
-    var n = parseFloat(String(v == null ? defV : v).replace(',', '.'));
-    if (isNaN(n)) n = defV;
-    n = Math.max(minV, Math.min(maxV, n));
-    var f = Math.pow(10, dec || 0);
-    return Math.round(n * f) / f;
-  }
-  function ensureGpsDepPanel(){
-    var panel = document.getElementById('gps-departure-params-panel');
-    if (panel) return panel;
-    var anchor = document.getElementById('live-notifications-panel') || document.querySelector('button[onclick*="saveAll"]');
-    if (!anchor || !anchor.parentElement) return null;
-    var c = window.__gpsDepCache || {};
-    var vMin = c.v_min_ripartenza_kmh != null ? c.v_min_ripartenza_kmh : 10;
-    var nMis = c.n_misure_ripartenza != null ? c.n_misure_ripartenza : 3;
-    var dMin = c.d_min_ripartenza_m != null ? c.d_min_ripartenza_m : 25;
-    var rPros = c.r_prossimita_stallo_m != null ? c.r_prossimita_stallo_m : 30;
-    var tImb = c.t_imbarco_auto_sec != null ? c.t_imbarco_auto_sec : 180;
-    panel = document.createElement('div');
-    panel.id = 'gps-departure-params-panel';
-    panel.style.cssText = 'margin:18px 0;padding:16px;border:1px solid #93c5fd;border-radius:10px;background:#eff6ff;';
-    panel.innerHTML =
-      '<h3 style="margin:0 0 6px 0;font-size:16px;color:#1e3a8a;">Prontezza Ripartenza Solo-GPS (Senza BT / Ricarica)</h3>' +
-      '<p style="margin:0 0 12px 0;font-size:12px;color:#334155;">Attivi solo quando mancano Bluetooth Auto e cavo di ricarica: avvia la verifica a Vmin e conferma dopo N misurazioni consecutive e Dmin metri.</p>' +
-      '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;">' +
-        '<div style="background:#fff;padding:10px;border:1px solid #bfdbfe;border-radius:8px;">' +
-          '<label style="display:block;font-size:12px;font-weight:700;color:#1e293b;margin-bottom:4px;">Velocità minima analisi (km/h)</label>' +
-          '<input type="number" id="param_v_min_ripartenza_kmh" min="6" max="25" step="0.5" value="' + vMin + '" style="width:100%;box-sizing:border-box;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />' +
-          '<small style="display:block;margin-top:4px;font-size:11px;color:#64748b;">Default: 10 km/h (6-25). Soglia Doppler di aggancio.</small>' +
-        '</div>' +
-        '<div style="background:#fff;padding:10px;border:1px solid #bfdbfe;border-radius:8px;">' +
-          '<label style="display:block;font-size:12px;font-weight:700;color:#1e293b;margin-bottom:4px;">Misurazioni consecutive conferma</label>' +
-          '<input type="number" id="param_n_misure_ripartenza" min="2" max="8" step="1" value="' + nMis + '" style="width:100%;box-sizing:border-box;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />' +
-          '<small style="display:block;margin-top:4px;font-size:11px;color:#64748b;">Default: 3 fix consecutivi (2 = rapido, 4-5 = prudente).</small>' +
-        '</div>' +
-        '<div style="background:#fff;padding:10px;border:1px solid #bfdbfe;border-radius:8px;">' +
-          '<label style="display:block;font-size:12px;font-weight:700;color:#1e293b;margin-bottom:4px;">Spostamento minimo conferma (m)</label>' +
-          '<input type="number" id="param_d_min_ripartenza_m" min="10" max="100" step="5" value="' + dMin + '" style="width:100%;box-sizing:border-box;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />' +
-          '<small style="display:block;margin-top:4px;font-size:11px;color:#64748b;">Default: 25 m (10-100). Distanza netta dallo stallo/sosta.</small>' +
-        '</div>' +
-        '<div style="background:#fff;padding:10px;border:1px solid #bfdbfe;border-radius:8px;">' +
-          '<label style="display:block;font-size:12px;font-weight:700;color:#1e293b;margin-bottom:4px;">Raggio prossimità stallo P1/P2 (m)</label>' +
-          '<input type="number" id="param_r_prossimita_stallo_m" min="10" max="80" step="5" value="' + rPros + '" style="width:100%;box-sizing:border-box;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />' +
-          '<small style="display:block;margin-top:4px;font-size:11px;color:#64748b;">Default: 30 m (10-80). Certifica arrivo all&#39;auto e arma imbarco.</small>' +
-        '</div>' +
-        '<div style="background:#fff;padding:10px;border:1px solid #bfdbfe;border-radius:8px;">' +
-          '<label style="display:block;font-size:12px;font-weight:700;color:#1e293b;margin-bottom:4px;">Finestra imbarco cruscotto (sec)</label>' +
-          '<input type="number" id="param_t_imbarco_auto_sec" min="30" max="600" step="15" value="' + tImb + '" style="width:100%;box-sizing:border-box;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />' +
-          '<small style="display:block;margin-top:4px;font-size:11px;color:#64748b;">Default: 180 s (30-600). Mantiene caldo il GPS da fermo in auto.</small>' +
-        '</div>' +
-      '</div>';
-    anchor.parentElement.insertBefore(panel, anchor);
-    return panel;
-  }
-  function applyGpsDepValues(src){
-    if (!src || typeof src !== 'object') return;
-    window.__gpsDepCache = src;
-    ensureGpsDepPanel();
-    var elV = document.getElementById('param_v_min_ripartenza_kmh');
-    var elN = document.getElementById('param_n_misure_ripartenza');
-    var elD = document.getElementById('param_d_min_ripartenza_m');
-    var elR = document.getElementById('param_r_prossimita_stallo_m');
-    var elT = document.getElementById('param_t_imbarco_auto_sec');
-    if (elV && src.v_min_ripartenza_kmh != null) elV.value = String(src.v_min_ripartenza_kmh);
-    if (elN && src.n_misure_ripartenza != null) elN.value = String(src.n_misure_ripartenza);
-    if (elD && src.d_min_ripartenza_m != null) elD.value = String(src.d_min_ripartenza_m);
-    if (elR && src.r_prossimita_stallo_m != null) elR.value = String(src.r_prossimita_stallo_m);
-    if (elT && src.t_imbarco_auto_sec != null) elT.value = String(src.t_imbarco_auto_sec);
-  }
-  var prevFetch = window.fetch;
-  if (prevFetch) {
-    window.fetch = function(input, init){
-      var url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
-      if (url.indexOf('/api/admin/settings') !== -1 && init && String(init.method || 'GET').toUpperCase() === 'POST' && init.body) {
-        try {
-          ensureGpsDepPanel();
-          var bodyObj = JSON.parse(init.body);
-          var elV = document.getElementById('param_v_min_ripartenza_kmh');
-          var elN = document.getElementById('param_n_misure_ripartenza');
-          var elD = document.getElementById('param_d_min_ripartenza_m');
-          var elR = document.getElementById('param_r_prossimita_stallo_m');
-          var elT = document.getElementById('param_t_imbarco_auto_sec');
-          if (elV) bodyObj.v_min_ripartenza_kmh = clampNum(elV.value, 6, 25, 10, 1);
-          if (elN) bodyObj.n_misure_ripartenza = clampNum(elN.value, 2, 8, 3, 0);
-          if (elD) bodyObj.d_min_ripartenza_m = clampNum(elD.value, 10, 100, 25, 0);
-          if (elR) bodyObj.r_prossimita_stallo_m = clampNum(elR.value, 10, 80, 30, 0);
-          if (elT) bodyObj.t_imbarco_auto_sec = clampNum(elT.value, 30, 600, 180, 0);
-          init = Object.assign({}, init, { body: JSON.stringify(bodyObj) });
-        } catch (_e) {}
-      }
-      var p = prevFetch.apply(this, [input, init]);
-      if (url.indexOf('/api/admin/settings') !== -1 && (!init || String(init.method || 'GET').toUpperCase() === 'GET')) {
-        p.then(function(r){ return r.clone().json(); }).then(function(d){
-          var src = (d && d.settings) ? d.settings : d;
-          applyGpsDepValues(src);
-        }).catch(function(){});
-      }
-      return p;
-    };
-  }
-  document.addEventListener('DOMContentLoaded', function(){ setTimeout(ensureGpsDepPanel, 500); });
-  setInterval(ensureGpsDepPanel, 2500);
-})();
-</script>
-<script>
-(function(){
-  if (window.__schedAdminInjectedV2) return;
-  window.__schedAdminInjectedV2 = true;
-  var NUM_FIELDS = [
-    ['fin_rilascio_min','Fin_rilascio — Ampiezza finestra (min)',5,180,30],
-    ['r_geofence_rilascioprogrammato_m','Rgeofence_rilascioprogrammato (m)',200,3000,1000],
-    ['reward_sched_today','Premio crediti OGGI',0,100,5],
-    ['reward_sched_recurring','Premio crediti RICORRENTE',0,100,5],
-    ['sched_pre_notify_min','Anticipo pre-notifica (min)',5,60,15],
-    ['sched_postpone_step_min','Step Posticipa (min)',5,60,15],
-    ['sched_max_eta_cancel_min','Soglia Max ETA rollback (min)',5,60,20],
-    ['sched_eta_alert_delta_min','Delta avviso ritardo ETA (min)',2,15,4]
-  ];
-  var STR_FIELDS = [
-    ['label_sched_main','Etichetta Tasto Pagina Utente','Rilascio programmato',36],
-    ['label_sched_find_car','Etichetta Tasto Trova la mia auto','Rilascio parcheggio programmato',42],
-    ['label_sched_today','Etichetta Scheda 1 (Oggi)','Programma rilascio parcheggio oggi',48],
-    ['label_sched_recurring','Etichetta Scheda 2 (Ricorrente)','Programma rilascio parcheggio ricorrente',48],
-    ['sched_pre_notify_title','Pre-notifica — Titolo','Rilascio parcheggio programmato',40],
-    ['sched_pre_notify_body','Pre-notifica — Testo ({window_start}, {window_end})','Confermi che stai per liberare il parcheggio nella fascia {window_start}–{window_end}?',180],
-    ['sched_pre_notify_btn_confirm','Bottone Conferma (max 16)','Conferma',16],
-    ['sched_pre_notify_btn_postpone','Bottone Posticipa ({postpone_min})','Posticipa +{postpone_min}m',32],
-    ['sched_pre_notify_btn_cancel','Bottone Annulla (max 16)','Annulla',16],
-    ['sched_pin_unconfirmed_msg','Banner PIN "?" (rilascio non confermato)','Aggiornamento: rilascio parcheggio non confermato',140],
-    ['sched_pin_soon_msg','Banner PIN arancione vuoto (liberato a breve)','Il parcheggio sarà liberato a breve',140]
-  ];
-  var cache = {};
-  var fetchedOnce = false;
-  function clampInt(v, lo, hi, def) {
-    var n = parseInt(v, 10);
-    return isNaN(n) ? def : Math.max(lo, Math.min(hi, n));
-  }
-  function collectPayload(obj) {
-    NUM_FIELDS.forEach(function(f){
-      var el = document.getElementById('sched_' + f[0]);
-      if (el) obj[f[0]] = clampInt(el.value, f[2], f[3], f[4]);
-    });
-    var sel = document.getElementById('sched_timeout_mode');
-    if (sel) obj.sched_pre_notify_timeout_mode = sel.value;
-    STR_FIELDS.forEach(function(f){
-      var el = document.getElementById('sched_' + f[0]);
-      if (el && el.value.trim()) obj[f[0]] = el.value.trim().slice(0, f[3]);
-    });
-    return obj;
-  }
-  function fillInputs(src) {
-    if (!src || typeof src !== 'object') return;
-    cache = Object.assign({}, cache, src);
-    NUM_FIELDS.forEach(function(f){
-      var el = document.getElementById('sched_' + f[0]);
-      if (el && src[f[0]] != null) el.value = String(src[f[0]]);
-    });
-    var sel = document.getElementById('sched_timeout_mode');
-    if (sel && src.sched_pre_notify_timeout_mode) sel.value = String(src.sched_pre_notify_timeout_mode);
-    STR_FIELDS.forEach(function(f){
-      var el = document.getElementById('sched_' + f[0]);
-      if (el && src[f[0]] != null) el.value = String(src[f[0]]);
-    });
-  }
-  function buildCard() {
-    var box = document.createElement('div');
-    box.id = 'sched_release_admin_card';
-    box.style.cssText = 'margin:18px 0;padding:16px;border:2px solid #fb923c;border-radius:10px;background:#fff7ed;';
-    var html = '<h3 style="margin:0 0 12px 0;color:#9a3412;font-size:16px;">Rilascio Programmato — Parametri, Premi Crediti, Notifiche &amp; Tasti</h3>';
-    html += '<div style="font-size:12px;font-weight:700;color:#7c2d12;margin-bottom:8px;text-transform:uppercase;">Parametri Operativi &amp; Premi Crediti</div>';
-    html += '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;">';
-    NUM_FIELDS.forEach(function(f){
-      html += '<div><label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;color:#1e293b;">' + f[1] + '</label>' +
-              '<input type="number" id="sched_' + f[0] + '" min="' + f[2] + '" max="' + f[3] + '" value="' + f[4] + '" style="width:100%;box-sizing:border-box;padding:7px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;" /></div>';
-    });
-    html += '<div><label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;color:#1e293b;">Timeout Pre-notifica</label>' +
-            '<select id="sched_timeout_mode" style="width:100%;box-sizing:border-box;padding:7px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;">' +
-            '<option value="EXIT_ONLY_FALLBACK">EXIT_ONLY_FALLBACK</option><option value="PROCEED_WINDOW">PROCEED_WINDOW</option><option value="SKIP_TODAY">SKIP_TODAY</option></select></div>';
-    html += '</div><div style="font-size:12px;font-weight:700;color:#7c2d12;margin:14px 0 8px 0;text-transform:uppercase;">Etichette Tasti App &amp; Testi Pre-Notifica</div>';
-    html += '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:10px;">';
-    STR_FIELDS.forEach(function(f){
-      html += '<div><label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;color:#1e293b;">' + f[1] + '</label>' +
-              '<input type="text" id="sched_' + f[0] + '" maxlength="' + f[3] + '" value="' + f[2].replace(/"/g,'&quot;') + '" style="width:100%;box-sizing:border-box;padding:7px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;" /></div>';
-    });
-    html += '</div><div style="margin-top:14px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;">' +
-            '<button type="button" id="btn_save_sched_only" style="padding:9px 16px;background:#ea580c;color:#fff;border:none;border-radius:6px;font-weight:700;cursor:pointer;">Salva Rilascio Programmato, Notifiche &amp; Tasti</button>' +
-            '<span id="sched_save_msg" style="font-size:12px;font-weight:600;color:#166534;"></span></div>';
-    box.innerHTML = html;
-    box.querySelector('#btn_save_sched_only').addEventListener('click', function(){
-      var msg = document.getElementById('sched_save_msg');
-      msg.style.color = '#166534';
-      msg.textContent = 'Salvataggio in corso...';
-      fetch('/api/admin/settings', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(collectPayload({})) })
-        .then(function(r){ return r.json(); })
-        .then(function(d){ if (d && d.settings) fillInputs(d.settings); msg.textContent = 'Salvato sul server!'; })
-        .catch(function(){ msg.style.color='#b91c1c'; msg.textContent = 'Errore salvataggio'; });
-    });
-    return box;
-  }
-  function placeCardInParamsTab() {
-    var tabParams = document.getElementById('tab_params');
-    if (!tabParams) return;
-    var box = document.getElementById('sched_release_admin_card') || buildCard();
-    var ref = document.getElementById('param_v_min_ripartenza_kmh');
-    var refBox = ref ? (ref.closest('div[style*="border"]') || ref.parentElement) : null;
-    var notifPanel = document.getElementById('live-notifications-panel');
-    if (refBox && tabParams.contains(refBox) && refBox.parentElement) {
-      if (box.previousElementSibling !== refBox) refBox.insertAdjacentElement('afterend', box);
-    } else if (notifPanel && tabParams.contains(notifPanel) && notifPanel.parentElement) {
-      if (box.previousElementSibling !== notifPanel) notifPanel.insertAdjacentElement('afterend', box);
-    } else if (!tabParams.contains(box)) {
-      tabParams.appendChild(box);
-    }
-    fillInputs(cache);
-    if (!fetchedOnce) {
-      fetchedOnce = true;
-      fetch('/api/admin/settings').then(function(r){ return r.json(); }).then(function(d){
-        fillInputs(d && d.settings ? d.settings : d);
-      }).catch(function(){});
-    }
-  }
-  var origFetch = window.fetch;
-  window.fetch = function(input, init) {
-    var url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
-    if (url.indexOf('/api/admin/settings') !== -1 && init && String(init.method || 'GET').toUpperCase() === 'POST' && typeof init.body === 'string') {
-      try {
-        var bodyObj = JSON.parse(init.body);
-        init = Object.assign({}, init, { body: JSON.stringify(collectPayload(bodyObj)) });
-      } catch (_) {}
-    }
-    var p = origFetch.call(this, input, init);
-    if (url.indexOf('/api/admin/settings') !== -1 && (!init || String(init.method || 'GET').toUpperCase() === 'GET')) {
-      p.then(function(res){
-        try { res.clone().json().then(function(d){ fillInputs(d && d.settings ? d.settings : d); placeCardInParamsTab(); }); } catch (_) {}
-      });
-    }
-    return p;
-  };
-  document.addEventListener('DOMContentLoaded', placeCardInParamsTab);
-  document.addEventListener('click', function(){ setTimeout(placeCardInParamsTab, 120); }, true);
-  setTimeout(placeCardInParamsTab, 300);
-  var obs = new MutationObserver(function(){ placeCardInParamsTab(); });
-  var root = document.getElementById('tab_params') || document.body;
-  if (root) obs.observe(root, { childList: true, subtree: true });
-})();
-</script>
-<script>
-(function(){
-  if (window.__multiCarAdminInjectedV1) return;
-  window.__multiCarAdminInjectedV1 = true;
-  var MC_FIELDS = [
-    ['monthly_credits_primary_car', 'Canone Mensile Auto Principale P1 (crediti/mese)', 0, 500, 0],
-    ['monthly_credits_secondary_car', 'Canone Mensile Auto Aggiuntiva P2 (crediti/mese)', 0, 500, 10],
-    ['p_errata_auto', 'Penalità Perrata_auto — ripartenza con auto diversa (crediti)', 0, 200, 10]
-  ];
-  var latestVals = { monthly_credits_primary_car: 0, monthly_credits_secondary_car: 10, p_errata_auto: 10 };
-
-  function clampVal(v, min, max, def) {
-    var n = parseInt(String(v == null ? def : v), 10);
-    if (isNaN(n)) n = def;
-    return Math.max(min, Math.min(max, n));
-  }
-
-  function applyValuesToDom() {
-    MC_FIELDS.forEach(function(f) {
-      var el = document.getElementById('mc_' + f[0]);
-      if (el && document.activeElement !== el) {
-        el.value = String(latestVals[f[0]]);
-      }
-    });
-  }
-
-  function readValuesFromDom() {
-    var out = {};
-    MC_FIELDS.forEach(function(f) {
-      var el = document.getElementById('mc_' + f[0]);
-      var v = el ? clampVal(el.value, f[2], f[3], f[4]) : latestVals[f[0]];
-      latestVals[f[0]] = v;
-      out[f[0]] = v;
-    });
-    return out;
-  }
-
-  var origFetch = window.fetch ? window.fetch.bind(window) : null;
-  if (origFetch) {
-    window.fetch = function(input, init) {
-      var url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
-      var method = ((init && init.method) ? init.method : 'GET').toUpperCase();
-      if (method === 'POST' && (url.indexOf('/api/admin/config') !== -1 || url.indexOf('/api/admin/settings') !== -1) && init && typeof init.body === 'string') {
-        try {
-          var parsed = JSON.parse(init.body);
-          var mc = readValuesFromDom();
-          if (parsed && typeof parsed === 'object') {
-            if (parsed.params && typeof parsed.params === 'object') {
-              Object.assign(parsed.params, mc);
-            } else {
-              Object.assign(parsed, mc);
-            }
-            init = Object.assign({}, init, { body: JSON.stringify(parsed) });
-          }
-        } catch (_) {}
-      }
-      return origFetch(input, init).then(function(res) {
-        if (method === 'GET' && (url.indexOf('/api/admin/config') !== -1 || url.indexOf('/api/admin/settings') !== -1)) {
-          res.clone().json().then(function(data) {
-            var src = (data && data.params) ? data.params : (data || {});
-            MC_FIELDS.forEach(function(f) {
-              if (src[f[0]] !== undefined && src[f[0]] !== null) {
-                latestVals[f[0]] = clampVal(src[f[0]], f[2], f[3], f[4]);
-              }
-            });
-            ensureMultiCarAdminCard();
-            applyValuesToDom();
-          }).catch(function(){});
-        }
-        return res;
-      });
-    };
-  }
-
-  function ensureMultiCarAdminCard() {
-    if (document.getElementById('parknow-multicar-admin-card')) return;
-    var anchor = document.getElementById('gps-departure-params-panel')
-      || document.getElementById('live-notifications-panel')
-      || document.querySelector('button[onclick*="saveAll"]');
-    if (!anchor || !anchor.parentElement) return;
-
-    var card = document.createElement('div');
-    card.id = 'parknow-multicar-admin-card';
-    card.style.cssText = 'background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:18px;margin:16px 0;box-shadow:0 2px 8px rgba(15,23,42,0.05);font-family:system-ui,-apple-system,sans-serif;';
-    var html = '<h3 style="margin:0 0 6px 0;font-size:17px;color:#0f172a;">Gestione 2 Auto (Famiglia P1 / P2) & Penalità Errata Auto</h3>' +
-      '<p style="margin:0 0 14px 0;font-size:13px;color:#64748b;">Canone mensile in crediti per Auto Principale (P1) e Auto Aggiuntiva (P2) + penalità Perrata_auto.</p>' +
-      '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;">';
-    MC_FIELDS.forEach(function(f) {
-      html += '<div><label style="display:block;font-size:12px;font-weight:600;color:#334155;margin-bottom:4px;">' + f[1] + '</label>' +
-        '<input type="number" id="mc_' + f[0] + '" name="' + f[0] + '" data-key="' + f[0] + '" min="' + f[2] + '" max="' + f[3] + '" value="' + latestVals[f[0]] + '" ' +
-        'style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;" /></div>';
-    });
-    html += '</div><div style="margin-top:12px;display:flex;align-items:center;gap:12px;">' +
-      '<button type="button" id="mc_save_btn" style="background:#1e3a8a;color:#fff;border:none;border-radius:8px;padding:8px 16px;font-weight:600;cursor:pointer;">Salva Parametri 2 Auto</button>' +
-      '<span id="mc_save_status" style="font-size:13px;color:#15803d;"></span></div>';
-    card.innerHTML = html;
-    anchor.parentElement.insertBefore(card, anchor);
-
-    fetch('/api/admin/settings').then(function(r){ return r.json(); }).then(function(d){
-      MC_FIELDS.forEach(function(f){
-        if (d && d[f[0]] !== undefined) latestVals[f[0]] = clampVal(d[f[0]], f[2], f[3], f[4]);
-      });
-      applyValuesToDom();
-    }).catch(function(){});
-
-    var btn = document.getElementById('mc_save_btn');
-    if (btn) {
-      btn.addEventListener('click', function() {
-        var payload = readValuesFromDom();
-        var st = document.getElementById('mc_save_status');
-        if (st) { st.style.color = '#475569'; st.textContent = 'Salvataggio...'; }
-        fetch('/api/admin/settings', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        }).then(function(r){
-          if (!r.ok) throw new Error('HTTP ' + r.status);
-          if (st) { st.style.color = '#15803d'; st.textContent = 'Salvato!'; setTimeout(function(){ st.textContent = ''; }, 3000); }
-        }).catch(function(){
-          if (st) { st.style.color = '#b91c1c'; st.textContent = 'Errore salvataggio'; }
-        });
-      });
-    }
-  }
-
-  document.addEventListener('DOMContentLoaded', function(){ setTimeout(ensureMultiCarAdminCard, 600); });
-  setInterval(ensureMultiCarAdminCard, 2500);
-})();
-</script>
-<script id="user-levels-admin-v1">
-(function(){
-  if (window.__userLevelsAdminInjectedV1) return;
-  window.__userLevelsAdminInjectedV1 = true;
-  var LVL_FIELDS = [
-    ['user_level_1_name', 'Nome Livello 1 (solo P1 + auto-fix privato)', 'Beginner'],
-    ['user_level_2_name', 'Nome Livello 2 (P1/P2 + fix/rilascio manuale)', 'Tester'],
-    ['user_level_3_name', 'Nome Livello 3 (P1/P2 + automatismi completi)', 'Pioneer']
-  ];
-  var lvlVals = { user_level_1_name: 'Beginner', user_level_2_name: 'Tester', user_level_3_name: 'Pioneer' };
-  function cleanName(v, def){ var s = String(v == null ? '' : v).trim().slice(0, 28); return s || def; }
-  function applyLvlToDom(){
-    LVL_FIELDS.forEach(function(f){
-      var el = document.getElementById('ul_' + f[0]);
-      if (el && document.activeElement !== el) el.value = lvlVals[f[0]];
-    });
-  }
-  function readLvlFromDom(){
-    var out = {};
-    LVL_FIELDS.forEach(function(f){
-      var el = document.getElementById('ul_' + f[0]);
-      var v = el ? cleanName(el.value, f[2]) : lvlVals[f[0]];
-      lvlVals[f[0]] = v;
-      out[f[0]] = v;
-    });
-    return out;
-  }
-  var origF = window.fetch ? window.fetch.bind(window) : null;
-  if (origF) {
-    window.fetch = function(input, init) {
-      var url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
-      var method = ((init && init.method) ? init.method : 'GET').toUpperCase();
-      if (method === 'POST' && (url.indexOf('/api/admin/config') !== -1 || url.indexOf('/api/admin/settings') !== -1) && init && typeof init.body === 'string') {
-        try {
-          var parsed = JSON.parse(init.body);
-          var lv = readLvlFromDom();
-          if (parsed && typeof parsed === 'object') {
-            if (parsed.params && typeof parsed.params === 'object') Object.assign(parsed.params, lv);
-            else Object.assign(parsed, lv);
-            init = Object.assign({}, init, { body: JSON.stringify(parsed) });
-          }
-        } catch (_) {}
-      }
-      return origF(input, init).then(function(res){
-        if (method === 'GET' && (url.indexOf('/api/admin/config') !== -1 || url.indexOf('/api/admin/settings') !== -1)) {
-          res.clone().json().then(function(data){
-            var src = (data && data.params) ? data.params : (data || {});
-            LVL_FIELDS.forEach(function(f){ if (src[f[0]]) lvlVals[f[0]] = cleanName(src[f[0]], f[2]); });
-            ensureUserLevelsCard();
-            applyLvlToDom();
-          }).catch(function(){});
-        }
-        return res;
-      });
-    };
-  }
-  function ensureUserLevelsCard(){
-    if (document.getElementById('parknow-userlevels-admin-card')) return;
-    var anchor = document.getElementById('parknow-multicar-admin-card') || document.getElementById('gps-departure-params-panel') || document.querySelector('button[onclick*="saveAll"]');
-    if (!anchor || !anchor.parentElement) return;
-    var card = document.createElement('div');
-    card.id = 'parknow-userlevels-admin-card';
-    card.style.cssText = 'background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:18px;margin:16px 0;box-shadow:0 2px 8px rgba(15,23,42,0.05);font-family:system-ui,-apple-system,sans-serif;';
-    var html = '<h3 style="margin:0 0 6px 0;font-size:17px;color:#0f172a;">Livelli di Partecipazione Utente (Nomi Parametrici)</h3>' +
-      '<p style="margin:0 0 14px 0;font-size:13px;color:#64748b;">Personalizza i nomi mostrati nell\'app e nel backoffice per i 3 livelli additivi di partecipazione.</p>' +
-      '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;">';
-    LVL_FIELDS.forEach(function(f){
-      html += '<div><label style="display:block;font-size:12px;font-weight:600;color:#334155;margin-bottom:4px;">' + f[1] + '</label>' +
-        '<input type="text" maxlength="28" id="ul_' + f[0] + '" value="' + lvlVals[f[0]] + '" style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;" /></div>';
-    });
-    html += '</div><div style="margin-top:12px;display:flex;align-items:center;gap:12px;">' +
-      '<button type="button" id="ul_save_btn" style="background:#0f766e;color:#fff;border:none;border-radius:8px;padding:8px 16px;font-weight:600;cursor:pointer;">Salva Nomi Livelli</button>' +
-      '<span id="ul_save_status" style="font-size:13px;color:#15803d;"></span></div>';
-    card.innerHTML = html;
-    anchor.parentElement.insertBefore(card, anchor);
-    fetch('/api/admin/settings').then(function(r){ return r.json(); }).then(function(d){
-      LVL_FIELDS.forEach(function(f){ if (d && d[f[0]]) lvlVals[f[0]] = cleanName(d[f[0]], f[2]); });
-      applyLvlToDom();
-    }).catch(function(){});
-    var btn = document.getElementById('ul_save_btn');
-    if (btn) {
-      btn.addEventListener('click', function(){
-        var payload = readLvlFromDom();
-        var st = document.getElementById('ul_save_status');
-        if (st) { st.style.color = '#475569'; st.textContent = 'Salvataggio...'; }
-        fetch('/api/admin/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
-          .then(function(r){ if (!r.ok) throw new Error('HTTP ' + r.status); if (st) { st.style.color = '#15803d'; st.textContent = 'Salvato!'; setTimeout(function(){ st.textContent = ''; }, 3000); } })
-          .catch(function(){ if (st) { st.style.color = '#b91c1c'; st.textContent = 'Errore salvataggio'; } });
-      });
-    }
-  }
-  document.addEventListener('DOMContentLoaded', function(){ setTimeout(ensureUserLevelsCard, 700); });
-  setInterval(ensureUserLevelsCard, 2500);
-})();
-</script>
 </body></html>`);
   });
 };

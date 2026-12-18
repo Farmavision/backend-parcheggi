@@ -72,7 +72,10 @@ const DEFAULT_SCHED_TEXTS = {
   sched_pin_soon_msg: "Il parcheggio sarà liberato a breve",
   user_level_1_name: "Beginner",
   user_level_2_name: "Tester",
-  user_level_3_name: "Pioneer"
+  user_level_3_name: "Pioneer",
+  p2_privacy_banner_compact: "Parcheggio P2 registrato ma non visibile per privacy dell'altro utente (oltre {raggio} m di distanza).",
+  p2_privacy_banner_title: "Parcheggio P2 registrato ma non visibile per privacy dell'altro utente",
+  p2_privacy_banner_body: "La posizione apparirà automaticamente sulla mappa quando sarai entro {raggio} m dall'auto."
 };
 const activeScheduledReleases = new Map();
 const rewardedScheduledOccurrences = new Set();
@@ -93,7 +96,7 @@ function sanitizeNotificationTemplates(raw) {
   }
   const rawSched = (raw && typeof raw._sched_texts === 'object' && raw._sched_texts) ? raw._sched_texts : {};
   const cleanSched = { ...DEFAULT_SCHED_TEXTS };
-  const maxLens = { sched_pre_notify_timeout_mode: 24, label_sched_main: 36, label_sched_find_car: 42, label_sched_today: 48, label_sched_recurring: 48, sched_pre_notify_title: 40, sched_pre_notify_body: 180, sched_pre_notify_btn_confirm: 16, sched_pre_notify_btn_postpone: 32, sched_pre_notify_btn_cancel: 16, sched_pin_unconfirmed_msg: 140, sched_pin_soon_msg: 140, user_level_1_name: 28, user_level_2_name: 28, user_level_3_name: 28 };
+  const maxLens = { sched_pre_notify_timeout_mode: 24, label_sched_main: 36, label_sched_find_car: 42, label_sched_today: 48, label_sched_recurring: 48, sched_pre_notify_title: 40, sched_pre_notify_body: 180, sched_pre_notify_btn_confirm: 16, sched_pre_notify_btn_postpone: 32, sched_pre_notify_btn_cancel: 16, sched_pin_unconfirmed_msg: 140, sched_pin_soon_msg: 140, user_level_1_name: 28, user_level_2_name: 28, user_level_3_name: 28, p2_privacy_banner_compact: 220, p2_privacy_banner_title: 140, p2_privacy_banner_body: 240};
   for (const [k, maxL] of Object.entries(maxLens)) {
     if (typeof rawSched[k] === 'string' && rawSched[k].trim()) cleanSched[k] = rawSched[k].trim().slice(0, maxL);
   }
@@ -237,10 +240,20 @@ async function getSystemSettings() {
   // [K_RETRO_PARKING_V1]
   const defaults = { reward_release: 10, fee_search: 5, penalty_false_release: 15, wifi_exit_timeout_sec: 35, gps_idle_timeout_min: 12, release_delta_minutes: 5, auto_release_delay_s: 60, t_grazia_min: 5, t_countdown_sec: 30, dt_countdown_min: 5, d_sgancio_m: 80, t_stallo_libero_sec: 60, t_stallo_forselibero_sec: 120, k_retro_proiezione_parcheggio: 1.0, v_min_ripartenza_kmh: 10.0, n_misure_ripartenza: 3, d_min_ripartenza_m: 25, r_prossimita_stallo_m: 30, t_imbarco_auto_sec: 180 }; // [GPS_SOLO_DEPARTURE_V9]
   Object.assign(defaults, { fin_rilascio_min: 30, r_geofence_rilascioprogrammato_m: 1000, sched_pre_notify_min: 15, sched_postpone_step_min: 15, sched_max_eta_cancel_min: 20, sched_eta_alert_delta_min: 4, reward_sched_today: 5, reward_sched_recurring: 5, monthly_credits_primary_car: 0, monthly_credits_secondary_car: 10, p_errata_auto: 10 });
+  Object.assign(defaults, {
+    initial_credits: 50,
+    search_radius_meters: 500,
+    self_booking_block_enabled: 1,
+    free_spot_ttl_minutes: 15,
+    geofence_enabled: 0,
+  });
   if (useSupabase) {
     const { data: sRows } = await supabase.from('system_settings').select('setting_key, setting_value');
     if (sRows) sRows.forEach(r => { defaults[r.setting_key] = Number(r.setting_value); });
   }
+  if (defaults.fee_search !== undefined) defaults.search_fee = Number(defaults.fee_search);
+  if (defaults.reward_release !== undefined) defaults.release_reward = Number(defaults.reward_release);
+  if (defaults.penalty_false_release !== undefined) defaults.cancellation_penalty = Number(defaults.penalty_false_release);
   const notifAll = await getNotificationTemplates();
   const schedTexts = { ...DEFAULT_SCHED_TEXTS, ...(notifAll._sched_texts || {}) };
   delete notifAll._sched_texts;
@@ -288,7 +301,7 @@ async function ensureAndAdjustUserCredits(externalUserId, deltaAmount, transacti
   let { data: user } = await supabase.from('users').select('*').eq('external_user_id', externalUserId).maybeSingle();
   if (!user) {
     const { data: created } = await supabase.from('users')
-      .insert({ external_user_id: externalUserId, credits_balance: 50, auto_share_enabled: false, user_level: 1, search_radius_m: 500, is_beta_tester: false })
+      .insert({ external_user_id: externalUserId, credits_balance: Math.max(0, Math.trunc(Number((await getSystemSettings()).initial_credits ?? 50))), auto_share_enabled: false, user_level: 1, search_radius_m: Math.max(100, Math.trunc(Number((await getSystemSettings()).search_radius_meters ?? 500))), is_beta_tester: false })
       .select().single();
     user = created;
   }
@@ -1251,11 +1264,11 @@ app.get('/api/user/profile', async (req, res) => {
       '2': _lvlCfg.user_level_2_name || 'Tester',
       '3': _lvlCfg.user_level_3_name || 'Pioneer',
     };
-    if (!useSupabase) return res.json({ external_user_id: userId, credits_balance: 50, auto_share_enabled: false, user_level: 1, user_level_names, search_radius_m: 500, is_beta_tester: false });
+    if (!useSupabase) { const sc = await getSystemSettings(); return res.json({ external_user_id: userId, credits_balance: Math.max(0, Math.trunc(Number(sc.initial_credits ?? 50))), auto_share_enabled: false, user_level: 1, user_level_names, search_radius_m: Math.max(100, Math.trunc(Number(sc.search_radius_meters ?? 500))), is_beta_tester: false }); }
     let { data: user } = await supabase.from('users').select('*').eq('external_user_id', userId).maybeSingle();
     if (!user) {
       const { data: created } = await supabase.from('users')
-        .insert({ external_user_id: userId, credits_balance: 50, auto_share_enabled: false, user_level: 1, search_radius_m: 500, is_beta_tester: false }).select().single();
+        .insert({ external_user_id: userId, credits_balance: Math.max(0, Math.trunc(Number((await getSystemSettings()).initial_credits ?? 50))), auto_share_enabled: false, user_level: 1, search_radius_m: Math.max(100, Math.trunc(Number((await getSystemSettings()).search_radius_meters ?? 500))), is_beta_tester: false }).select().single();
       user = created;
     }
     const cleanUserLevel = [1, 2, 3].includes(Number(user?.user_level)) ? Number(user.user_level) : 3;
@@ -1335,7 +1348,10 @@ app.post('/api/user/profile', async (req, res) => {
 app.get('/api/admin/settings', async (req, res) => res.json(await getSystemSettings()));
 app.post('/api/admin/settings', async (req, res) => {
   try {
-    const bodyIn = req.body || {};
+    const bodyIn = { ...(req.body || {}) };
+    if (bodyIn.search_fee !== undefined && bodyIn.fee_search === undefined) bodyIn.fee_search = bodyIn.search_fee;
+    if (bodyIn.release_reward !== undefined && bodyIn.reward_release === undefined) bodyIn.reward_release = bodyIn.release_reward;
+    if (bodyIn.cancellation_penalty !== undefined && bodyIn.penalty_false_release === undefined) bodyIn.penalty_false_release = bodyIn.cancellation_penalty;
     const schedKeys = Object.keys(DEFAULT_SCHED_TEXTS);
     const hasSchedText = schedKeys.some(k => typeof bodyIn[k] === 'string') || (bodyIn.sched_texts && typeof bodyIn.sched_texts === 'object');
     if ((bodyIn.notifications && typeof bodyIn.notifications === 'object') || hasSchedText) {
@@ -1351,7 +1367,7 @@ app.post('/api/admin/settings', async (req, res) => {
       await saveNotificationTemplates(mergedNotifs);
     }
     if (useSupabase) {
-      for (const [k, v] of Object.entries(req.body || {})) {
+      for (const [k, v] of Object.entries(bodyIn)) {
         if (k === 'notifications' || k === 'sched_texts' || k === 'custom_holidays' || schedKeys.includes(k) || typeof v === 'object' || (typeof v === 'string' && v.trim() === '')) continue;
         const rawNum = typeof v === 'string' ? Number(v.replace(',', '.')) : Number(v);
         if (!Number.isFinite(rawNum)) continue;

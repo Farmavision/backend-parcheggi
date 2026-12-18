@@ -906,6 +906,13 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
   bool _loadingRemote = false;
   bool _hasSecondaryCar = false;
   bool _p2PrivacyHidden = false;
+  int _p2PrivacyMacroRadiusM = 1000;
+  String _p2PrivacyCompactTxt = "Parcheggio P2 registrato ma non visibile per privacy dell'altro utente (oltre {raggio} m di distanza).";
+  String _p2PrivacyTitleTxt = "Parcheggio P2 registrato ma non visibile per privacy dell'altro utente";
+  String _p2PrivacyBodyTxt = "La posizione apparirà automaticamente sulla mappa quando sarai entro {raggio} m dall'auto.";
+
+  String _renderP2PrivacyText(String tpl) =>
+      tpl.replaceAll('{raggio}', _p2PrivacyMacroRadiusM.toString()).replaceAll('{RAGGIO}', _p2PrivacyMacroRadiusM.toString());
   String _p1Label = 'P1';
   String _p2Label = 'P2';
   int _selectedSlot = 1;
@@ -936,6 +943,18 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
     final p2Lon = widget.sensorEngine.parkedLonP2;
     _carPosP2 = (p2Lat != null && p2Lon != null) ? LatLng(p2Lat, p2Lon) : null;
     _p2PrivacyHidden = widget.sensorEngine.p2HiddenByPrivacy;
+    SharedPreferences.getInstance().then((p) {
+      if (!mounted) return;
+      setState(() {
+        _p2PrivacyMacroRadiusM = p.getInt('r_geofence_rilascioprogrammato_m') ?? 1000;
+        final c = p.getString('p2_privacy_banner_compact');
+        final t = p.getString('p2_privacy_banner_title');
+        final b = p.getString('p2_privacy_banner_body');
+        if (c != null && c.trim().isNotEmpty) _p2PrivacyCompactTxt = c.trim();
+        if (t != null && t.trim().isNotEmpty) _p2PrivacyTitleTxt = t.trim();
+        if (b != null && b.trim().isNotEmpty) _p2PrivacyBodyTxt = b.trim();
+      });
+    });
     _p1Label = widget.sensorEngine.primaryCarLabel;
     _p2Label = widget.sensorEngine.secondaryCarLabel;
     _selectedSlot = (widget.sensorEngine.isSlotLeavingSoon(2) && !widget.sensorEngine.isSlotLeavingSoon(1))
@@ -1049,6 +1068,22 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
             _p2LeavingSoon = nextP2Leaving;
             _p2EtaMin = nextP2Eta;
             _p2PrivacyHidden = nextPrivacyHidden;
+            if (priv != null) {
+              final mr = (priv['macroRadiusM'] as num?)?.toInt();
+              if (mr != null && mr >= 100) _p2PrivacyMacroRadiusM = mr;
+              final bc = priv['bannerCompact']?.toString().trim();
+              final bt = priv['bannerTitle']?.toString().trim();
+              final bb = priv['bannerBody']?.toString().trim();
+              if (bc != null && bc.isNotEmpty) _p2PrivacyCompactTxt = bc;
+              if (bt != null && bt.isNotEmpty) _p2PrivacyTitleTxt = bt;
+              if (bb != null && bb.isNotEmpty) _p2PrivacyBodyTxt = bb;
+              SharedPreferences.getInstance().then((p) {
+                p.setInt('r_geofence_rilascioprogrammato_m', _p2PrivacyMacroRadiusM);
+                p.setString('p2_privacy_banner_compact', _p2PrivacyCompactTxt);
+                p.setString('p2_privacy_banner_title', _p2PrivacyTitleTxt);
+                p.setString('p2_privacy_banner_body', _p2PrivacyBodyTxt);
+              });
+            }
 
             if (pri != null) {
               final b = (pri['brand'] ?? '').toString().trim();
@@ -1637,12 +1672,12 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
                                       mainAxisSize: MainAxisSize.min,
                                       children: [
                                         Text(
-                                          'Parcheggio P2 registrato ma non visibile per privacy dell\'altro utente',
+                                          _renderP2PrivacyText(_p2PrivacyTitleTxt),
                                           style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.amber.shade900),
                                         ),
                                         const SizedBox(height: 4),
                                         Text(
-                                          'La posizione sarà visibile automaticamente quando rientri nel raggio della macro-geofence di P2.',
+                                          _renderP2PrivacyText(_p2PrivacyBodyTxt),
                                           style: TextStyle(fontSize: 12, color: Colors.amber.shade900),
                                         ),
                                       ],
@@ -1698,7 +1733,7 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
                                   const SizedBox(width: 8),
                                   Expanded(
                                     child: Text(
-                                      'Parcheggio P2 registrato ma non visibile per privacy dell\'altro utente (fuori dal raggio macro-geofence).',
+                                      _renderP2PrivacyText(_p2PrivacyCompactTxt),
                                       style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: Colors.amber.shade900),
                                     ),
                                   ),

@@ -403,6 +403,22 @@ module.exports = function registerVehiclesModule(app, deps) {
   async function getUserVehicleSpotsWithPrivacy(userId, rawUserLat, rawUserLon) {
     const settings = await getSystemSettings();
     const macroRadiusM = Math.max(200, Math.min(3000, Number(settings.r_geofence_rilascioprogrammato_m || 1000)));
+    const fmtP2Banner = (val, fallback) =>
+      String((typeof val === 'string' && val.trim()) ? val.trim() : fallback).replace(/\{raggio\}/gi, String(macroRadiusM));
+    const p2BannerTexts = {
+      bannerCompact: fmtP2Banner(
+        settings.p2_privacy_banner_compact,
+        "Parcheggio P2 registrato ma non visibile per privacy dell'altro utente (oltre {raggio} m di distanza)."
+      ),
+      bannerTitle: fmtP2Banner(
+        settings.p2_privacy_banner_title,
+        "Parcheggio P2 registrato ma non visibile per privacy dell'altro utente"
+      ),
+      bannerBody: fmtP2Banner(
+        settings.p2_privacy_banner_body,
+        "La posizione apparirà automaticamente sulla mappa quando sarai entro {raggio} m dall'auto."
+      ),
+    };
     const fees = {
       primaryMonthlyCredits: Math.max(0, Math.trunc(Number(settings.monthly_credits_primary_car ?? 0))),
       secondaryMonthlyCredits: Math.max(0, Math.trunc(Number(settings.monthly_credits_secondary_car ?? 10))),
@@ -433,7 +449,7 @@ module.exports = function registerVehiclesModule(app, deps) {
         secondaryVehicle: null,
         spotP1: sp,
         spotP2: null,
-        p2Privacy: { allowed: false, reason: 'NO_SECONDARY_CAR', macroRadiusM, hasHiddenSpot: false },
+        p2Privacy: { allowed: false, reason: 'NO_SECONDARY_CAR', macroRadiusM, hasHiddenSpot: false, ...p2BannerTexts },
       };
     }
 
@@ -520,7 +536,7 @@ module.exports = function registerVehiclesModule(app, deps) {
 
     let secondaryVehiclePayload = null;
     let spotP2 = null;
-    let p2Privacy = { allowed: false, reason: 'NO_SECONDARY_CAR', macroRadiusM, hasHiddenSpot: false, distanceM: null };
+    let p2Privacy = { allowed: false, reason: 'NO_SECONDARY_CAR', macroRadiusM, hasHiddenSpot: false, distanceM: null, ...p2BannerTexts };
 
     if (myShares && myShares[0]) {
       const sh = myShares[0];
@@ -581,6 +597,9 @@ module.exports = function registerVehiclesModule(app, deps) {
             }
           }
         }
+
+        p2Privacy = { ...p2Privacy, ...p2BannerTexts };
+
 
         secondaryVehiclePayload = {
           shareId: sh.id,
