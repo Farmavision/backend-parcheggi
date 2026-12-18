@@ -2352,6 +2352,15 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             return
         }
 
+        if (!hasActiveParking()) {
+            inCarDepartureConfirmedForSession = true
+            gpsRestingAfterAnalysis = true
+            logDeviceTrace("DEV_CD_SKIP_NO_ACTIVE_PARKING", source.uppercase(), mapOf("btConn" to isCarBtConnected, "charging" to isDeviceCharging, "spd" to getRecentVehicleSpeedKmh()))
+            ensureAlreadyReleasedSlotSyncedOnDeparture()
+            persistAndBroadcastState(forceNotification = false)
+            return
+        }
+
         departureTriggerSource = source
         val baseCountdown = getTCountdownSec()
         departureCountdownRemainingSec = if (source == "bt" && isLeavingSoonActive && hasActiveParking()) {
@@ -5509,6 +5518,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         lastMovingStateMs = 0L
         passedThroughStall = false
         isLeavingSoonActive = false
+        isBetaAutoLeavingSoon = false
+        resetBetaApproachState()
         lastSentEtaMinutes = -1
         armedForDeparturePrompt = true
         resetHomeExitSessionFlags()
@@ -6115,6 +6126,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     private fun handleBetaAutoConfirmRelease() {
         if (getUserLevel() < 3) return
+        if (graceRearmRunnable != null || isDenyReleaseMuteActive() || !hasActiveParking() || isLeavingSoonActive) return
         if (isScheduledWindowPinActive || ScheduledReleaseEngine.hasImminentOrActiveOccurrence(this, prefs)) return
         lastLocalConfirmReleaseMs = System.currentTimeMillis()
         prefs.edit().putBoolean("prompt_release", false).apply()
