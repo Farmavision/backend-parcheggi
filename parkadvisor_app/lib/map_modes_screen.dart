@@ -1524,7 +1524,8 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
     final int? walkMin = distMeters != null ? (distMeters / 75.0).ceil().clamp(1, 99) : null;
 
     final LatLng? fallbackCenter = _carPos ?? _carPosP1 ?? _carPosP2;
-    final bool showPrivacyBanner = _hasSecondaryCar && _selectedSlot == 2 && _carPosP2 == null && _p2PrivacyHidden;
+    final bool p2PrivacyNoticeVisible = _hasSecondaryCar && _carPosP2 == null && _p2PrivacyHidden;
+    final bool showPrivacyBanner = p2PrivacyNoticeVisible && _selectedSlot == 2;
 
     return Scaffold(
       appBar: AppBar(
@@ -1534,7 +1535,7 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
       ),
       body: _loadingRemote
           ? const Center(child: CircularProgressIndicator())
-          : (fallbackCenter == null && !showPrivacyBanner)
+          : (fallbackCenter == null && !p2PrivacyNoticeVisible)
               ? Center(
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
@@ -1617,12 +1618,37 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
                             ),
                           if (showPrivacyBanner)
                             Container(
+                              width: double.infinity,
                               padding: const EdgeInsets.all(14),
-                              decoration: BoxDecoration(color: Colors.amber.shade50, borderRadius: BorderRadius.circular(14), border: Border.all(color: Colors.amber.shade400)),
-                              child: const Text(
-                                'Posizione auto secondaria (P2) protetta per privacy: visibile solo quando sei entro il perimetro macro-geofence di P2.',
-                                textAlign: TextAlign.center,
-                                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                              decoration: BoxDecoration(
+                                color: Colors.amber.shade50,
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(color: Colors.amber.shade400),
+                                boxShadow: const [BoxShadow(color: Colors.black12, blurRadius: 6, offset: Offset(0, 2))],
+                              ),
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Icon(Icons.lock_outline_rounded, size: 20, color: Colors.amber.shade900),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          'Parcheggio P2 registrato ma non visibile per privacy dell\'altro utente',
+                                          style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.amber.shade900),
+                                        ),
+                                        const SizedBox(height: 4),
+                                        Text(
+                                          'La posizione sarà visibile automaticamente quando rientri nel raggio della macro-geofence di P2.',
+                                          style: TextStyle(fontSize: 12, color: Colors.amber.shade900),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
                               ),
                             )
                           else
@@ -1655,6 +1681,31 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
                                 ),
                               ),
                             ),
+                          if (p2PrivacyNoticeVisible && !showPrivacyBanner) ...[
+                            const SizedBox(height: 8),
+                            Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                              decoration: BoxDecoration(
+                                color: Colors.amber.shade50,
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(color: Colors.amber.shade400),
+                                boxShadow: const [BoxShadow(color: Colors.black12, blurRadius: 6, offset: Offset(0, 2))],
+                              ),
+                              child: Row(
+                                children: [
+                                  Icon(Icons.lock_outline_rounded, size: 18, color: Colors.amber.shade900),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      'Parcheggio P2 registrato ma non visibile per privacy dell\'altro utente (fuori dal raggio macro-geofence).',
+                                      style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: Colors.amber.shade900),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
                         ],
                       ),
                     ),

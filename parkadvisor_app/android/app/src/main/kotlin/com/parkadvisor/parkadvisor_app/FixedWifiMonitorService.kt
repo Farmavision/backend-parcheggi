@@ -1542,10 +1542,22 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             stopAlarmRingtone()
         }
         if (args["dismissReleaseNotif"] == true) {
+            val hadPromptPending = prefs.getBoolean("prompt_release", false)
             ed.putBoolean("prompt_release", false)
             cancelPromptNotification()
             if (hasActiveParking()) {
                 startDenyReleaseMute()
+                logDeviceTrace(
+                    "DEV_PROMPT_DENIED",
+                    "UI_DISMISS_PROMPT",
+                    mapOf(
+                        "hadPrompt" to hadPromptPending,
+                        "muteMin" to getTGraziaMin(),
+                        "state" to userActivityState,
+                        "distM" to (lastDistanceFromCarMeters?.toInt() ?: -1)
+                    ),
+                    flushNow = true
+                )
             }
         }
         val forceRemoteSync = args["syncRemoteSpot"] == true
@@ -6217,6 +6229,19 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         lastSentEtaMinutes = -1
         passedThroughStall = false
         startDenyReleaseMute()
+        logDeviceTrace(
+            "DEV_PROMPT_DENIED",
+            "NOTIF_USER_DENY",
+            mapOf(
+                "slot" to cancelSlot,
+                "wasLeavingSoon" to wasLeavingSoon,
+                "wasBetaAuto" to wasBetaAuto,
+                "muteMin" to getTGraziaMin(),
+                "state" to userActivityState,
+                "distM" to (lastDistanceFromCarMeters?.toInt() ?: -1)
+            ),
+            flushNow = true
+        )
         if (userActivityState == STATE_MOVING && !isOnFixedWifi() && hasActiveParking()) {
             updateGeofenceApproachMonitor(triggerImmediateCheck = false)
         }
@@ -7721,6 +7746,23 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         if (userActivityState == STATE_CO_MOVING || userActivityState == STATE_IN_CAR || (isCarBtConnected && !btDeniedUntilDisconnect) || (isDeviceCharging && !chargingIgnoredUntilUnplug)) return
         if (!bypassCoTravelPrecheck && shouldRunCoTravelChecks()) { runCoTravelPrecheckAsync(if (isHomeExit) "HOME_EXIT_PROMPT" else "GEOFENCE_PROMPT") { suppress, leaderName, leaderUid, leaderInCarAtMs -> if (suppress) enterCoMovingState(leaderName, leaderUid, leaderInCarAtMs) else showReleasePromptNotification(isHomeExit, bypassCoTravelPrecheck = true) }; return }
         prefs.edit().putBoolean("prompt_release", true).apply(); cancelPromptNotification(); persistAndBroadcastState(forceNotification = true)
+        logDeviceTrace(
+            "DEV_PROMPT_SHOWN",
+            if (isHomeExit) "HOME_EXIT_WIFI_STEPS" else "GEOFENCE_APPROACH",
+            mapOf(
+                "state" to userActivityState,
+                "anchored" to (anchoredStationaryState ?: "NONE"),
+                "wifiConnected" to isWifiTransportConnected(),
+                "fixedWifi" to isOnFixedWifi(),
+                "ssid" to currentConnectedWifiSsid,
+                "slot" to getEffectiveActiveSlot(),
+                "hasP2" to (getParkedLatLonForSlot(2) != null && !prefs.getBoolean("p2_hidden_by_privacy", false)),
+                "distM" to (lastDistanceFromCarMeters?.toInt() ?: -1),
+                "accM" to (lastKnownUserLocation?.accuracy?.toInt() ?: -1),
+                "gpsMode" to approachMonitorMode
+            ),
+            flushNow = true
+        )
         val openPi = PendingIntent.getActivity(this, 20, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
         val confirmPi = PendingIntent.getBroadcast(
