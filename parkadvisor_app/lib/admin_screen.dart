@@ -28,7 +28,7 @@ class _AdminScreenState extends State<AdminScreen> {
     }
   }
 
-  final List> _zones = [];
+  final List<Map<String, dynamic>> _zones = [];
   bool _geofenceZonesEnabled = false;
   bool _selfBookingBlockEnabled = true;
   bool _expandAll = false;
@@ -149,7 +149,7 @@ class _AdminScreenState extends State<AdminScreen> {
     );
   }
 
-  Future> _apiCall(String method, String path, {Map<String, dynamic>? body, String? pin}) async {
+  Future<Map<String, dynamic>> _apiCall(String method, String path, {Map<String, dynamic>? body, String? pin}) async {
     final uri = Uri.parse('$_backendBaseUrl$path');
     final headers = {'Content-Type': 'application/json', 'x-admin-pin': pin ?? _adminPin};
     http.Response res;
