@@ -780,7 +780,7 @@ class _AdminScreenState extends State<AdminScreen> {
                     _numField(_kRetroProiezioneCtrl, 'K_retro — Fattore retro-proiezione parcheggio', 'Default: 1.0 (0.0–2.5). Arretra la coordinata dello stallo per compensare i secondi tra arresto e conferma a piedi (0 = spento).', decimal: true),
                     _subHeader('B. Catena Ripartenza Solo-GPS (Senza Bluetooth / Ricarica)', Colors.indigo.shade700),
                     _numField(_rProssimitaStalloCtrl, 'R_prossimita_stallo — Raggio imbarco P1/P2 (metri)', 'Default: 30m (10–80m). Certifica arrivo vicino a P1/P2, Precision Gate e finestra d\'imbarco.'),
-                    _numField(_tImbarcoAutoSecCtrl, 'T_imbarco_auto — Tenuta GPS caldo a bordo (sec)', 'Default: 180s (30–600s). Mantiene pronto il GPS da fermo in abitacolo prima di mettere in moto.'),
+                    _numField(_tImbarcoAutoSecCtrl, 'T_imbarco_auto — Tenuta GPS a bordo / Moratoria post-PARKED (sec)', 'Default: 180s (30–600s). Mantiene pronto il GPS in abitacolo e applica la moratoria post-PARKED sui falsi countdown Solo-GPS (Bluetooth e Sto per uscire restano immediati).'),
                     _numField(_vMinRipartenzaCtrl, 'Vmin_ripartenza — Velocità minima marcia (km/h)', 'Default: 10.0 km/h (6–25). Soglia Doppler che apre la catena di conferma Solo-GPS.', decimal: true),
                     _numField(_nMisureRipartenzaCtrl, 'Nmisure_ripartenza — Fix GPS consecutivi sopra Vmin', 'Default: 3 fix (2–8). Campioni consecutivi richiesti per confermare lo stato In Auto.'),
                     _numField(_dMinRipartenzaCtrl, 'Dmin_ripartenza — Spostamento minimo dallo stallo (m)', 'Default: 25m (10–100m). Allontanamento reale dal punto di sosta per confermare la partenza.'),

@@ -1706,6 +1706,23 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private fun getRProssimitaStalloM(): Int = prefs.getInt("r_prossimita_stallo_m", 30).coerceIn(10, 80)
     private fun getTImbarcoAutoSec(): Int = prefs.getInt("t_imbarco_auto_sec", 180).coerceIn(30, 600)
 
+    private var lastPostParkMoratoriumLogMs: Long = 0L
+
+    private fun getLastAutoParkedAtMs(): Long {
+        return maxOf(lastLocalParkP1Ms, lastLocalParkP2Ms, prefs.getLong("last_auto_parked_at_ms", 0L))
+    }
+
+    private fun getPostParkGpsMoratoriumRemainingSec(nowMs: Long = System.currentTimeMillis()): Int {
+        if (!hasActiveParking()) return 0
+        if (isCarBtConnected || isLeavingSoonActive) return 0
+        val lastParkMs = getLastAutoParkedAtMs()
+        if (lastParkMs <= 0L || nowMs < lastParkMs) return 0
+        val elapsedMs = nowMs - lastParkMs
+        val moratoriumMs = getTImbarcoAutoSec() * 1000L
+        if (elapsedMs >= moratoriumMs) return 0
+        return (((moratoriumMs - elapsedMs) + 999L) / 1000L).toInt()
+    }
+
     private fun clearCabinBoardingWindow(consumeStillSession: Boolean = false) {
         cabinBoardingArmedUntilMs = 0L
         cabinBoardingSlot = 0
@@ -4410,11 +4427,21 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         anchoredStationaryState = null
 
         val nearForJogCheck = hasActiveParking() && (isLeavingSoonActive || passedThroughStall || (lastDistanceFromCarMeters != null && lastDistanceFromCarMeters!! <= 130f))
-        if (reliableVehicleMotion && !isActiveJoggingBlockingGpsInCar(vIst, nearForJogCheck, System.currentTimeMillis())) {
+        val nowMotionMs = System.currentTimeMillis()
+        if (reliableVehicleMotion && !isActiveJoggingBlockingGpsInCar(vIst, nearForJogCheck, nowMotionMs)) {
+            val postParkRemSec = getPostParkGpsMoratoriumRemainingSec(nowMotionMs)
             clearCabinBoardingWindow(consumeStillSession = true)
             stopNoStepGpsWindow()
             noStepGpsCycleCount = 0
-            if (!carPromptShownInCurrentBout && !isGpsInCarBlockedByRecentDeny()) {
+            if (postParkRemSec > 0) {
+                if (nowMotionMs - lastPostParkMoratoriumLogMs >= 15_000L) {
+                    lastPostParkMoratoriumLogMs = nowMotionMs
+                    logDeviceTrace("DEV_GPS_MORATORIUM_BLOCK", "NO_STEP_GPS", mapOf("remSec" to postParkRemSec, "spd" to ((vIst * 10f).toInt() / 10.0), "tImbarcoSec" to getTImbarcoAutoSec()))
+                }
+                gpsRestingAfterAnalysis = true
+                updateDynamicAccelerometerRegistration(shouldListen = true)
+                transitionUserState(STATE_MOVING)
+            } else if (!carPromptShownInCurrentBout && !isGpsInCarBlockedByRecentDeny()) {
                 carPromptShownInCurrentBout = true
                 enterInCarWithDepartureCountdown(source = "gps")
             } else {
@@ -5530,8 +5557,10 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         clearActiveTripVehicleLock()
         declaredLeavingSlot = 0
         activeTargetVehicleSlot = parkSlot
+        val nowParkMs = System.currentTimeMillis()
+        lastPostParkMoratoriumLogMs = 0L
         if (parkSlot == 2) {
-            lastLocalParkP2Ms = System.currentTimeMillis()
+            lastLocalParkP2Ms = nowParkMs
             prefs.edit()
                 .putString("parked_lat_p2", lat.toString())
                 .putString("parked_lon_p2", lon.toString())
@@ -5539,14 +5568,16 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 .putBoolean("p2_hidden_by_privacy", false)
                 .putBoolean("p2_leaving_soon", false)
                 .putBoolean("prompt_release", false)
+                .putLong("last_auto_parked_at_ms", nowParkMs)
                 .apply()
         } else {
-            lastLocalParkP1Ms = System.currentTimeMillis()
+            lastLocalParkP1Ms = nowParkMs
             prefs.edit()
                 .putString("parked_lat", lat.toString())
                 .putString("parked_lon", lon.toString())
                 .putString("parked_source", "auto")
                 .putBoolean("prompt_release", false)
+                .putLong("last_auto_parked_at_ms", nowParkMs)
                 .apply()
         }
 
@@ -5808,7 +5839,14 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             }
 
             if (spanSec >= minSpanSec && avgSpeedKmh >= effVMin && antiZigzagOk && netDisplacementOk) {
-                if (userActivityState != STATE_IN_CAR && !carPromptShownInCurrentBout && !isGpsInCarBlockedByRecentDeny()) {
+                val postParkRemSec = getPostParkGpsMoratoriumRemainingSec(nowWallMs)
+                if (postParkRemSec > 0) {
+                    consecutiveDepartureFixes.clear()
+                    if (nowWallMs - lastPostParkMoratoriumLogMs >= 15_000L) {
+                        lastPostParkMoratoriumLogMs = nowWallMs
+                        logDeviceTrace("DEV_GPS_MORATORIUM_BLOCK", "GPS_VERIFY", mapOf("remSec" to postParkRemSec, "spd" to ((avgSpeedKmh * 10f).toInt() / 10.0), "tImbarcoSec" to getTImbarcoAutoSec()))
+                    }
+                } else if (userActivityState != STATE_IN_CAR && !carPromptShownInCurrentBout && !isGpsInCarBlockedByRecentDeny()) {
                     carPromptShownInCurrentBout = true
                     clearCabinBoardingWindow(consumeStillSession = true)
                     stopNoStepGpsWindow()
