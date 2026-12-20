@@ -761,7 +761,7 @@ class _AdminScreenState extends State<AdminScreen> {
                     _numField(_t0PassiSecCtrl, 'T0passi — Reset contatore passi per pausa (sec)', 'Default: 30s (5–300s). Azzera i passi ancorati se l\'utente si ferma.'),
                     _numField(_geofenceRadiusMCtrl, 'Rgeofence — Raggio Geofence auto (metri)', 'Default: 100m (20–2000m). Raggio intorno allo stallo per la richiesta rilascio (Trigger 2).'),
                     _numField(_deltaGpsMCtrl, 'DeltaGps — Fascia pre-attivazione GPS 1Hz (metri)', 'Default: 150m (50–500m). Accende il GPS rapido entrando in Rgeofence + DeltaGps.'),
-                    _numField(_tGraziaMinCtrl, 'Tgrazia — Grazia post-sosta & Silenzio post-NEGA (min)', 'Default: 5m (1–60m). 1) Post-parcheggio: sospende Trigger 2 vicino allo stallo (riarmo oltre Rgeofence+50m). 2) Post-NEGA: silenzio assoluto su notifiche e Precision Gate per tutti i Tgrazia minuti.'),
+                    _numField(_tGraziaMinCtrl, 'Tgrazia — Grazia post-sosta & Escalation ignorati (min)', 'Default: 5m (1–60m). Grazia post-sosta (1x); se la notifica Geofence è ignorata riprova a 3x e 6x Tgrazia (max 3 avvisi poi stop). Tap su Rifiuta sospende i preavvisi fino alla ripartenza.'),
                     _numField(_autoReleaseDelayCtrl, 'Timer Silenzio-Assenso in prossimità (sec)', 'Default: 60s (5–600s). Attesa dopo la notifica in prossimità prima del rilascio automatico.'),
                   ],
                 ),
