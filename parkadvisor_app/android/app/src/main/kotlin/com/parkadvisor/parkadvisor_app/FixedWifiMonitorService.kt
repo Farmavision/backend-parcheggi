@@ -2457,6 +2457,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         if ((preDecl == 1 || preDecl == 2) && !(isCarBtConnected && (connectedCarBtSlot == 1 || connectedCarBtSlot == 2) && connectedCarBtSlot != preDecl)) {
             setLastDrivenVehicleSlot(preDecl)
         }
+        captureTripStartP2AndTryAdoptPartnerLock(curLoc)
         if (curLoc != null && (lastSlowOriginLocation == null || (System.currentTimeMillis() - lastSlowOriginMs) > 90_000L)) {
             if (isLocationFresh(curLoc, 25L) && curLoc.accuracy <= 45f) {
                 lastSlowOriginLocation = Location(curLoc)
@@ -3486,12 +3487,126 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         setLastDrivenVehicleSlot(0)
     }
 
+    private var remotePartnerP2DepLat: Double = Double.NaN
+    private var remotePartnerP2DepLon: Double = Double.NaN
+    private var remotePartnerP2DepAtMs: Long = 0L
+    private var tripStartKnownP2Coords: Pair<Double, Double>? = null
+    private var boardedNearPartnerP2ReleaseInCurrentTrip: Boolean = false
+    private var ambiguousSlotPrecheckInFlight: Boolean = false
+    private var bypassAmbiguousSlotPrecheck: Boolean = false
+
+    private fun clearRemotePartnerP2DepartureHint() {
+        remotePartnerP2DepLat = Double.NaN
+        remotePartnerP2DepLon = Double.NaN
+        remotePartnerP2DepAtMs = 0L
+        boardedNearPartnerP2ReleaseInCurrentTrip = false
+        prefs.edit()
+            .remove("rem_partner_p2_dep_lat")
+            .remove("rem_partner_p2_dep_lon")
+            .remove("rem_partner_p2_dep_ts")
+            .apply()
+    }
+
+    private fun getRecentRemotePartnerP2Departure(nowMs: Long = System.currentTimeMillis(), maxAgeMs: Long = 300_000L): Pair<Double, Double>? {
+        if (remotePartnerP2DepAtMs == 0L) {
+            val ts = prefs.getLong("rem_partner_p2_dep_ts", 0L)
+            val lat = prefs.getString("rem_partner_p2_dep_lat", null)?.toDoubleOrNull()
+            val lon = prefs.getString("rem_partner_p2_dep_lon", null)?.toDoubleOrNull()
+            if (ts > 0L && lat != null && lon != null) {
+                remotePartnerP2DepAtMs = ts
+                remotePartnerP2DepLat = lat
+                remotePartnerP2DepLon = lon
+            }
+        }
+        if (remotePartnerP2DepAtMs <= 0L || remotePartnerP2DepLat.isNaN() || remotePartnerP2DepLon.isNaN()) return null
+        if ((nowMs - remotePartnerP2DepAtMs) > maxAgeMs) return null
+        return Pair(remotePartnerP2DepLat, remotePartnerP2DepLon)
+    }
+
+    private fun hasExplicitP1Lock(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (isCarBtConnected && connectedCarBtSlot == 1) return true
+        if (lastDisconnectedCarBtSlot == 1 && (nowMs - lastDisconnectedCarBtMs) <= 15 * 60_000L) return true
+        if (getPersistedTripReleasedSlot() == 1) return true
+        if (getPersistedLastDrivenVehicleSlot() == 1) return true
+        if (getPersistedDeclaredLeavingSlot() == 1) return true
+        return false
+    }
+
+    private fun recordRemotePartnerP2Departure(lat: Double, lon: Double, isFreeNow: Boolean, nowMs: Long = System.currentTimeMillis()) {
+        if (!hasSecondaryCarConfigured() || hasExplicitP1Lock(nowMs)) return
+        if (isOnFixedWifi() && userActivityState != STATE_IN_CAR) return
+        val nearStallP2 = (nowMs - lastNearStallP2Ms) <= 300_000L
+        val refLoc = listOfNotNull(
+            inCarBoardingLocation?.takeIf { (nowMs - inCarBoardingMs) <= 15 * 60_000L && it.accuracy <= 85f },
+            lastSlowOriginLocation?.takeIf { (nowMs - lastSlowOriginMs) <= 10 * 60_000L && it.accuracy <= 85f },
+            bestAvailableCoTravelLocation()?.takeIf { isLocationFresh(it, 180L) && it.accuracy <= 95f }
+        ).firstOrNull()
+        val dP2 = if (refLoc != null) distanceMetersBetween(refLoc.latitude, refLoc.longitude, lat, lon) else Float.MAX_VALUE
+        if (!nearStallP2 && dP2 > 220f) return
+        val p1 = getParkedLatLonForSlot(1)
+        if (p1 != null && refLoc != null) {
+            val dP1 = distanceMetersBetween(refLoc.latitude, refLoc.longitude, p1.first, p1.second)
+            if (dP1 <= 35f && dP2 > 80f) return
+        }
+        remotePartnerP2DepLat = lat
+        remotePartnerP2DepLon = lon
+        remotePartnerP2DepAtMs = nowMs
+        prefs.edit()
+            .putString("rem_partner_p2_dep_lat", lat.toString())
+            .putString("rem_partner_p2_dep_lon", lon.toString())
+            .putLong("rem_partner_p2_dep_ts", nowMs)
+            .apply()
+        if (userActivityState == STATE_IN_CAR) {
+            boardedNearPartnerP2ReleaseInCurrentTrip = true
+            lockDrivenTripSlot(2, markReleased = isFreeNow)
+            logDeviceTrace("DEV_P2_PARTNER_LOCK", "REMOTE_SYNC_WHILE_IN_CAR", mapOf("isFree" to isFreeNow, "distM" to (if (dP2 < 10_000f) dP2.toInt() else -1)))
+        }
+    }
+
+    private fun captureTripStartP2AndTryAdoptPartnerLock(curLoc: Location?) {
+        val nowMs = System.currentTimeMillis()
+        tripStartKnownP2Coords = getParkedLatLonForSlot(2)
+        if (!hasSecondaryCarConfigured() || hasExplicitP1Lock(nowMs)) return
+        val remP2 = getRecentRemotePartnerP2Departure(nowMs, maxAgeMs = 300_000L) ?: return
+        val nearStallP2 = (nowMs - lastNearStallP2Ms) <= 300_000L
+        val refLoc = curLoc ?: inCarBoardingLocation ?: lastSlowOriginLocation
+        val dP2 = if (refLoc != null) distanceMetersBetween(refLoc.latitude, refLoc.longitude, remP2.first, remP2.second) else Float.MAX_VALUE
+        if (nearStallP2 || dP2 <= 220f) {
+            val p1 = getParkedLatLonForSlot(1)
+            if (p1 != null && refLoc != null) {
+                val dP1 = distanceMetersBetween(refLoc.latitude, refLoc.longitude, p1.first, p1.second)
+                if (dP1 <= 35f && dP2 > 80f) return
+            }
+            boardedNearPartnerP2ReleaseInCurrentTrip = true
+            lockDrivenTripSlot(2, markReleased = true)
+            logDeviceTrace("DEV_P2_PARTNER_LOCK", "BOARDING_AFTER_PARTNER_RELEASE", mapOf("distM" to (if (dP2 < 10_000f) dP2.toInt() else -1)))
+        }
+    }
+
+    private fun hasExplicitSlotLockForNewParking(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (connectedCarBtSlot == 1 || connectedCarBtSlot == 2) return true
+        if ((lastDisconnectedCarBtSlot == 1 || lastDisconnectedCarBtSlot == 2) && (nowMs - lastDisconnectedCarBtMs) <= 15 * 60_000L) return true
+        if (getPersistedTripReleasedSlot() in 1..2) return true
+        if (getPersistedLastDrivenVehicleSlot() in 1..2) return true
+        if (getPersistedDeclaredLeavingSlot() in 1..2) return true
+        if (prefs.getBoolean("p2_leaving_soon", false)) return true
+        if (boardedNearPartnerP2ReleaseInCurrentTrip) return true
+        if (activeCaptureChannel == "CHARGING_UNPLUG" || activeCaptureMethod.contains("CHARGING", ignoreCase = true)) {
+            val p1Chg = prefs.getBoolean("car_p1_use_charging", true)
+            val p2Chg = prefs.getBoolean("car_p2_use_charging", true)
+            if ((hasSecondaryCarConfigured() && !p1Chg && p2Chg) || (p1Chg && !p2Chg)) return true
+        }
+        return false
+    }
+
     private fun clearActiveTripVehicleLock() {
         setDeclaredLeavingSlotPersisted(0)
         setLastDrivenVehicleSlot(0)
         setPersistedTripReleasedSlot(0)
         inCarBoardingLocation = null
         inCarBoardingMs = 0L
+        tripStartKnownP2Coords = null
+        clearRemotePartnerP2DepartureHint()
     }
 
     private fun shouldExecuteAutoDepartureOnActiveParking(): Boolean {
@@ -3608,27 +3723,71 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         return activeTargetVehicleSlot.coerceIn(1, 2)
     }
 
+    private var lastResolvedParkingSlotReason: String = "DEFAULT_P1"
+
     private fun resolveSlotForNewParking(lat: Double, lon: Double): Int {
         val nowMs = System.currentTimeMillis()
-        if (connectedCarBtSlot == 1 || connectedCarBtSlot == 2) return connectedCarBtSlot
+        if (connectedCarBtSlot == 1 || connectedCarBtSlot == 2) {
+            lastResolvedParkingSlotReason = "BT_CONNECTED"
+            return connectedCarBtSlot
+        }
         if ((lastDisconnectedCarBtSlot == 1 || lastDisconnectedCarBtSlot == 2) &&
             (nowMs - lastDisconnectedCarBtMs) <= 15 * 60_000L) {
+            lastResolvedParkingSlotReason = "BT_RECENT_DISCONNECT"
             return lastDisconnectedCarBtSlot
         }
         val rel = getPersistedTripReleasedSlot()
-        if (rel == 1 || rel == 2) return rel
+        if (rel == 1 || rel == 2) {
+            lastResolvedParkingSlotReason = "TRIP_RELEASED_LOCK"
+            return rel
+        }
         val drv = getPersistedLastDrivenVehicleSlot()
-        if (drv == 1 || drv == 2) return drv
+        if (drv == 1 || drv == 2) {
+            lastResolvedParkingSlotReason = "LAST_DRIVEN_LOCK"
+            return drv
+        }
         val decl = getPersistedDeclaredLeavingSlot()
-        if (decl == 1 || decl == 2) return decl
-        if (prefs.getBoolean("p2_leaving_soon", false)) return 2
+        if (decl == 1 || decl == 2) {
+            lastResolvedParkingSlotReason = "DECLARED_LEAVING_LOCK"
+            return decl
+        }
+        if (prefs.getBoolean("p2_leaving_soon", false)) {
+            lastResolvedParkingSlotReason = "P2_LEAVING_SOON_PREF"
+            return 2
+        }
+        if (boardedNearPartnerP2ReleaseInCurrentTrip) {
+            lastResolvedParkingSlotReason = "PARTNER_P2_DEPARTURE_PROXIMITY"
+            return 2
+        }
         if (activeCaptureChannel == "CHARGING_UNPLUG" ||
             activeCaptureMethod.contains("CHARGING", ignoreCase = true)) {
             val p1Chg = prefs.getBoolean("car_p1_use_charging", true)
             val p2Chg = prefs.getBoolean("car_p2_use_charging", true)
-            if (hasSecondaryCarConfigured() && !p1Chg && p2Chg) return 2
-            if (p1Chg && !p2Chg) return 1
+            if (hasSecondaryCarConfigured() && !p1Chg && p2Chg) {
+                lastResolvedParkingSlotReason = "CHARGING_ONLY_P2"
+                return 2
+            }
+            if (p1Chg && !p2Chg) {
+                lastResolvedParkingSlotReason = "CHARGING_ONLY_P1"
+                return 1
+            }
         }
+        if (hasSecondaryCarConfigured()) {
+            val p1Coords = getParkedLatLonForSlot(1)
+            val p2Coords = getParkedLatLonForSlot(2)
+            if (p2Coords != null) {
+                val dToP2 = distanceMetersBetween(lat, lon, p2Coords.first, p2Coords.second)
+                val dToP1 = if (p1Coords != null) distanceMetersBetween(lat, lon, p1Coords.first, p1Coords.second) else Float.MAX_VALUE
+                val startP2 = tripStartKnownP2Coords
+                val p2AlreadyHereBeforeTrip = startP2 != null &&
+                    distanceMetersBetween(lat, lon, startP2.first, startP2.second) <= 140f
+                if (!p2AlreadyHereBeforeTrip && dToP2 <= 95f && dToP1 > 150f) {
+                    lastResolvedParkingSlotReason = "CO_ARRIVED_P2_SAME_SPOT"
+                    return 2
+                }
+            }
+        }
+        lastResolvedParkingSlotReason = "DEFAULT_P1"
         return 1
     }
 
@@ -5679,6 +5838,85 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         telemetry: JSONObject
     ) {
         if (userActivityState == STATE_CO_MOVING) { stopParkingCaptureSession(); return }
+        if (!bypassAmbiguousSlotPrecheck &&
+            hasSecondaryCarConfigured() &&
+            prefs.getString("parked_source", "") != "sim" &&
+            !hasExplicitSlotLockForNewParking()) {
+            stopParkingCaptureSession()
+            if (ambiguousSlotPrecheckInFlight) return
+            ambiguousSlotPrecheckInFlight = true
+            var resumed = false
+            val resumeCommit = {
+                if (!resumed) {
+                    resumed = true
+                    ambiguousSlotPrecheckInFlight = false
+                    if (userActivityState != STATE_CO_MOVING) {
+                        bypassAmbiguousSlotPrecheck = true
+                        try {
+                            finalizeAutoParkingSpot(lat, lon, accuracyM, detectionMethod, telemetry)
+                        } finally {
+                            bypassAmbiguousSlotPrecheck = false
+                        }
+                    }
+                }
+            }
+            val fallbackRun = Runnable { resumeCommit() }
+            handler.postDelayed(fallbackRun, 2_200L)
+            val syncLoc = lastKnownUserLocation ?: Location("passive").apply {
+                latitude = lat
+                longitude = lon
+                accuracy = accuracyM
+                time = System.currentTimeMillis()
+                elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
+            }
+            val uid = resolveActiveUserId()
+            Thread {
+                var coSuppressed = false
+                var coLeaderName = "Utente"
+                var coLeaderUid = ""
+                var coLeaderInCarMs = 0L
+                try {
+                    if (uid.isNotBlank()) {
+                        val conn = (URL("https://parknow-api.onrender.com/api/cotravel/status?userId=$uid").openConnection() as HttpURLConnection).apply {
+                            requestMethod = "GET"
+                            connectTimeout = 1200
+                            readTimeout = 1200
+                        }
+                        val txt = if (conn.responseCode in 200..299) conn.inputStream.bufferedReader().readText() else ""
+                        conn.disconnect()
+                        if (txt.isNotBlank()) {
+                            val obj = JSONObject(txt)
+                            val role = obj.optString("role", "NONE")
+                            val st = obj.optString("coState", "NONE")
+                            if (role == "DORMANT" && (st == "CO_MOVING" || st == "CO_PARKED_TOGETHER")) {
+                                coSuppressed = true
+                                coLeaderName = obj.optString("leaderName", "Utente")
+                                coLeaderUid = obj.optString("leaderUserId", "")
+                                coLeaderInCarMs = obj.optLong("leaderInCarAtMs", 0L)
+                            }
+                        }
+                    }
+                    if (!coSuppressed) {
+                        refreshRemoteSpotsBlockingForPrompt(syncLoc)
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    handler.post {
+                        handler.removeCallbacks(fallbackRun)
+                        if (coSuppressed && !isOnFixedWifi()) {
+                            resumed = true
+                            ambiguousSlotPrecheckInFlight = false
+                            clearActiveTripVehicleLock()
+                            enterCoMovingState(coLeaderName, coLeaderUid, coLeaderInCarMs)
+                            logDeviceTrace("DEV_PARK_SUPPRESSED", "COTRAVEL_DORMANT_PRECHECK", mapOf("leader" to coLeaderName), flushNow = true)
+                        } else {
+                            resumeCommit()
+                        }
+                    }
+                }
+            }.start()
+            return
+        }
         clearDenyReleaseMute()
         clearPendingServerReleaseQueue()
         stopParkingCaptureSession()
@@ -5693,7 +5931,13 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         val uLoc = lastKnownUserLocation
         lastDistanceFromCarMeters = if (uLoc != null) distanceMetersBetween(uLoc.latitude, uLoc.longitude, lat, lon) else 0f
 
+        val hadExplicitSlotLock = hasExplicitSlotLockForNewParking()
         val parkSlot = resolveSlotForNewParking(lat, lon)
+        logDeviceTrace(
+            "DEV_PARK_SLOT_RESOLVED",
+            lastResolvedParkingSlotReason,
+            mapOf("slot" to parkSlot, "explicitLock" to hadExplicitSlotLock, "method" to detectionMethod)
+        )
         clearActiveTripVehicleLock()
         declaredLeavingSlot = 0
         activeTargetVehicleSlot = parkSlot
@@ -7173,6 +7417,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                                     .apply()
                                 stateChanged = true
                             }
+                            if (statusP2 == "LEAVING_SOON" && !p2NowLeaving) {
+                                recordRemotePartnerP2Departure(latP2, lonP2, isFreeNow = false, nowMs = nowPost)
+                            }
                             val protectLocalP2Confirm = !isOnFixedWifi() && (nowPost - lastLocalConfirmReleaseMs) < 10 * 60_000L
                             if (!p2NowLeaving && isLeavingSoonActive && declaredLeavingSlot == 2 && confirmGraceElapsed && !protectLocalP2Confirm) {
                                 setDeclaredLeavingSlotPersisted(0)
@@ -7184,6 +7431,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                                 stateChanged = true
                             }
                         } else if (!p2LocReqOnly && (p2Hidden || spotP2 == null || statusP2 == "FREE") && !recentlyParkP2 && !hasPendingS2) {
+                            if (!p2Hidden && prevP2 != null && (spotP2 == null || statusP2 == "FREE")) {
+                                recordRemotePartnerP2Departure(prevP2.first, prevP2.second, isFreeNow = true, nowMs = nowPost)
+                            }
                             if (prevP2 != null || prefs.getBoolean("p2_leaving_soon", false)) {
                                 prefs.edit()
                                     .remove("parked_lat_p2")
