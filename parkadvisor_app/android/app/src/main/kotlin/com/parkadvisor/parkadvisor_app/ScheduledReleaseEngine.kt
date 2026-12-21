@@ -251,14 +251,30 @@ object ScheduledReleaseEngine {
                 o.put("state", st)
                 cancelPreNotification(ctx)
             } else if ((st == "PENDING" || st == "POSTPONED") && effPreMs < sMs && nowMs in effPreMs until sMs) {
+                val hasFallbackParking = (prefs.getString("parked_lat", null) != null) ||
+                    (prefs.getString("parked_lat_p2", null) != null && !prefs.getBoolean("p2_hidden_by_privacy", false))
                 val canNotify = FixedWifiMonitorService.instance?.isEligibleLocationForPreNotify(getMacroRadiusM(prefs))
-                    ?: (prefs.getString("parked_lat", null) != null)
+                    ?: hasFallbackParking
                 if (canNotify) {
+                    val prevRetries = o.optInt("preNotifRetryCount", 0)
                     st = "PRE_NOTIFIED"
                     o.put("state", st); o.put("lockedDurationMin", finMin)
                     o.put("effectiveEndEpochMs", sMs + finMin * 60_000L)
                     o.remove("preNotifNextRetryMs")
+                    o.remove("latePreNotifGraceUntilMs")
                     showPreNotification(ctx, prefs, root, o)
+                    if (prevRetries > 0) {
+                        FixedWifiMonitorService.instance?.traceScheduledEvent(
+                            "DEV_SCHED_PRENOTIF_RECOVERED",
+                            "RETRY_IN_PRE_WINDOW",
+                            mapOf(
+                                "occKey" to o.optString("occurrenceKey"),
+                                "retries" to prevRetries,
+                                "secToStart" to ((sMs - nowMs) / 1000L)
+                            ),
+                            flushNow = true
+                        )
+                    }
                 } else {
                     val retries = o.optInt("preNotifRetryCount", 0) + 1
                     val retryIntervalMs = 120_000L
@@ -271,16 +287,68 @@ object ScheduledReleaseEngine {
                     o.put("preNotifRetryCount", retries)
                     o.put("preNotifLastRetryAtMs", nowMs)
                     o.put("preNotifNextRetryMs", nextRetryMs)
+                    if (retries == 1) {
+                        FixedWifiMonitorService.instance?.traceScheduledEvent(
+                            "DEV_SCHED_PRENOTIF_RETRY",
+                            "INELIGIBLE_AT_PRENOTIF",
+                            mapOf(
+                                "occKey" to o.optString("occurrenceKey"),
+                                "secToStart" to ((sMs - nowMs) / 1000L),
+                                "svcAlive" to (FixedWifiMonitorService.instance != null)
+                            ),
+                            flushNow = true
+                        )
+                    }
                 }
             } else if (nowMs in sMs until eMs && (st == "PENDING" || st == "POSTPONED" || st == "PRE_NOTIFIED")) {
                 o.remove("preNotifNextRetryMs")
-                if (timeoutMode == "SKIP_TODAY") {
-                    st = "SKIPPED_TODAY"; o.put("state", st); cancelPreNotification(ctx)
+                val canAttemptLateDozeRecovery = (st == "PENDING" || st == "POSTPONED") &&
+                    effPreMs < sMs &&
+                    o.optLong("latePreNotifRecoveredAtMs", 0L) <= 0L &&
+                    (eMs - nowMs) >= 180_000L
+                val hasFallbackParking = (prefs.getString("parked_lat", null) != null) ||
+                    (prefs.getString("parked_lat_p2", null) != null && !prefs.getBoolean("p2_hidden_by_privacy", false))
+                val canNotifyLate = canAttemptLateDozeRecovery && (
+                    FixedWifiMonitorService.instance?.isEligibleLocationForPreNotify(getMacroRadiusM(prefs))
+                        ?: hasFallbackParking
+                )
+                if (canNotifyLate) {
+                    val effEndMs = sMs + finMin * 60_000L
+                    val graceSpanMs = (preMin * 60_000L).coerceIn(120_000L, 300_000L)
+                    val lateGraceUntilMs = kotlin.math.min(effEndMs - 30_000L, nowMs + graceSpanMs)
+                        .coerceAtLeast(nowMs + 60_000L)
+                        .coerceAtMost(effEndMs)
+                    st = "PRE_NOTIFIED"
+                    o.put("state", st); o.put("lockedDurationMin", finMin)
+                    o.put("effectiveEndEpochMs", effEndMs)
+                    o.put("latePreNotifRecoveredAtMs", nowMs)
+                    o.put("latePreNotifGraceUntilMs", lateGraceUntilMs)
+                    showPreNotification(ctx, prefs, root, o)
+                    FixedWifiMonitorService.instance?.traceScheduledEvent(
+                        "DEV_SCHED_PRENOTIF_DOZE_RECOVERED",
+                        "LATE_WAKE_IN_WINDOW",
+                        mapOf(
+                            "occKey" to o.optString("occurrenceKey"),
+                            "delayPastStartSec" to ((nowMs - sMs) / 1000L),
+                            "retriesBefore" to o.optInt("preNotifRetryCount", 0),
+                            "graceSec" to ((lateGraceUntilMs - nowMs) / 1000L)
+                        ),
+                        flushNow = true
+                    )
                 } else {
-                    st = "WINDOW_UNCONFIRMED"; o.put("state", st)
+                    val lateGraceUntilMs = o.optLong("latePreNotifGraceUntilMs", 0L)
+                    if (st != "PRE_NOTIFIED" || nowMs >= lateGraceUntilMs) {
+                        o.remove("latePreNotifGraceUntilMs")
+                        if (timeoutMode == "SKIP_TODAY") {
+                            st = "SKIPPED_TODAY"; o.put("state", st); cancelPreNotification(ctx)
+                        } else {
+                            st = "WINDOW_UNCONFIRMED"; o.put("state", st)
+                        }
+                    }
                 }
             }
 
+            val curEndMs = o.optLong("effectiveEndEpochMs", eMs)
             if (st == "PENDING" || st == "POSTPONED") {
                 if (effPreMs < sMs && effPreMs > nowMs && effPreMs < nextAlarmMs) nextAlarmMs = effPreMs
                 if (effPreMs < sMs && nowMs in effPreMs until sMs) {
@@ -290,14 +358,18 @@ object ScheduledReleaseEngine {
                 }
                 if (sMs > nowMs && sMs < nextAlarmMs) nextAlarmMs = sMs
             } else if (st == "PRE_NOTIFIED" || st == "CONFIRMED" || st == "WINDOW_ACTIVE" || st == "WINDOW_UNCONFIRMED") {
-                if (st == "CONFIRMED" && nowMs in sMs until eMs) {
+                if (st == "CONFIRMED" && nowMs in sMs until curEndMs) {
                     st = "WINDOW_ACTIVE"; o.put("state", st); cancelPreNotification(ctx)
-                } else if (nowMs >= eMs) {
+                } else if (nowMs >= curEndMs) {
                     st = "EXPIRED_NO_DEPARTURE"; o.put("state", st); cancelPreNotification(ctx)
                 }
+                val lateGraceUntilMs = o.optLong("latePreNotifGraceUntilMs", 0L)
+                if (st == "PRE_NOTIFIED" && lateGraceUntilMs > nowMs && lateGraceUntilMs <= curEndMs && lateGraceUntilMs < nextAlarmMs) {
+                    nextAlarmMs = lateGraceUntilMs
+                }
                 if (sMs > nowMs && sMs < nextAlarmMs) nextAlarmMs = sMs
-                val endWakeMs = eMs + 1_000L
-                if (nowMs < eMs && endWakeMs < nextAlarmMs) nextAlarmMs = endWakeMs
+                val endWakeMs = curEndMs + 1_000L
+                if (nowMs < curEndMs && endWakeMs < nextAlarmMs) nextAlarmMs = endWakeMs
             }
             outOccs.put(o)
         }
