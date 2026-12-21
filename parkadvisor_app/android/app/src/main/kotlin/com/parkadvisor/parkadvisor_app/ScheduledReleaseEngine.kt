@@ -257,9 +257,23 @@ object ScheduledReleaseEngine {
                     st = "PRE_NOTIFIED"
                     o.put("state", st); o.put("lockedDurationMin", finMin)
                     o.put("effectiveEndEpochMs", sMs + finMin * 60_000L)
+                    o.remove("preNotifNextRetryMs")
                     showPreNotification(ctx, prefs, root, o)
+                } else {
+                    val retries = o.optInt("preNotifRetryCount", 0) + 1
+                    val retryIntervalMs = 120_000L
+                    val minBeforeStartMs = 30_000L
+                    val nextRetryMs = if (sMs - nowMs > minBeforeStartMs) {
+                        kotlin.math.min(nowMs + retryIntervalMs, sMs - 15_000L)
+                    } else {
+                        sMs
+                    }
+                    o.put("preNotifRetryCount", retries)
+                    o.put("preNotifLastRetryAtMs", nowMs)
+                    o.put("preNotifNextRetryMs", nextRetryMs)
                 }
             } else if (nowMs in sMs until eMs && (st == "PENDING" || st == "POSTPONED" || st == "PRE_NOTIFIED")) {
+                o.remove("preNotifNextRetryMs")
                 if (timeoutMode == "SKIP_TODAY") {
                     st = "SKIPPED_TODAY"; o.put("state", st); cancelPreNotification(ctx)
                 } else {
@@ -269,6 +283,11 @@ object ScheduledReleaseEngine {
 
             if (st == "PENDING" || st == "POSTPONED") {
                 if (effPreMs < sMs && effPreMs > nowMs && effPreMs < nextAlarmMs) nextAlarmMs = effPreMs
+                if (effPreMs < sMs && nowMs in effPreMs until sMs) {
+                    val retryMs = o.optLong("preNotifNextRetryMs", 0L)
+                    val candidateRetryMs = if (retryMs > nowMs && retryMs < sMs) retryMs else kotlin.math.min(nowMs + 120_000L, sMs)
+                    if (candidateRetryMs > nowMs && candidateRetryMs < nextAlarmMs) nextAlarmMs = candidateRetryMs
+                }
                 if (sMs > nowMs && sMs < nextAlarmMs) nextAlarmMs = sMs
             } else if (st == "PRE_NOTIFIED" || st == "CONFIRMED" || st == "WINDOW_ACTIVE" || st == "WINDOW_UNCONFIRMED") {
                 if (st == "CONFIRMED" && nowMs in sMs until eMs) {
