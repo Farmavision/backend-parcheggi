@@ -729,6 +729,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         while (rawRunCadenceTimesMs.isNotEmpty() && (nowMs - rawRunCadenceTimesMs.first()) > 12_000L) {
             rawRunCadenceTimesMs.removeAt(0)
         }
+        while (recentRealStepTimesMs.isNotEmpty() && (nowMs - recentRealStepTimesMs.first()) > 8_000L) {
+            recentRealStepTimesMs.removeAt(0)
+        }
         val s12 = rawRunCadenceTimesMs.size
         val s6 = rawRunCadenceTimesMs.count { (nowMs - it) <= 6_000L }
         if (s12 >= 18 && s6 >= 8) {
@@ -736,7 +739,10 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             return true
         }
         if ((nowMs - lastConfirmedRunMs) <= 45_000L) return true
-        return s6 >= 6
+        if (s6 >= 6) return true
+        val walk8 = recentRealStepTimesMs.size
+        val walk5 = recentRealStepTimesMs.count { (nowMs - it) <= 5_000L }
+        return walk8 >= 4 && walk5 >= 2
     }
     private var lastHighAccGnssLockMs: Long = 0L
     private var gnssWarmupAnchorNeeded: Boolean = true
@@ -2409,8 +2415,28 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }.start()
     }
 
+    private var gpsCountdownSteps: Int = 0
+    private var preCountdownPedSteps6s: Int = 0
+    private var inCarSessionSource: String = ""
+    private var inCarEnteredAtMs: Long = 0L
+    private var inCarHadBtOrChargingInSession: Boolean = false
+
+    private fun areAllConfiguredCarsParkedElsewhereForSoloGps(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (!hasActiveParking()) return false
+        if (isCarBtConnected || isDeviceCharging) return false
+        if (getPersistedTripReleasedSlot() in 1..2) return false
+        if (boardedNearPartnerP2ReleaseInCurrentTrip || getRecentRemotePartnerP2Departure(nowMs) != null) return false
+        val p1Parked = getParkedLatLonForSlot(1) != null
+        if (!p1Parked) return false
+        if (!hasSecondaryCarConfigured()) return true
+        val p2ParkedOrHidden = getParkedLatLonForSlot(2) != null || prefs.getBoolean("p2_hidden_by_privacy", false)
+        return p2ParkedOrHidden
+    }
+
     private fun stopDepartureCountdown(clearNotif: Boolean = true, reason: String = "STOP") {
         val prevRem = departureCountdownRemainingSec
+        gpsCountdownSteps = 0
+        preCountdownPedSteps6s = 0
         val prevSrc = departureTriggerSource
         val prevPreSlot = countdownPreReleaseSentSlot
         val prevPreSeq = countdownPreReleaseSeq
@@ -2448,11 +2474,40 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             }
             return
         }
+        val nowEnterMs = System.currentTimeMillis()
         val curLoc = lastKnownUserLocation
         if (curLoc != null && isLocationFresh(curLoc, 30L) && curLoc.accuracy <= 60f) {
             inCarBoardingLocation = Location(curLoc)
-            inCarBoardingMs = System.currentTimeMillis()
+            inCarBoardingMs = nowEnterMs
         }
+        if (source == "gps" &&
+            areAllConfiguredCarsParkedElsewhereForSoloGps(nowEnterMs) &&
+            !shouldExecuteAutoDepartureOnActiveParking()) {
+            lastMovingVerifyCooldownMs = nowEnterMs
+            movingVerifyNextCooldownMs = 60_000L
+            gpsRestingAfterAnalysis = true
+            updateDynamicAccelerometerRegistration(shouldListen = true)
+            if (userActivityState != STATE_IN_CAR) {
+                transitionUserState(STATE_MOVING)
+            }
+            logDeviceTrace(
+                "DEV_GPS_INCAR_BLOCKED",
+                "FAR_FROM_ALL_PARKED_CARS",
+                mapOf(
+                    "hasP2Cfg" to hasSecondaryCarConfigured(),
+                    "activeSlot" to activeTargetVehicleSlot,
+                    "distM" to (lastDistanceFromCarMeters?.toInt() ?: -1),
+                    "spd" to getRecentVehicleSpeedKmh()
+                ),
+                flushNow = true
+            )
+            persistAndBroadcastState(forceNotification = false)
+            return
+        }
+        while (recentRealStepTimesMs.isNotEmpty() && (nowEnterMs - recentRealStepTimesMs.first()) > 8_000L) {
+            recentRealStepTimesMs.removeAt(0)
+        }
+        val preSteps6sSnapshot = recentRealStepTimesMs.count { (nowEnterMs - it) <= 6_000L }
         val preDecl = getPersistedDeclaredLeavingSlot()
         if ((preDecl == 1 || preDecl == 2) && !(isCarBtConnected && (connectedCarBtSlot == 1 || connectedCarBtSlot == 2) && connectedCarBtSlot != preDecl)) {
             setLastDrivenVehicleSlot(preDecl)
@@ -2477,7 +2532,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         stopMovingVerifyGps()
         stopNoStepGpsWindow()
         stopGeofenceApproachMonitor()
-        updateDynamicAccelerometerRegistration(shouldListen = false)
+        val keepStepAccelForGpsCd = (source == "gps" && !isCarBtConnected && !isDeviceCharging)
+        updateDynamicAccelerometerRegistration(shouldListen = keepStepAccelForGpsCd)
         cancelPromptNotification()
         prefs.edit().putBoolean("prompt_release", false).apply()
 
@@ -2486,6 +2542,14 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             chargingSessionHandled = true
         }
         stopParkingCaptureSession()
+        if (userActivityState != STATE_IN_CAR) {
+            inCarSessionSource = source
+            inCarEnteredAtMs = nowEnterMs
+            inCarHadBtOrChargingInSession = isCarBtConnected || isDeviceCharging
+        } else if (source != "gps" || isCarBtConnected || isDeviceCharging) {
+            inCarSessionSource = source
+            inCarHadBtOrChargingInSession = true
+        }
         startPassiveInCarLocation()
         transitionUserState(STATE_IN_CAR)
 
@@ -2511,6 +2575,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
 
         departureTriggerSource = source
+        gpsCountdownSteps = 0
+        preCountdownPedSteps6s = preSteps6sSnapshot
         val baseCountdown = getTCountdownSec()
         departureCountdownRemainingSec = if (source == "bt" && isLeavingSoonActive && hasActiveParking()) {
             min(baseCountdown, 5)
@@ -2581,12 +2647,40 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         val preSlotBeforeComplete = countdownPreReleaseSentSlot
         val preSeqBeforeComplete = countdownPreReleaseSeq
         stopDepartureCountdown(clearNotif = true, reason = "COMPLETED")
+        inCarHadBtOrChargingInSession = inCarHadBtOrChargingInSession || isCarBtConnected || isDeviceCharging
+        val willRelease = shouldExecuteAutoDepartureOnActiveParking()
+        logDeviceTrace("DEV_CD_COMPLETE", completedSrc.uppercase(), mapOf("willRelease" to willRelease, "hasActive" to hasActiveParking(), "activeSlot" to activeTargetVehicleSlot, "declSlot" to declaredLeavingSlot, "leavingSoon" to isLeavingSoonActive, "btConn" to isCarBtConnected, "charging" to isDeviceCharging, "spd" to getRecentVehicleSpeedKmh()), flushNow = true)
+        if (!willRelease &&
+            completedSrc.equals("gps", ignoreCase = true) &&
+            areAllConfiguredCarsParkedElsewhereForSoloGps()) {
+            if (preSlotBeforeComplete in 1..2) {
+                notifyServerCountdownPreRelease(start = false, slot = preSlotBeforeComplete, seq = preSeqBeforeComplete, reason = "NO_AUTO_RELEASE")
+            }
+            inCarDepartureConfirmedForSession = false
+            stopPassiveInCarLocation()
+            gpsRestingAfterAnalysis = true
+            lastMovingVerifyCooldownMs = System.currentTimeMillis()
+            movingVerifyNextCooldownMs = 60_000L
+            updateDynamicAccelerometerRegistration(shouldListen = true)
+            transitionUserState(STATE_MOVING)
+            logDeviceTrace(
+                "DEV_CD_ABORT_FAR_FROM_CAR",
+                completedSrc.uppercase(),
+                mapOf(
+                    "hasP2Cfg" to hasSecondaryCarConfigured(),
+                    "activeSlot" to activeTargetVehicleSlot,
+                    "spd" to getRecentVehicleSpeedKmh()
+                ),
+                flushNow = true
+            )
+            persistAndBroadcastState(forceNotification = false)
+            return
+        }
         inCarDepartureConfirmedForSession = true
         gpsRestingAfterAnalysis = true
         userActivityState = STATE_IN_CAR
+        updateDynamicAccelerometerRegistration(shouldListen = false)
         startPassiveInCarLocation()
-        val willRelease = shouldExecuteAutoDepartureOnActiveParking()
-        logDeviceTrace("DEV_CD_COMPLETE", completedSrc.uppercase(), mapOf("willRelease" to willRelease, "hasActive" to hasActiveParking(), "activeSlot" to activeTargetVehicleSlot, "declSlot" to declaredLeavingSlot, "leavingSoon" to isLeavingSoonActive, "btConn" to isCarBtConnected, "charging" to isDeviceCharging, "spd" to getRecentVehicleSpeedKmh()), flushNow = true)
         if (willRelease) {
             completeAutomaticVehicleDeparture()
             inCarDepartureConfirmedForSession = true
@@ -4073,6 +4167,41 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             return
         }
         sessionSteps += stepDelta
+        if (userActivityState == STATE_IN_CAR && (isCarBtConnected || isDeviceCharging)) {
+            inCarHadBtOrChargingInSession = true
+        }
+        if (departureCountdownRemainingSec > 0 &&
+            departureTriggerSource == "gps" &&
+            !isCarBtConnected &&
+            !isDeviceCharging) {
+            gpsCountdownSteps += stepDelta
+            val reqStepsToAbort = if (preCountdownPedSteps6s >= 4) 4 else 6
+            if (gpsCountdownSteps >= reqStepsToAbort) {
+                val stepsAborted = gpsCountdownSteps
+                val preSteps = preCountdownPedSteps6s
+                stopDepartureCountdown(clearNotif = true, reason = "WALKING_DURING_GPS_CD")
+                stopPassiveInCarLocation()
+                inCarDepartureConfirmedForSession = false
+                gpsRestingAfterAnalysis = true
+                carPromptShownInCurrentBout = true
+                pedestrianStepsSinceLastDeny = 0
+                lastMovingVerifyCooldownMs = now
+                movingVerifyNextCooldownMs = 90_000L
+                isWalking = true
+                lastStepTimestampMs = now
+                scheduleWalkStopTimeout()
+                updateDynamicAccelerometerRegistration(shouldListen = true)
+                transitionUserState(STATE_MOVING)
+                logDeviceTrace(
+                    "DEV_CD_ABORT_WALKING",
+                    "GPS",
+                    mapOf("steps" to stepsAborted, "preSteps6s" to preSteps, "spd" to getRecentVehicleSpeedKmh()),
+                    flushNow = true
+                )
+                persistAndBroadcastState(forceNotification = false)
+                return
+            }
+        }
         if (!anyHighAccGps || currentSpeedKmh < 8.0f) {
             repeat(stepDelta.coerceIn(1, 6)) { recentRealStepTimesMs.add(now) }
             while (recentRealStepTimesMs.isNotEmpty() && (now - recentRealStepTimesMs.first()) > 8_000L) {
@@ -4723,8 +4852,16 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         resetAnchoredStepsCounter()
         anchoredStationaryState = null
 
-        val nearForJogCheck = hasActiveParking() && (isLeavingSoonActive || passedThroughStall || (lastDistanceFromCarMeters != null && lastDistanceFromCarMeters!! <= 130f))
         val nowMotionMs = System.currentTimeMillis()
+        val rProsJogM = getRProssimitaStalloM().toFloat()
+        val recentlyAtParkedStall = (nowMotionMs - max(lastNearStallP1Ms, lastNearStallP2Ms)) <= (getTImbarcoAutoSec() * 1000L)
+        val nearForJogCheck = hasActiveParking() && (
+            isLeavingSoonActive ||
+            passedThroughStall ||
+            isCabinBoardingWindowActive() ||
+            recentlyAtParkedStall ||
+            (lastDistanceFromCarMeters != null && lastDistanceFromCarMeters!! <= rProsJogM)
+        )
         if (reliableVehicleMotion && !isActiveJoggingBlockingGpsInCar(vIst, nearForJogCheck, nowMotionMs)) {
             val postParkRemSec = getPostParkGpsMoratoriumRemainingSec(nowMotionMs)
             clearCabinBoardingWindow(consumeStillSession = true)
@@ -5711,6 +5848,44 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             }
             return
         }
+        val nowConfirmMs = System.currentTimeMillis()
+        if (isCarBtConnected || isDeviceCharging) {
+            inCarHadBtOrChargingInSession = true
+        }
+        val hadRecentCarBt = isCarBtConnected ||
+            ((lastDisconnectedCarBtSlot == 1 || lastDisconnectedCarBtSlot == 2) && (nowConfirmMs - lastDisconnectedCarBtMs) <= 15 * 60_000L)
+        val pureSoloGpsNoRelease = inCarSessionSource == "gps" &&
+            !inCarHadBtOrChargingInSession &&
+            !hadRecentCarBt &&
+            !isDeviceCharging &&
+            getPersistedTripReleasedSlot() == 0 &&
+            getPersistedDeclaredLeavingSlot() == 0 &&
+            !isLeavingSoonActive &&
+            !boardedNearPartnerP2ReleaseInCurrentTrip
+        if (pureSoloGpsNoRelease) {
+            val bLoc = inCarBoardingLocation
+            val tripDurMs = if (inCarEnteredAtMs > 0L) (nowConfirmMs - inCarEnteredAtMs) else Long.MAX_VALUE
+            val tripDispM = if (bLoc != null && (nowConfirmMs - inCarBoardingMs) <= 30 * 60_000L) {
+                distanceMetersBetween(bLoc.latitude, bLoc.longitude, finalLat, finalLon)
+            } else Float.MAX_VALUE
+            if (tripDurMs < 180_000L && tripDispM < 75.0f) {
+                logDeviceTrace(
+                    "DEV_CANALE_C_ABORT",
+                    "SOLO_GPS_NO_VEHICLE_TRIP",
+                    mapOf(
+                        "tripDispM" to tripDispM.toInt(),
+                        "tripSec" to (tripDurMs / 1000L),
+                        "netWalkM" to netWalkM.toInt(),
+                        "steps" to canaleCTotalSteps
+                    ),
+                    flushNow = true
+                )
+                stopParkingCaptureSession()
+                exitInCarAfterConfirmedWalkParking()
+                persistAndBroadcastState(forceNotification = false)
+                return
+            }
+        }
         val savedNPre = canaleCNPreSteps
         exitInCarAfterConfirmedWalkParking()
         finalizeAutoParkingSpot(
@@ -6222,7 +6397,21 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 else -> 1.2f
             }
 
-            if (spanSec >= minSpanSec && avgSpeedKmh >= effVMin && antiZigzagOk && netDisplacementOk) {
+            val rProsVerifyM = getRProssimitaStalloM().toFloat()
+            val recentlyAtStallVerify = (nowWallMs - max(lastNearStallP1Ms, lastNearStallP2Ms)) <= (getTImbarcoAutoSec() * 1000L)
+            val firstFixStallDisp = stallCoords?.let { (sLat, sLon) ->
+                distanceMetersBetween(sLat, sLon, firstFix.lat, firstFix.lon)
+            } ?: Float.MAX_VALUE
+            val nearStallForJogVerify = hasActiveParking() && (
+                isLeavingSoonActive ||
+                passedThroughStall ||
+                isCabinBoardingWindowActive() ||
+                recentlyAtStallVerify ||
+                (stallCoords != null && (stallDisp <= rProsVerifyM || firstFixStallDisp <= (rProsVerifyM + 10f)))
+            )
+            val walkBlockedInVerify = isActiveJoggingBlockingGpsInCar(avgSpeedKmh, nearStallForJogVerify, nowWallMs)
+
+            if (spanSec >= minSpanSec && avgSpeedKmh >= effVMin && antiZigzagOk && netDisplacementOk && !walkBlockedInVerify) {
                 val postParkRemSec = getPostParkGpsMoratoriumRemainingSec(nowWallMs)
                 if (postParkRemSec > 0) {
                     consecutiveDepartureFixes.clear()
