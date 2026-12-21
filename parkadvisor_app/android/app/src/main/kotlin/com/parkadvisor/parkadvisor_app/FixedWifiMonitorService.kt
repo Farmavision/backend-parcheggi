@@ -5081,9 +5081,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         if (!isLeavingSoonActive && !isOnFixedWifi() && hasActiveParking() && schedHomeExitReadyForMacro) {
             if (isLocationFresh(loc, 25L) && loc.accuracy <= 65f) {
                 if (dist <= schedMacroR) {
-                    schedHomeExitReadyForMacro = false
                     val hit = ScheduledReleaseEngine.tryConsumeEligibleOccurrence(this, prefs)
                     if (hit != null) {
+                        schedHomeExitReadyForMacro = false
                         handleScheduledAutoConfirmRelease(hit, "SCHEDULED_HOME_EXIT", dist)
                         return
                     }

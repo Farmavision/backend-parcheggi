@@ -663,9 +663,10 @@ object ScheduledReleaseEngine {
             val st = o.optString("state")
             val sMs = o.optLong("effectiveStartEpochMs")
             val eMs = o.optLong("effectiveEndEpochMs")
-            if ((st == "WINDOW_ACTIVE" || st == "CONFIRMED" || st == "WINDOW_UNCONFIRMED") && nowMs in sMs until eMs) {
+            val isConfirmedPreWindow = (st == "CONFIRMED" && nowMs < eMs && o.optLong("confirmedAtEpochMs", 0L) > 0L)
+            if (((st == "WINDOW_ACTIVE" || st == "CONFIRMED" || st == "WINDOW_UNCONFIRMED") && nowMs in sMs until eMs) || isConfirmedPreWindow) {
                 val confirmed = (st == "WINDOW_ACTIVE" || st == "CONFIRMED" || o.optLong("confirmedAtEpochMs", 0L) > 0L)
-                if (st == "CONFIRMED") {
+                if (st == "CONFIRMED" && nowMs in sMs until eMs) {
                     o.put("state", "WINDOW_ACTIVE")
                     mutated = true
                 }
@@ -884,8 +885,9 @@ object ScheduledReleaseEngine {
         if (st == "CONSUMED" || st == "SKIPPED_TODAY" || st == "EXPIRED" || st == "EXPIRED_NO_DEPARTURE") return false
         val sMs = o.optLong("effectiveStartEpochMs")
         val eMs = o.optLong("effectiveEndEpochMs")
-        if (nowMs < sMs || nowMs >= eMs) return false
+        if (nowMs >= eMs) return false
         if (st == "WINDOW_ACTIVE" || st == "CONFIRMED") return true
+        if (nowMs < sMs) return false
         if (timeoutMode == "SKIP_TODAY") return false
         return true
     }
