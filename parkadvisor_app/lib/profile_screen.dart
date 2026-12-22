@@ -384,29 +384,46 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   Widget _buildMyWifiCard() {
-    final items = <Map<String, String>>[
+    final items = >[
       ..._homeWifis.map((s) => {'ssid': s, 'type': 'home'}),
       ..._workWifis.map((s) => {'ssid': s, 'type': 'work'}),
       ..._ignoredWifis.map((s) => {'ssid': s, 'type': 'ignored'}),
     ];
     return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+      margin: EdgeInsets.zero,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      child: Theme(
+        data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+        child: ExpansionTile(
+          tilePadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+          childrenPadding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+          leading: const Icon(Icons.wifi, color: Colors.blue),
+          title: const Text('Le mie reti Wi-Fi', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+          subtitle: Text(
+            items.isEmpty ? 'Nessuna rete configurata' : '${items.length} reti salvate',
+            style: const TextStyle(fontSize: 12),
+          ),
           children: [
             Row(
               children: [
-                const Icon(Icons.wifi, color: Colors.blue),
-                const SizedBox(width: 8),
-                const Expanded(child: Text('Le mie reti Wi-Fi', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15))),
-                TextButton.icon(onPressed: _addWifiDialog, icon: const Icon(Icons.add, size: 18), label: const Text('Aggiungi')),
+                const Expanded(
+                  child: Text(
+                    'Le reti in elenco vengono riconosciute in automatico.',
+                    style: TextStyle(fontSize: 12, color: Colors.black54),
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: _addWifiDialog,
+                  icon: const Icon(Icons.add, size: 18),
+                  label: const Text('Aggiungi'),
+                ),
               ],
             ),
-            const Text('Le reti in elenco vengono riconosciute in automatico e non saranno più richieste alla connessione.', style: TextStyle(fontSize: 12, color: Colors.black54)),
-            const SizedBox(height: 8),
             if (items.isEmpty)
-              const Text('Nessuna rete Wi-Fi salvata.', style: TextStyle(color: Colors.grey, fontSize: 13))
+              const Align(
+                alignment: Alignment.centerLeft,
+                child: Text('Nessuna rete Wi-Fi salvata.', style: TextStyle(color: Colors.grey, fontSize: 13)),
+              )
             else
               ...items.map((it) {
                 final ssid = it['ssid']!;
@@ -438,28 +455,45 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   Widget _buildMyBluetoothCard() {
-    final items = <Map<String, String>>[
+    final items = >[
       ..._carBtMacs.map((m) => {'mac': m.toUpperCase(), 'type': 'car'}),
       ..._ignoredBtMacs.map((m) => {'mac': m.toUpperCase(), 'type': 'ignored'}),
     ];
     return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+      margin: EdgeInsets.zero,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      child: Theme(
+        data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+        child: ExpansionTile(
+          tilePadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+          childrenPadding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+          leading: const Icon(Icons.bluetooth, color: Colors.indigo),
+          title: const Text('Connessioni auto Bluetooth', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+          subtitle: Text(
+            items.isEmpty ? 'Nessuna connessione registrata' : '${items.length} dispositivi registrati',
+            style: const TextStyle(fontSize: 12),
+          ),
           children: [
             Row(
               children: [
-                const Icon(Icons.bluetooth, color: Colors.indigo),
-                const SizedBox(width: 8),
-                const Expanded(child: Text('I miei dispositivi Bluetooth', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15))),
-                TextButton.icon(onPressed: _addBluetoothDialog, icon: const Icon(Icons.add, size: 18), label: const Text('Aggiungi')),
+                const Expanded(
+                  child: Text(
+                    'I dispositivi in elenco non verranno più richiesti alla connessione.',
+                    style: TextStyle(fontSize: 12, color: Colors.black54),
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: _addBluetoothDialog,
+                  icon: const Icon(Icons.add, size: 18),
+                  label: const Text('Aggiungi'),
+                ),
               ],
             ),
-            const Text('I dispositivi in elenco non verranno più richiesti quando si connettono al telefono.', style: TextStyle(fontSize: 12, color: Colors.black54)),
-            const SizedBox(height: 8),
             if (items.isEmpty)
-              const Text('Nessun dispositivo Bluetooth salvato.', style: TextStyle(color: Colors.grey, fontSize: 13))
+              const Align(
+                alignment: Alignment.centerLeft,
+                child: Text('Nessun dispositivo Bluetooth salvato.', style: TextStyle(color: Colors.grey, fontSize: 13)),
+              )
             else
               ...items.map((it) {
                 final mac = it['mac']!;
@@ -981,29 +1015,79 @@ class _ProfileScreenState extends State<ProfileScreen> {
             ),
           ],
           const SizedBox(height: 12),
+          // 1. DATI UTENTE
           Card(
-            elevation: 2,
+            margin: EdgeInsets.zero,
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-            child: Padding(
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+            child: Theme(
+              data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+              child: ExpansionTile(
+                tilePadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+                childrenPadding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
+                leading: Icon(Icons.person_outline, color: Colors.blue.shade800),
+                title: const Text('Dati utente', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+                subtitle: Text(
+                  _emailController.text.trim().isNotEmpty
+                      ? _emailController.text.trim()
+                      : 'Inserisci email* e telefono',
+                  style: const TextStyle(fontSize: 12),
+                  overflow: TextOverflow.ellipsis,
+                ),
                 children: [
-                  Row(
-                    children: [
-                      Icon(Icons.workspace_premium, color: Colors.indigo.shade800),
-                      const SizedBox(width: 8),
-                      const Expanded(
-                        child: Text('Livello di Partecipazione', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    'Ogni livello mantiene le funzioni del precedente aggiungendo nuovi strumenti.',
-                    style: TextStyle(fontSize: 12.5, color: Colors.grey.shade700),
+                  const SizedBox(height: 6),
+                  TextField(
+                    controller: _emailController,
+                    keyboardType: TextInputType.emailAddress,
+                    onChanged: (_) => setState(() {}),
+                    decoration: InputDecoration(
+                      labelText: 'Email *',
+                      border: const OutlineInputBorder(),
+                      isDense: true,
+                      suffixIcon: _isCurrentEmailVerified
+                          ? Icon(Icons.verified, color: Colors.green.shade700, size: 20)
+                          : TextButton(
+                              onPressed: _openVerifyEmailFlow,
+                              child: const Text('Verifica', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                            ),
+                    ),
                   ),
                   const SizedBox(height: 10),
+                  TextField(
+                    controller: _phoneController,
+                    keyboardType: TextInputType.phone,
+                    decoration: const InputDecoration(labelText: 'Telefono', border: OutlineInputBorder(), isDense: true),
+                  ),
+                  const SizedBox(height: 10),
+                  _buildAccountIdentityCard(),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+
+          // 2. LIVELLO DI AUTOMAZIONE
+          Card(
+            margin: EdgeInsets.zero,
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            child: Theme(
+              data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+              child: ExpansionTile(
+                tilePadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+                childrenPadding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+                leading: Icon(Icons.workspace_premium, color: Colors.indigo.shade800),
+                title: const Text('Livello di automazione', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+                subtitle: Text(
+                  _userLevel == 1
+                      ? '1 • $_lvl1Name (Privato)'
+                      : (_userLevel == 2 ? '2 • $_lvl2Name (Manuale)' : '3 • $_lvl3Name (Automatico)'),
+                  style: const TextStyle(fontSize: 12),
+                ),
+                children: [
+                  Text(
+                    'Ogni livello mantiene le funzioni del precedente aggiungendo nuovi automatismi.',
+                    style: TextStyle(fontSize: 12, color: Colors.grey.shade700),
+                  ),
+                  const SizedBox(height: 6),
                   RadioListTile<int>(
                     contentPadding: EdgeInsets.zero,
                     dense: true,
@@ -1011,9 +1095,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     groupValue: _userLevel,
                     onChanged: (v) { if (v != null) _onUserLevelSelected(v); },
                     title: Text('1 • $_lvl1Name (Privato)', style: const TextStyle(fontWeight: FontWeight.bold)),
-                    subtitle: const Text('Ricerca parcheggi • Solo auto P1 • Auto-fix parcheggio automatico privato (visibile solo a te).'),
+                    subtitle: const Text('Ricerca parcheggi • Solo auto P1 • Auto-fix parcheggio automatico privato.'),
                   ),
-                  const Divider(height: 8),
+                  const Divider(height: 6),
                   RadioListTile<int>(
                     contentPadding: EdgeInsets.zero,
                     dense: true,
@@ -1021,9 +1105,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     groupValue: _userLevel,
                     onChanged: (v) { if (v != null) _onUserLevelSelected(v); },
                     title: Text('2 • $_lvl2Name (Manuale)', style: const TextStyle(fontWeight: FontWeight.bold)),
-                    subtitle: Text('Tutto di $_lvl1Name + 2ª targa (P2) • Tasti manuali Fissa e Rilascia parcheggio con promemoria ETA.'),
+                    subtitle: Text('Tutto di $_lvl1Name + 2ª targa (P2) • Tasti manuali Fissa e Rilascia parcheggio.'),
                   ),
-                  const Divider(height: 8),
+                  const Divider(height: 6),
                   RadioListTile<int>(
                     contentPadding: EdgeInsets.zero,
                     dense: true,
@@ -1031,115 +1115,173 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     groupValue: _userLevel,
                     onChanged: (v) { if (v != null) _onUserLevelSelected(v); },
                     title: Text('3 • $_lvl3Name (Automatico)', style: const TextStyle(fontWeight: FontWeight.bold)),
-                    subtitle: Text('Tutto di $_lvl2Name + Rilascio automatico, notifiche smart di avvicinamento, Rilascio Programmato e Co-Movimento.'),
+                    subtitle: Text('Tutto di $_lvl2Name + Rilascio automatico, notifiche smart, Rilascio Programmato e Co-Movimento.'),
                   ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 12),
-          if (_userLevel == 3)
-            const ScheduledReleaseEntryCard()
-          else
-            Card(
-              color: Colors.grey.shade100,
-              child: ListTile(
-                leading: Icon(Icons.lock_clock, color: Colors.grey.shade700),
-                title: const Text('Rilascio Programmato', style: TextStyle(fontWeight: FontWeight.bold)),
-                subtitle: Text('Funzionalità automatica inclusa nel livello $_lvl3Name.'),
-              ),
-            ),
-          const SizedBox(height: 12),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text('Raggio di Ricerca Predefinito', style: TextStyle(fontWeight: FontWeight.bold)),
                   const SizedBox(height: 8),
-                  DropdownButtonFormField<int>(
-                    value: _searchRadius,
-                    decoration: const InputDecoration(border: OutlineInputBorder(), isDense: true),
-                    items: _allowedRadii.map((r) => DropdownMenuItem(value: r, child: Text('$r metri'))).toList(),
-                    onChanged: (v) { if (v != null) setState(() => _searchRadius = v); },
-                  ),
+                  if (_userLevel == 3)
+                    const ScheduledReleaseEntryCard()
+                  else
+                    Card(
+                      color: Colors.grey.shade100,
+                      margin: EdgeInsets.zero,
+                      child: ListTile(
+                        dense: true,
+                        leading: Icon(Icons.lock_clock, color: Colors.grey.shade700),
+                        title: const Text('Rilascio Programmato', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                        subtitle: Text('Incluso nel livello $_lvl3Name.', style: const TextStyle(fontSize: 12)),
+                      ),
+                    ),
                 ],
               ),
             ),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
+
+          // 3. RAGGIO DI RICERCA (SLIDER ORIZZONTALE)
           Card(
+            margin: EdgeInsets.zero,
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
             child: Padding(
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text('Dati Veicolo & Contatto', style: TextStyle(fontWeight: FontWeight.bold)),
-                  const SizedBox(height: 12),
-                  TextField(
-                  controller: _emailController,
-                  keyboardType: TextInputType.emailAddress,
-                  onChanged: (_) => setState(() {}),
-                  decoration: InputDecoration(
-                    labelText: 'Email',
-                    border: const OutlineInputBorder(),
-                    isDense: true,
-                    suffixIcon: _isCurrentEmailVerified
-                        ? Icon(Icons.verified, color: Colors.green.shade700, size: 20)
-                        : TextButton(
-                            onPressed: _openVerifyEmailFlow,
-                            child: const Text('Verifica', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+              padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
+              child: Builder(
+                builder: (_) {
+                  final radii = _allowedRadii.isNotEmpty ? _allowedRadii : const [200, 300, 500, 1000, 1500, 2000];
+                  final idx = radii.indexOf(_searchRadius);
+                  final safeIdx = idx >= 0 ? idx : 0;
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(Icons.radar, color: Colors.blue.shade800, size: 20),
+                          const SizedBox(width: 8),
+                          const Expanded(
+                            child: Text('Raggio di ricerca', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
                           ),
-                  ),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: Colors.blue.shade50,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Text(
+                              '$_searchRadius m',
+                              style: TextStyle(fontWeight: FontWeight.bold, color: Colors.blue.shade900, fontSize: 13),
+                            ),
+                          ),
+                        ],
+                      ),
+                      Slider(
+                        value: safeIdx.toDouble(),
+                        min: 0,
+                        max: (radii.length - 1).toDouble(),
+                        divisions: radii.length > 1 ? radii.length - 1 : 1,
+                        label: '$_searchRadius m',
+                        onChanged: (v) {
+                          final nextIdx = v.round().clamp(0, radii.length - 1);
+                          setState(() => _searchRadius = radii[nextIdx]);
+                        },
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text('${radii.first} m', style: const TextStyle(fontSize: 11, color: Colors.black54)),
+                            Text('${radii.last} m', style: const TextStyle(fontSize: 11, color: Colors.black54)),
+                          ],
+                        ),
+                      ),
+                    ],
+                  );
+                },
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+
+          // 4. LE MIE AUTO (A1* + ACCESSO DB CATALOGO & AUTO 2 P2)
+          Card(
+            margin: EdgeInsets.zero,
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            child: Theme(
+              data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+              child: ExpansionTile(
+                tilePadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+                childrenPadding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
+                leading: Icon(Icons.directions_car, color: Colors.indigo.shade800),
+                title: const Text('Le mie auto', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+                subtitle: Text(
+                  _plateController.text.trim().isNotEmpty
+                      ? 'A1: $_maskedPlatePreview${_brandController.text.trim().isNotEmpty ? ' • ${_brandController.text.trim()} ${_modelController.text.trim()}' : ''}'
+                      : 'Configura A1* ed eventuale Auto 2',
+                  style: const TextStyle(fontSize: 12),
+                  overflow: TextOverflow.ellipsis,
                 ),
+                children: [
+                  const SizedBox(height: 6),
+                  Card(
+                    color: Colors.indigo.shade50,
+                    margin: EdgeInsets.zero,
+                    child: ListTile(
+                      dense: true,
+                      leading: CircleAvatar(
+                        radius: 18,
+                        backgroundColor: Colors.indigo.shade800,
+                        child: const Icon(Icons.garage, color: Colors.white, size: 18),
+                      ),
+                      title: Text(
+                        _userLevel == 1
+                            ? 'Catalogo Auto DB & P1 Principale'
+                            : 'Catalogo Auto DB, A1* & Auto 2 (P2)',
+                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5),
+                      ),
+                      subtitle: const Text(
+                        'Seleziona marca, modello e dimensioni dal DB, gestisci Auto 2, Bluetooth e privacy',
+                        style: TextStyle(fontSize: 12),
+                      ),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () async {
+                        if (_userId.isEmpty) return;
+                        await Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => MyCarsScreen(backendBaseUrl: _backendBaseUrl, userId: _userId),
+                          ),
+                        );
+                        if (mounted) _loadProfileData();
+                      },
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  const Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text('Dati rapidi Auto 1 (A1*)', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(controller: _brandController, decoration: const InputDecoration(labelText: 'Marca Auto A1* (es. Fiat)', border: OutlineInputBorder(), isDense: true)),
                   const SizedBox(height: 10),
-                  TextField(controller: _phoneController, keyboardType: TextInputType.phone, decoration: const InputDecoration(labelText: 'Telefono', border: OutlineInputBorder(), isDense: true)),
+                  TextField(controller: _modelController, decoration: const InputDecoration(labelText: 'Modello A1* (es. Panda)', border: OutlineInputBorder(), isDense: true)),
                   const SizedBox(height: 10),
-                  TextField(controller: _brandController, decoration: const InputDecoration(labelText: 'Marca Auto (es. Fiat)', border: OutlineInputBorder(), isDense: true)),
-                  const SizedBox(height: 10),
-                  TextField(controller: _modelController, decoration: const InputDecoration(labelText: 'Modello (es. Panda)', border: OutlineInputBorder(), isDense: true)),
-                  const SizedBox(height: 10),
-                  TextField(controller: _colorController, decoration: const InputDecoration(labelText: 'Colore', border: OutlineInputBorder(), isDense: true)),
+                  TextField(controller: _colorController, decoration: const InputDecoration(labelText: 'Colore A1', border: OutlineInputBorder(), isDense: true)),
                   const SizedBox(height: 10),
                   TextField(
                     controller: _plateController,
                     textCapitalization: TextCapitalization.characters,
                     onChanged: (_) => setState(() {}),
-                    decoration: InputDecoration(labelText: 'Targa (visibile: $_maskedPlatePreview)', border: const OutlineInputBorder(), isDense: true),
+                    decoration: InputDecoration(labelText: 'Targa A1* (visibile: $_maskedPlatePreview)', border: const OutlineInputBorder(), isDense: true),
                   ),
                 ],
               ),
             ),
           ),
-          const SizedBox(height: 12),
-          _buildAccountIdentityCard(),
-          const SizedBox(height: 12),
-          Card(
-            color: Colors.indigo.shade50,
-            child: ListTile(
-              leading: CircleAvatar(
-                backgroundColor: Colors.indigo.shade800,
-                child: const Icon(Icons.directions_car, color: Colors.white),
-              ),
-              title: Text(_userLevel == 1 ? 'La mia Auto (P1 Principale • $_lvl1Name)' : 'Le mie Auto (P1 Principale & P2 Aggiuntiva)', style: const TextStyle(fontWeight: FontWeight.bold)),
-              subtitle: const Text('Gestisci targhe, Bluetooth e ricarica per auto, condivisioni e privacy'),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () async {
-                if (_userId.isEmpty) return;
-                await Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (_) => MyCarsScreen(backendBaseUrl: _backendBaseUrl, userId: _userId),
-                  ),
-                );
-                if (mounted) _loadProfileData();
-              },
-            ),
-          ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
+
+          // 5. LE MIE RETI WI-FI
           _buildMyWifiCard(),
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
+
+          // 6. CONNESSIONI AUTO BLUETOOTH
           _buildMyBluetoothCard(),
           const SizedBox(height: 20),
           SizedBox(
