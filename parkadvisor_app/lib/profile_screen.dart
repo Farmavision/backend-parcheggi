@@ -384,7 +384,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   Widget _buildMyWifiCard() {
-    final items = >[
+    final items = <Map<String, String>>[
       ..._homeWifis.map((s) => {'ssid': s, 'type': 'home'}),
       ..._workWifis.map((s) => {'ssid': s, 'type': 'work'}),
       ..._ignoredWifis.map((s) => {'ssid': s, 'type': 'ignored'}),
@@ -455,7 +455,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   Widget _buildMyBluetoothCard() {
-    final items = >[
+    final items = <Map<String, String>>[
       ..._carBtMacs.map((m) => {'mac': m.toUpperCase(), 'type': 'car'}),
       ..._ignoredBtMacs.map((m) => {'mac': m.toUpperCase(), 'type': 'ignored'}),
     ];
