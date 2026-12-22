@@ -592,6 +592,15 @@ const ADMIN_SECTIONS = [
           {k:'p2_privacy_banner_title', type:'text', maxLen:140, def:"Parcheggio P2 registrato ma non visibile per privacy dell'altro utente", title:'Card estesa scheda P2 — Titolo in grassetto', meta:'Usa {raggio} opz.', desc:'Titolo dell’avviso giallo mostrato selezionando il selettore P2 quando lo stallo è protetto per privacy.'},
           {k:'p2_privacy_banner_body', type:'textarea', maxLen:240, def:"La posizione apparirà automaticamente sulla mappa quando sarai entro {raggio} m dall'auto.", title:'Card estesa scheda P2 — Testo esplicativo', meta:'Usa {raggio}', desc:'Sottotitolo esplicativo sotto il titolo nella scheda P2; {raggio} viene sostituito automaticamente coi metri di Rgeofence_rilascioprogrammato.'}
         ]
+      },
+      {
+        label: 'C. Compatibilità Dimensioni Auto & Disclaimer Codice della Strada (app_settings)',
+        items: [
+          {k:'parking_cds_disclaimer_text', type:'textarea', maxLen:320, def:'Le indicazioni di parcheggio sono fornite dalla community e vanno sempre verificate sul posto nel rispetto del Codice della Strada e della segnaletica vigente.', title:'Disclaimer Codice della Strada (sempre visibile al tap)', meta:'app_settings', desc:'Mostrato nella scheda di dettaglio/prenotazione di ogni stallo (Verde, Giallo, Arancione/Rosso e Grigio).'},
+          {k:'parking_size_warning_yellow', type:'textarea', maxLen:240, def:'Attenzione: il parcheggio potrebbe non essere idoneo alle dimensioni della tua auto (spazio al limite).', title:'Avviso dimensioni — PIN Giallo (delta = +1)', meta:'app_settings', desc:'Mostrato al tap quando l\'auto dell\'utente è di 1 fascia più lunga rispetto all\'auto uscente.'},
+          {k:'parking_size_warning_red', type:'textarea', maxLen:240, def:'Attenzione: il parcheggio potrebbe non essere idoneo alle dimensioni della tua auto (stallo stretto per il tuo mezzo).', title:'Avviso dimensioni — PIN Arancione/Rosso (delta >= +2)', meta:'app_settings', desc:'Mostrato al tap quando l\'auto dell\'utente è di 2 o più fasce più lunga rispetto all\'auto uscente.'},
+          {k:'parking_size_warning_text', type:'textarea', maxLen:240, def:'Attenzione: il parcheggio potrebbe non essere idoneo alle dimensioni della tua auto.', title:'Avviso dimensioni — Testo fallback generico', meta:'app_settings', desc:'Testo di riserva usato se i testi specifici Giallo o Rosso non sono valorizzati.'}
+        ]
       }
     ]
   }

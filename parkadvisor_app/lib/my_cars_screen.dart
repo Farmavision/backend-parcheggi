@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'parking_compatibility.dart';
 
 typedef _JsonMap = Map<String, dynamic>;
 
@@ -40,6 +41,10 @@ class _MyCarsScreenState extends State<MyCarsScreen> {
 
   final _p1BrandCtrl = TextEditingController();
   final _p1ModelCtrl = TextEditingController();
+  final _p1CustomMakeModelCtrl = TextEditingController();
+  final _p1CustomFocusNode = FocusNode();
+  String? _p1CatalogId;
+  int? _p1LengthBand;
   final _p1ColorCtrl = TextEditingController();
   final _p1PlateCtrl = TextEditingController();
   final _p1BtMacCtrl = TextEditingController();
@@ -68,6 +73,8 @@ class _MyCarsScreenState extends State<MyCarsScreen> {
   void dispose() {
     _p1BrandCtrl.dispose();
     _p1ModelCtrl.dispose();
+    _p1CustomMakeModelCtrl.dispose();
+    _p1CustomFocusNode.dispose();
     _p1ColorCtrl.dispose();
     _p1PlateCtrl.dispose();
     _p1BtMacCtrl.dispose();
@@ -126,6 +133,20 @@ class _MyCarsScreenState extends State<MyCarsScreen> {
     if (p1 != null) {
       _p1BrandCtrl.text = (p1['brand'] ?? '').toString();
       _p1ModelCtrl.text = (p1['model'] ?? '').toString();
+      _p1CatalogId = (p1['makeModelCatalogId']?.toString().trim().isNotEmpty == true)
+          ? p1['makeModelCatalogId'].toString().trim()
+          : null;
+      _p1CustomMakeModelCtrl.text = (p1['customMakeModel'] ?? '').toString();
+      final lb = (p1['lengthBand'] as num?)?.toInt();
+      if (lb != null && lb >= 1 && lb <= 5) {
+        _p1LengthBand = lb;
+      } else {
+        final inferred = matchVehicleInCatalog(_p1BrandCtrl.text, _p1ModelCtrl.text);
+        if (inferred != null) {
+          _p1CatalogId ??= inferred.id;
+          _p1LengthBand = inferred.defaultBand.code;
+        }
+      }
       _p1ColorCtrl.text = (p1['color'] ?? '').toString();
       final plate = (p1['plate'] ?? '').toString();
       if (plate.isNotEmpty) _p1PlateCtrl.text = plate;
@@ -177,6 +198,14 @@ class _MyCarsScreenState extends State<MyCarsScreen> {
       if (_p1ModelCtrl.text.trim().isEmpty) {
         _p1ModelCtrl.text = (prefs.getString('car_model') ?? '').trim();
       }
+      if (_p1CustomMakeModelCtrl.text.trim().isEmpty) {
+        _p1CustomMakeModelCtrl.text = (prefs.getString('car_custom_make_model') ?? '').trim();
+      }
+      _p1CatalogId ??= prefs.getString('car_catalog_id');
+      final savedBand = prefs.getInt('car_length_band');
+      if (_p1LengthBand == null && savedBand != null && savedBand >= 1 && savedBand <= 5) {
+        _p1LengthBand = savedBand;
+      }
       if (_p1ColorCtrl.text.trim().isEmpty) {
         _p1ColorCtrl.text = (prefs.getString('car_color') ?? '').trim();
       }
@@ -216,6 +245,25 @@ class _MyCarsScreenState extends State<MyCarsScreen> {
 
       if (_p1BrandCtrl.text.trim().isNotEmpty) await prefs.setString('car_brand', _p1BrandCtrl.text.trim());
       if (_p1ModelCtrl.text.trim().isNotEmpty) await prefs.setString('car_model', _p1ModelCtrl.text.trim());
+      if (_p1CustomMakeModelCtrl.text.trim().isNotEmpty) {
+        await prefs.setString('car_custom_make_model', _p1CustomMakeModelCtrl.text.trim());
+      } else {
+        await prefs.remove('car_custom_make_model');
+      }
+      if (_p1CatalogId != null && _p1CatalogId!.isNotEmpty) {
+        await prefs.setString('car_catalog_id', _p1CatalogId!);
+      } else {
+        await prefs.remove('car_catalog_id');
+      }
+      if (_p1LengthBand != null && _p1LengthBand! >= 1 && _p1LengthBand! <= 5) {
+        await prefs.setInt('car_length_band', _p1LengthBand!);
+      }
+      final p2Lb = (_secondaryCar != null) ? (_secondaryCar!['lengthBand'] as num?)?.toInt() : null;
+      if (p2Lb != null && p2Lb >= 1 && p2Lb <= 5) {
+        await prefs.setInt('car_p2_length_band', p2Lb);
+      } else {
+        await prefs.remove('car_p2_length_band');
+      }
       if (_p1ColorCtrl.text.trim().isNotEmpty) await prefs.setString('car_color', _p1ColorCtrl.text.trim());
       if (_p1PlateCtrl.text.trim().isNotEmpty) await prefs.setString('car_plate', _p1PlateCtrl.text.trim().toUpperCase());
       await prefs.setBool('car_p1_use_charging', _p1UseCharging);
@@ -248,10 +296,143 @@ class _MyCarsScreenState extends State<MyCarsScreen> {
     } catch (_) {}
   }
 
+  Future<void> _openCatalogPicker() async {
+    String query = '';
+    int? bandFilter;
+    bool choseManualFallback = false;
+    final picked = await showModalBottomSheet<VehicleCatalogEntry>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          final filtered = searchVehicleCatalog(query, bandFilter: bandFilter);
+          return SafeArea(
+            child: Padding(
+              padding: EdgeInsets.only(bottom: MediaQuery.of(ctx).viewInsets.bottom),
+              child: SizedBox(
+                height: MediaQuery.of(ctx).size.height * 0.76,
+                child: Column(
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 6),
+                      child: TextField(
+                        autofocus: true,
+                        decoration: const InputDecoration(
+                          prefixIcon: Icon(Icons.search),
+                          hintText: 'Cerca marca o modello (es. Citroen C3, VW Golf, Panda...)',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                        onChanged: (v) => setSheetState(() => query = v),
+                      ),
+                    ),
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                      child: Row(
+                        children: [
+                          ChoiceChip(
+                            label: const Text('Tutte'),
+                            selected: bandFilter == null,
+                            onSelected: (_) => setSheetState(() => bandFilter = null),
+                          ),
+                          const SizedBox(width: 6),
+                          ...VehicleLengthBand.values.map((b) => Padding(
+                                padding: const EdgeInsets.only(right: 6),
+                                child: ChoiceChip(
+                                  label: Text('${b.code}·${b.shortLabel.split(" ").first}'),
+                                  selected: bandFilter == b.code,
+                                  onSelected: (sel) => setSheetState(() => bandFilter = sel ? b.code : null),
+                                ),
+                              )),
+                        ],
+                      ),
+                    ),
+                    const Divider(height: 1),
+                    Expanded(
+                      child: filtered.isEmpty
+                          ? Center(
+                              child: Padding(
+                                padding: const EdgeInsets.all(20),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Text('Nessun modello trovato nel catalogo.', textAlign: TextAlign.center),
+                                    const SizedBox(height: 12),
+                                    ElevatedButton.icon(
+                                      onPressed: () {
+                                        choseManualFallback = true;
+                                        Navigator.pop(ctx);
+                                      },
+                                      icon: const Icon(Icons.edit_note),
+                                      label: const Text('Inserisci modello manualmente'),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            )
+                          : ListView.separated(
+                              itemCount: filtered.length,
+                              separatorBuilder: (c, idx) => const Divider(height: 1),
+                              itemBuilder: (c, i) {
+                                final item = filtered[i];
+                                return ListTile(
+                                  dense: true,
+                                  title: Text(item.displayName, style: const TextStyle(fontWeight: FontWeight.w600)),
+                                  subtitle: Text('~${item.lengthMeters.toStringAsFixed(2)} m · ${item.defaultBand.fullLabel}'),
+                                  trailing: const Icon(Icons.chevron_right),
+                                  onTap: () => Navigator.pop(ctx, item),
+                                );
+                              },
+                            ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                      child: TextButton.icon(
+                        onPressed: () {
+                          choseManualFallback = true;
+                          Navigator.pop(ctx);
+                        },
+                        icon: const Icon(Icons.edit_outlined, size: 18),
+                        label: const Text('Non trovi il tuo modello? Inseriscilo come testo libero'),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    if (!mounted) return;
+    if (picked != null) {
+      setState(() {
+        _p1CatalogId = picked.id;
+        _p1BrandCtrl.text = picked.brand;
+        _p1ModelCtrl.text = picked.model;
+        _p1CustomMakeModelCtrl.clear();
+        _p1LengthBand = picked.defaultBand.code;
+      });
+    } else if (choseManualFallback) {
+      setState(() {
+        _p1CatalogId = null;
+        if (query.trim().isNotEmpty && _p1CustomMakeModelCtrl.text.trim().isEmpty) {
+          _p1CustomMakeModelCtrl.text = query.trim();
+        }
+      });
+      _p1CustomFocusNode.requestFocus();
+    }
+  }
+
   Future<void> _savePrimaryCar() async {
     final plate = _p1PlateCtrl.text.trim().toUpperCase();
     if (plate.replaceAll(RegExp(r'[^A-Z0-9]'), '').length < 4) {
       _snack('Inserisci una targa valida per l\'auto principale.', isError: true);
+      return;
+    }
+    if (_p1LengthBand == null || _p1LengthBand! < 1 || _p1LengthBand! > 5) {
+      _snack('Seleziona la fascia di lunghezza della tua auto (obbligatoria).', isError: true);
       return;
     }
     setState(() => _savingP1 = true);
@@ -263,6 +444,9 @@ class _MyCarsScreenState extends State<MyCarsScreen> {
           'userId': widget.userId,
           'brand': _p1BrandCtrl.text.trim(),
           'model': _p1ModelCtrl.text.trim(),
+          'makeModelCatalogId': _p1CatalogId,
+          'customMakeModel': _p1CustomMakeModelCtrl.text.trim(),
+          'lengthBand': _p1LengthBand,
           'color': _p1ColorCtrl.text.trim(),
           'plate': plate,
           'btMac': _p1BtMacCtrl.text.trim().toUpperCase(),
@@ -497,9 +681,73 @@ class _MyCarsScreenState extends State<MyCarsScreen> {
                 child: Text('Prossimo rinnovo: $_p1NextBillingAt', style: TextStyle(fontSize: 11, color: Colors.grey.shade600)),
               ),
             const SizedBox(height: 12),
-            TextField(controller: _p1BrandCtrl, decoration: const InputDecoration(labelText: 'Marca (es. Fiat)', border: OutlineInputBorder(), isDense: true)),
+            OutlinedButton.icon(
+              onPressed: _openCatalogPicker,
+              icon: const Icon(Icons.directions_car_outlined, size: 18),
+              label: Text(
+                _p1CatalogId != null
+                    ? 'Catalogo: ${findCatalogEntryById(_p1CatalogId)?.displayName ?? _p1CatalogId} (cambia)'
+                    : 'Scegli marca/modello dal catalogo',
+              ),
+            ),
             const SizedBox(height: 10),
-            TextField(controller: _p1ModelCtrl, decoration: const InputDecoration(labelText: 'Modello (es. Panda)', border: OutlineInputBorder(), isDense: true)),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _p1BrandCtrl,
+                    decoration: const InputDecoration(labelText: 'Marca (es. Fiat)', border: OutlineInputBorder(), isDense: true),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: TextField(
+                    controller: _p1ModelCtrl,
+                    decoration: const InputDecoration(labelText: 'Modello (es. Panda)', border: OutlineInputBorder(), isDense: true),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _p1CustomMakeModelCtrl,
+              focusNode: _p1CustomFocusNode,
+              decoration: const InputDecoration(
+                labelText: 'Oppure testo libero (se non in catalogo)',
+                hintText: 'Es. Fiat Panda 4x4 2019',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+              onChanged: (v) {
+                if (v.trim().isNotEmpty && _p1CatalogId != null) {
+                  setState(() => _p1CatalogId = null);
+                }
+              },
+            ),
+            const SizedBox(height: 10),
+            InputDecorator(
+              decoration: const InputDecoration(
+                labelText: 'Fascia lunghezza auto * (obbligatoria)',
+                border: OutlineInputBorder(),
+                isDense: true,
+                contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              ),
+              child: DropdownButtonHideUnderline(
+                child: DropdownButton<int>(
+                  value: _p1LengthBand,
+                  isExpanded: true,
+                  isDense: true,
+                  hint: const Text('Seleziona fascia (1–5)'),
+                  items: VehicleLengthBand.values
+                      .map((b) => DropdownMenuItem<int>(
+                            value: b.code,
+                            child: Text('${b.code}. ${b.fullLabel}', overflow: TextOverflow.ellipsis),
+                          ))
+                      .toList(),
+                  onChanged: (val) => setState(() => _p1LengthBand = val),
+                ),
+              ),
+            ),
             const SizedBox(height: 10),
             Row(
               children: [

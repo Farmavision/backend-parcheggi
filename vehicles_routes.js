@@ -509,6 +509,9 @@ module.exports = function registerVehiclesModule(app, deps) {
         slot: 1,
         brand: p1.brand || '',
         model: p1.model || '',
+        makeModelCatalogId: p1.make_model_catalog_id || null,
+        customMakeModel: p1.custom_make_model || '',
+        lengthBand: p1.length_band != null ? Number(p1.length_band) : null,
         color: p1.color || '',
         plate: p1.plate_normalized || '',
         plateMasked: maskPlate(p1.plate_normalized),
@@ -610,6 +613,9 @@ module.exports = function registerVehiclesModule(app, deps) {
           ownerDisplayName: ownerLabel,
           brand: v2.brand || '',
           model: v2.model || '',
+          makeModelCatalogId: v2.make_model_catalog_id || null,
+          customMakeModel: v2.custom_make_model || '',
+          lengthBand: v2.length_band != null ? Number(v2.length_band) : null,
           color: v2.color || '',
           plateMasked: maskPlate(v2.plate_normalized),
           plateVisible: v2.plate_visible || visiblePlate(v2.plate_normalized),
@@ -667,12 +673,25 @@ module.exports = function registerVehiclesModule(app, deps) {
         userId,
         brand = '',
         model = '',
+        makeModelCatalogId = null,
+        make_model_catalog_id = null,
+        customMakeModel = '',
+        custom_make_model = '',
+        lengthBand = null,
+        length_band = null,
         color = '',
         plate = '',
         btMac = '',
         btName = '',
         useCharging = true,
       } = req.body || {};
+      const rawBand = lengthBand ?? length_band;
+      const parsedBand = rawBand != null && String(rawBand).trim() !== '' ? Math.trunc(Number(rawBand)) : null;
+      if (parsedBand == null || !Number.isInteger(parsedBand) || parsedBand < 1 || parsedBand > 5) {
+        return res.status(400).json({ error: 'Seleziona la fascia di lunghezza della tua auto (1–5).' });
+      }
+      const cleanCatalogId = String(makeModelCatalogId ?? make_model_catalog_id ?? '').trim() || null;
+      const cleanCustomMakeModel = String(customMakeModel || custom_make_model || '').trim() || null;
       const uid = String(userId || '').trim();
       if (!uid) return res.status(400).json({ error: 'userId richiesto' });
       const normPlate = normalizePlate(plate);
@@ -726,6 +745,9 @@ module.exports = function registerVehiclesModule(app, deps) {
           .update({
             brand: String(brand || '').trim() || null,
             model: String(model || '').trim() || null,
+            make_model_catalog_id: cleanCatalogId,
+            custom_make_model: cleanCustomMakeModel,
+            length_band: parsedBand,
             color: String(color || '').trim() || null,
             plate_normalized: normPlate,
             plate_encrypted: encPlate,
@@ -756,6 +778,9 @@ module.exports = function registerVehiclesModule(app, deps) {
             owner_user_id: uid,
             brand: String(brand || '').trim() || null,
             model: String(model || '').trim() || null,
+            make_model_catalog_id: cleanCatalogId,
+            custom_make_model: cleanCustomMakeModel,
+            length_band: parsedBand,
             color: String(color || '').trim() || null,
             plate_normalized: normPlate,
             plate_encrypted: encPlate,

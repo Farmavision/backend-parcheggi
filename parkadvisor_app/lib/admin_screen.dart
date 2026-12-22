@@ -104,6 +104,18 @@ class _AdminScreenState extends State<AdminScreen> {
   final _p2PrivacyBodyCtrl = TextEditingController(
     text: "La posizione apparirà automaticamente sulla mappa quando sarai entro {raggio} m dall'auto.",
   );
+  final _parkingCdsDisclaimerCtrl = TextEditingController(
+    text: 'Le indicazioni di parcheggio sono fornite dalla community e vanno sempre verificate sul posto nel rispetto del Codice della Strada e della segnaletica vigente.',
+  );
+  final _parkingSizeWarnYellowCtrl = TextEditingController(
+    text: 'Attenzione: il parcheggio potrebbe non essere idoneo alle dimensioni della tua auto (spazio al limite).',
+  );
+  final _parkingSizeWarnRedCtrl = TextEditingController(
+    text: 'Attenzione: il parcheggio potrebbe non essere idoneo alle dimensioni della tua auto (stallo stretto per il tuo mezzo).',
+  );
+  final _parkingSizeWarnFallbackCtrl = TextEditingController(
+    text: 'Attenzione: il parcheggio potrebbe non essere idoneo alle dimensioni della tua auto.',
+  );
 
   // Sezione 7 — Notifiche di Sistema (Modificabili Live)
   final _nHomeExitTitleCtrl = TextEditingController(text: "Stai andando a prendere l'auto?");
@@ -129,6 +141,7 @@ class _AdminScreenState extends State<AdminScreen> {
         _schedPinUnconfirmedMsgCtrl, _schedPinSoonMsgCtrl,
         _initialCreditsCtrl, _rewardCtrl, _feeCtrl, _penaltyCtrl, _pErrataAutoCtrl, _monthlyPrimaryCarCtrl, _monthlySecondaryCarCtrl,
         _lvl1NameCtrl, _lvl2NameCtrl, _lvl3NameCtrl, _p2PrivacyCompactCtrl, _p2PrivacyTitleCtrl, _p2PrivacyBodyCtrl,
+        _parkingCdsDisclaimerCtrl, _parkingSizeWarnYellowCtrl, _parkingSizeWarnRedCtrl, _parkingSizeWarnFallbackCtrl,
         _nHomeExitTitleCtrl, _nHomeExitBodyCtrl, _nGeofenceTitleCtrl, _nGeofenceBodyCtrl,
         _nCountdownTitleCtrl, _nCountdownBodyCtrl, _nWifiTitleCtrl, _nWifiBodyCtrl, _nReleasedTitleCtrl, _nReleasedBodyCtrl,
       ];
@@ -283,6 +296,10 @@ class _AdminScreenState extends State<AdminScreen> {
           setStrIfNonEmpty(data['p2_privacy_banner_compact'], _p2PrivacyCompactCtrl);
           setStrIfNonEmpty(data['p2_privacy_banner_title'], _p2PrivacyTitleCtrl);
           setStrIfNonEmpty(data['p2_privacy_banner_body'], _p2PrivacyBodyCtrl);
+          setStrIfNonEmpty(data['parking_cds_disclaimer_text'], _parkingCdsDisclaimerCtrl);
+          setStrIfNonEmpty(data['parking_size_warning_yellow'], _parkingSizeWarnYellowCtrl);
+          setStrIfNonEmpty(data['parking_size_warning_red'], _parkingSizeWarnRedCtrl);
+          setStrIfNonEmpty(data['parking_size_warning_text'], _parkingSizeWarnFallbackCtrl);
 
           // Sezione 7
           final notifs = data['notifications'];
@@ -371,6 +388,18 @@ class _AdminScreenState extends State<AdminScreen> {
       final p2Body = _p2PrivacyBodyCtrl.text.trim().isEmpty
           ? "La posizione apparirà automaticamente sulla mappa quando sarai entro {raggio} m dall'auto."
           : _p2PrivacyBodyCtrl.text.trim();
+      final parkingCdsText = _parkingCdsDisclaimerCtrl.text.trim().isEmpty
+          ? 'Le indicazioni di parcheggio sono fornite dalla community e vanno sempre verificate sul posto nel rispetto del Codice della Strada e della segnaletica vigente.'
+          : _parkingCdsDisclaimerCtrl.text.trim();
+      final parkingWarnYellow = _parkingSizeWarnYellowCtrl.text.trim().isEmpty
+          ? 'Attenzione: il parcheggio potrebbe non essere idoneo alle dimensioni della tua auto (spazio al limite).'
+          : _parkingSizeWarnYellowCtrl.text.trim();
+      final parkingWarnRed = _parkingSizeWarnRedCtrl.text.trim().isEmpty
+          ? 'Attenzione: il parcheggio potrebbe non essere idoneo alle dimensioni della tua auto (stallo stretto per il tuo mezzo).'
+          : _parkingSizeWarnRedCtrl.text.trim();
+      final parkingWarnFallback = _parkingSizeWarnFallbackCtrl.text.trim().isEmpty
+          ? 'Attenzione: il parcheggio potrebbe non essere idoneo alle dimensioni della tua auto.'
+          : _parkingSizeWarnFallbackCtrl.text.trim();
 
       await prefs.setInt('n_passi', nPassiVal);
       await prefs.setInt('t0_passi_sec', t0PassiVal);
@@ -478,6 +507,10 @@ class _AdminScreenState extends State<AdminScreen> {
         'p2_privacy_banner_compact': p2Compact,
         'p2_privacy_banner_title': p2Title,
         'p2_privacy_banner_body': p2Body,
+        'parking_cds_disclaimer_text': parkingCdsText,
+        'parking_size_warning_yellow': parkingWarnYellow,
+        'parking_size_warning_red': parkingWarnRed,
+        'parking_size_warning_text': parkingWarnFallback,
         'notifications': notifsMap,
       };
 
@@ -931,6 +964,31 @@ class _AdminScreenState extends State<AdminScreen> {
                       _p2PrivacyBodyCtrl,
                       'Scheda P2 — Testo esplicativo avviso privacy',
                       helper: 'Sottotitolo della card P2; supporta il segnaposto {raggio}.',
+                      maxLines: 2,
+                    ),
+                    const Divider(height: 24),
+                    _txtField(
+                      _parkingCdsDisclaimerCtrl,
+                      'Disclaimer Codice della Strada (scheda stallo)',
+                      helper: 'Sempre visibile al tap su qualsiasi PIN parcheggio.',
+                      maxLines: 3,
+                    ),
+                    _txtField(
+                      _parkingSizeWarnYellowCtrl,
+                      'Avviso dimensioni — PIN Giallo (delta +1)',
+                      helper: 'Mostrato quando la tua auto è di 1 fascia più lunga di quella uscente.',
+                      maxLines: 2,
+                    ),
+                    _txtField(
+                      _parkingSizeWarnRedCtrl,
+                      'Avviso dimensioni — PIN Arancione/Rosso (delta >= +2)',
+                      helper: 'Mostrato quando la tua auto è di 2+ fasce più lunga di quella uscente.',
+                      maxLines: 2,
+                    ),
+                    _txtField(
+                      _parkingSizeWarnFallbackCtrl,
+                      'Avviso dimensioni — Fallback generico',
+                      helper: 'Usato come riserva se uno dei due avvisi specifici è vuoto.',
                       maxLines: 2,
                     ),
                   ],

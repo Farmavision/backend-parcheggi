@@ -236,7 +236,30 @@ function purgeDeletedUserRuntimeState(externalUserId, spotIds = []) {
   } catch (_) {}
 }
 
-async function getSystemSettings() {
+let _sysSettingsCache = null;
+let _sysSettingsCachedAtMs = 0;
+const SYS_SETTINGS_CACHE_TTL_MS = 10000;
+
+function invalidateSystemSettingsCache() {
+  _sysSettingsCache = null;
+  _sysSettingsCachedAtMs = 0;
+}
+
+function cloneSystemSettings(src) {
+  return {
+    ...src,
+    parking_texts: src.parking_texts ? { ...src.parking_texts } : {},
+    sched_texts: src.sched_texts ? { ...src.sched_texts } : {},
+    notifications: src.notifications ? JSON.parse(JSON.stringify(src.notifications)) : {},
+  };
+}
+
+async function getSystemSettings(opts = {}) {
+  const forceRefresh = Boolean(opts && opts.forceRefresh);
+  const nowCacheMs = Date.now();
+  if (!forceRefresh && _sysSettingsCache && (nowCacheMs - _sysSettingsCachedAtMs) < SYS_SETTINGS_CACHE_TTL_MS) {
+    return cloneSystemSettings(_sysSettingsCache);
+  }
   // [K_RETRO_PARKING_V1]
   const defaults = { reward_release: 10, fee_search: 5, penalty_false_release: 15, wifi_exit_timeout_sec: 35, gps_idle_timeout_min: 12, release_delta_minutes: 5, auto_release_delay_s: 60, t_grazia_min: 5, t_countdown_sec: 30, dt_countdown_min: 5, d_sgancio_m: 80, t_stallo_libero_sec: 60, t_stallo_forselibero_sec: 120, k_retro_proiezione_parcheggio: 1.0, v_min_ripartenza_kmh: 10.0, n_misure_ripartenza: 3, d_min_ripartenza_m: 25, r_prossimita_stallo_m: 30, t_imbarco_auto_sec: 180 }; // [GPS_SOLO_DEPARTURE_V9]
   Object.assign(defaults, { fin_rilascio_min: 30, r_geofence_rilascioprogrammato_m: 1000, sched_pre_notify_min: 15, sched_postpone_step_min: 15, sched_max_eta_cancel_min: 20, sched_eta_alert_delta_min: 4, reward_sched_today: 5, reward_sched_recurring: 5, monthly_credits_primary_car: 0, monthly_credits_secondary_car: 10, p_errata_auto: 10 });
@@ -247,10 +270,29 @@ async function getSystemSettings() {
     free_spot_ttl_minutes: 15,
     geofence_enabled: 0,
   });
+  const DEFAULT_PARKING_TEXTS = {
+    parking_cds_disclaimer_text: 'Le indicazioni di parcheggio sono fornite dalla community e vanno sempre verificate sul posto nel rispetto del Codice della Strada e della segnaletica vigente.',
+    parking_size_warning_yellow: 'Attenzione: il parcheggio potrebbe non essere idoneo alle dimensioni della tua auto (spazio al limite).',
+    parking_size_warning_red: 'Attenzione: il parcheggio potrebbe non essere idoneo alle dimensioni della tua auto (stallo stretto per il tuo mezzo).',
+    parking_size_warning_text: 'Attenzione: il parcheggio potrebbe non essere idoneo alle dimensioni della tua auto.',
+  };
+  const parkingTexts = { ...DEFAULT_PARKING_TEXTS };
   if (useSupabase) {
     const { data: sRows } = await supabase.from('system_settings').select('setting_key, setting_value');
     if (sRows) sRows.forEach(r => { defaults[r.setting_key] = Number(r.setting_value); });
+    try {
+      const { data: aRows } = await supabase.from('app_settings').select('key, value');
+      if (Array.isArray(aRows)) {
+        for (const row of aRows) {
+          if (row && row.key && typeof row.value === 'string' && row.value.trim()) {
+            parkingTexts[row.key] = row.value.trim();
+          }
+        }
+      }
+    } catch (_) {}
   }
+  Object.assign(defaults, parkingTexts);
+  defaults.parking_texts = parkingTexts;
   if (defaults.fee_search !== undefined) defaults.search_fee = Number(defaults.fee_search);
   if (defaults.reward_release !== undefined) defaults.release_reward = Number(defaults.reward_release);
   if (defaults.penalty_false_release !== undefined) defaults.cancellation_penalty = Number(defaults.penalty_false_release);
@@ -260,7 +302,9 @@ async function getSystemSettings() {
   defaults.notifications = notifAll;
   defaults.sched_texts = schedTexts;
   Object.assign(defaults, schedTexts);
-  return defaults;
+  _sysSettingsCache = defaults;
+  _sysSettingsCachedAtMs = Date.now();
+  return cloneSystemSettings(defaults);
 }
 
 async function logCreditLedger(externalUserId, delta, balanceAfter, reasonCode, opts = {}) {
@@ -278,9 +322,34 @@ async function logCreditLedger(externalUserId, delta, balanceAfter, reasonCode, 
   } catch (_) {}
 }
 
+async function resolveVehicleLengthBand(vehicleId, externalUserId) {
+  if (!useSupabase) return null;
+  try {
+    if (vehicleId) {
+      const { data } = await supabase.from('vehicles').select('length_band').eq('id', vehicleId).limit(1);
+      const b = data && data[0] && data[0].length_band != null ? Math.trunc(Number(data[0].length_band)) : null;
+      if (b && b >= 1 && b <= 5) return b;
+    }
+    if (externalUserId) {
+      const { data } = await supabase.from('vehicles').select('length_band').eq('owner_user_id', externalUserId).limit(1);
+      const b = data && data[0] && data[0].length_band != null ? Math.trunc(Number(data[0].length_band)) : null;
+      if (b && b >= 1 && b <= 5) return b;
+      if (vehiclesManager && typeof vehiclesManager.resolveVehicleForAction === 'function') {
+        const resVeh = await vehiclesManager.resolveVehicleForAction(externalUserId, {});
+        const sb = resVeh && resVeh.vehicle && resVeh.vehicle.length_band != null ? Math.trunc(Number(resVeh.vehicle.length_band)) : null;
+        if (sb && sb >= 1 && sb <= 5) return sb;
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+
 async function logAuditEvent(externalUserId, eventType, opts = {}) {
   if (!useSupabase || !externalUserId) return;
   try {
+    const cleanBand = (opts.vacatedLengthBand != null && Number.isInteger(Number(opts.vacatedLengthBand)) && Number(opts.vacatedLengthBand) >= 1 && Number(opts.vacatedLengthBand) <= 5)
+      ? Math.trunc(Number(opts.vacatedLengthBand))
+      : null;
     await supabase.from('user_audit_logs').insert({
       user_id: externalUserId,
       event_type: String(eventType || 'EVENT'),
@@ -290,6 +359,7 @@ async function logAuditEvent(externalUserId, eventType, opts = {}) {
       lat: opts.lat != null ? Number(opts.lat) : null,
       lon: opts.lon != null ? Number(opts.lon) : null,
       spot_id: opts.spotId || null,
+      vacated_length_band: cleanBand,
       meta: opts.meta || {},
     });
   } catch (_) {}
@@ -573,13 +643,13 @@ app.get('/api/parking/nearby', async (req, res) => {
     };
     const nowMs = Date.now();
     const activeRows = rows.filter(r => {
-      if (r.status !== 'FREE' || !r.updated_at) return true;
-      return Math.max(0, nowMs - parseUtcMs(r.updated_at)) < totalFreeWindowMs;
+      if (r.status !== 'FREE') return true;
+      const refTs = r.released_at || r.updated_at;
+      if (!refTs) return true;
+      return Math.max(0, nowMs - parseUtcMs(refTs)) < totalFreeWindowMs;
     });
-    const _spotTpl = await getNotificationTemplates();
-    const _schedTxt = (_spotTpl && _spotTpl._sched_texts) ? _spotTpl._sched_texts : DEFAULT_SCHED_TEXTS;
-    const _ghostCfg = await getSystemSettings();
-    const _maxWinGhostMs = ((_ghostCfg.fin_rilascio_min || 30) + 5) * 60000;
+    const _schedTxt = (settings && settings.sched_texts) ? settings.sched_texts : DEFAULT_SCHED_TEXTS;
+    const _maxWinGhostMs = ((settings.fin_rilascio_min || 30) + 5) * 60000;
     const _staleWinIds = activeRows.filter(r => r.status === 'LEAVING_SOON' && r.available_in_minutes == null && r.updated_at && (nowMs - parseUtcMs(r.updated_at)) > _maxWinGhostMs).map(r => r.id);
     if (_staleWinIds.length > 0 && useSupabase) {
       supabase.from('parking_spots').update({ status: 'OCCUPIED', confirmed_at: null, verification_deadline: null, updated_at: new Date().toISOString() }).in('id', _staleWinIds).then(() => {}).catch(() => {});
@@ -602,6 +672,36 @@ app.get('/api/parking/nearby', async (req, res) => {
       } catch (_) {}
     }
     const visibleRows = cleanRows.filter(r => !(r.user_id && level1OwnerSet.has(r.user_id)));
+    const fallbackBandBySpotId = new Map();
+    if (useSupabase && visibleRows.length > 0) {
+      const missingBandRows = visibleRows.filter(r => r.vacated_length_band == null);
+      if (missingBandRows.length > 0) {
+        try {
+          const vIds = [...new Set(missingBandRows.map(r => r.vehicle_id).filter(Boolean))];
+          const uIds = [...new Set(missingBandRows.filter(r => !r.vehicle_id).map(r => r.user_id).filter(Boolean))];
+          const bandByVeh = new Map();
+          const bandByOwner = new Map();
+          if (vIds.length > 0) {
+            const { data: vRows } = await supabase.from('vehicles').select('id, length_band').in('id', vIds);
+            for (const v of (vRows || [])) {
+              const b = v && v.length_band != null ? Math.trunc(Number(v.length_band)) : null;
+              if (b >= 1 && b <= 5) bandByVeh.set(v.id, b);
+            }
+          }
+          if (uIds.length > 0) {
+            const { data: oRows } = await supabase.from('vehicles').select('owner_user_id, length_band').in('owner_user_id', uIds);
+            for (const v of (oRows || [])) {
+              const b = v && v.length_band != null ? Math.trunc(Number(v.length_band)) : null;
+              if (b >= 1 && b <= 5 && !bandByOwner.has(v.owner_user_id)) bandByOwner.set(v.owner_user_id, b);
+            }
+          }
+          for (const r of missingBandRows) {
+            const rb = (r.vehicle_id && bandByVeh.get(r.vehicle_id)) || (r.user_id && bandByOwner.get(r.user_id)) || null;
+            if (rb) fallbackBandBySpotId.set(r.id, rb);
+          }
+        } catch (_) {}
+      }
+    }
     const formatted = visibleRows.map(r => {
       const pInfo = (r.status === 'OCCUPIED' || r.status === 'LEAVING_SOON') ? pendingCountdownReleases.get(String(r.id)) : null;
       const isCountdownReleasing = Boolean(pInfo && pInfo.expiresAtMs > nowMs);
@@ -615,7 +715,9 @@ app.get('/api/parking/nearby', async (req, res) => {
         windowConfirmed: effStatus === 'LEAVING_SOON' ? (r.available_in_minutes != null || r.confirmed_at != null) : true,
         pinBannerMsg: (effStatus === 'LEAVING_SOON' && r.available_in_minutes == null) ? (r.confirmed_at != null ? _schedTxt.sched_pin_soon_msg : _schedTxt.sched_pin_unconfirmed_msg) : null,
         availableInMinutes: effStatus === 'LEAVING_SOON' ? (r.available_in_minutes == null ? null : Math.max(1, Number(r.available_in_minutes))) : (effStatus === 'RELEASING' ? 0 : r.available_in_minutes),
-        elapsedFreeSec: effStatus === 'FREE' && r.updated_at ? Math.max(0, Math.floor((nowMs - parseUtcMs(r.updated_at)) / 1000)) : 0,
+        vacatedLengthBand: r.vacated_length_band != null ? Number(r.vacated_length_band) : (fallbackBandBySpotId.get(r.id) ?? null),
+        releasedAt: r.released_at || (effStatus === 'FREE' ? r.updated_at : null),
+        elapsedFreeSec: effStatus === 'FREE' && (r.released_at || r.updated_at) ? Math.max(0, Math.floor((nowMs - parseUtcMs(r.released_at || r.updated_at)) / 1000)) : 0,
         updatedAt: r.updated_at,
         distanceMeters: (lat && lon) ? Math.round(getDistanceMeters(parseFloat(lat), parseFloat(lon), r.latitude, r.longitude)) : null
       };
@@ -625,7 +727,8 @@ app.get('/api/parking/nearby', async (req, res) => {
       : formatted;
     // [GEOFENCE_SOLID_V4]
     const feeSearch = Number(settings.fee_search ?? settings.search_fee ?? 5);
-    res.json({ count: result.length, appliedRadius: Number(radius), feeSearch, tStalloLiberoSec, tStalloForseLiberoSec, spots: result });
+    const parkingTexts = settings.parking_texts || {};
+    res.json({ count: result.length, appliedRadius: Number(radius), feeSearch, tStalloLiberoSec, tStalloForseLiberoSec, parkingTexts, spots: result });
   } catch (err) {
     res.status(500).json({ error: 'Errore interno del database' });
   }
@@ -649,20 +752,28 @@ app.post('/api/parking/park', async (req, res) => {
     const spotId = `SPOT-${userId}-S${effSlot}-${Date.now()}`;
     const nowIso = new Date().toISOString();
     if (useSupabase) {
+      const rawParkedBand = (resolved.vehicle && resolved.vehicle.length_band != null)
+        ? Math.trunc(Number(resolved.vehicle.length_band))
+        : null;
+      const parkedBand = (rawParkedBand >= 1 && rawParkedBand <= 5)
+        ? rawParkedBand
+        : await resolveVehicleLengthBand(effVehId, userId);
       if (resolved.schemaReady && effVehId) {
         await supabase.from('parking_spots').delete().eq('vehicle_id', effVehId);
         const ownerUid = (resolved.vehicle && resolved.vehicle.owner_user_id) ? resolved.vehicle.owner_user_id : userId;
         await supabase.from('parking_spots').delete().in('user_id', [...new Set([userId, ownerUid])]).is('vehicle_id', null);
         const { error } = await supabase.from('parking_spots').insert({
           id: spotId, user_id: userId, vehicle_id: effVehId, latitude, longitude, status: 'OCCUPIED',
-          available_in_minutes: 0, detection_method: detectionMethod, created_at: nowIso, updated_at: nowIso
+          available_in_minutes: 0, vacated_length_band: parkedBand, released_at: null,
+          detection_method: detectionMethod, created_at: nowIso, updated_at: nowIso
         });
         if (error) throw error;
       } else {
         await supabase.from('parking_spots').delete().eq('user_id', userId);
         const { error } = await supabase.from('parking_spots').insert({
           id: spotId, user_id: userId, latitude, longitude, status: 'OCCUPIED',
-          available_in_minutes: 0, detection_method: detectionMethod, created_at: nowIso, updated_at: nowIso
+          available_in_minutes: 0, vacated_length_band: parkedBand, released_at: null,
+          detection_method: detectionMethod, created_at: nowIso, updated_at: nowIso
         });
         if (error) throw error;
       }
@@ -749,6 +860,7 @@ app.post('/api/parking/confirm-release', async (req, res) => {
           return res.json({ success: true, spotId: curSpot.id, status: 'LEAVING_SOON', keptConfirmedWindow: true });
         }
       }
+      const leavingBand = await resolveVehicleLengthBand(effVehId || curSpot.vehicle_id, userId);
       const updFields = {
         status: 'LEAVING_SOON',
         available_in_minutes: availableInMinutes,
@@ -756,6 +868,7 @@ app.post('/api/parking/confirm-release', async (req, res) => {
         verification_deadline: deadline,
         updated_at: now.toISOString(),
       };
+      if (leavingBand != null) updFields.vacated_length_band = leavingBand;
       if (resolved.schemaReady) updFields.releasing_user_id = userId;
       const { error } = await supabase.from('parking_spots').update(updFields).eq('id', curSpot.id);
       if (error) throw error;
@@ -1140,6 +1253,7 @@ app.post('/api/parking/release', async (req, res) => {
     }
 
     let spotId = null;
+    let vacatedLengthBand = null;
     if (useSupabase) {
       const targetSpot = await vehiclesManager.findActiveSpotForVehicleOrUser(
         userId,
@@ -1148,11 +1262,17 @@ app.post('/api/parking/release', async (req, res) => {
         ['OCCUPIED', 'LEAVING_SOON', 'RESERVED']
       );
       if (targetSpot) {
+        vacatedLengthBand = await resolveVehicleLengthBand(actualVehId || targetSpot.vehicle_id, userId);
+        if (vacatedLengthBand == null && targetSpot.vacated_length_band != null) {
+          vacatedLengthBand = Number(targetSpot.vacated_length_band);
+        }
         const freeFields = {
           status: 'FREE',
           available_in_minutes: 0,
           confirmed_at: null,
           verification_deadline: null,
+          vacated_length_band: vacatedLengthBand,
+          released_at: nowIso,
           updated_at: nowIso,
         };
         if (resolvedActual.schemaReady) freeFields.releasing_user_id = null;
@@ -1245,7 +1365,8 @@ app.post('/api/parking/release', async (req, res) => {
     await logAuditEvent(userId, 'SPOT_RELEASED', {
       triggerSource: req.body?.triggerSource || 'APP_RELEASE',
       spotId,
-      meta: { reward, schedBonus, schedRuleType, newBalance, vehicleId: actualVehId, vehicleSlot: actualSlot },
+      vacatedLengthBand,
+      meta: { reward, schedBonus, schedRuleType, newBalance, vehicleId: actualVehId, vehicleSlot: actualSlot, vacatedLengthBand },
     });
     res.json({ success: true, status: 'FREE', spotId, vehicleId: actualVehId, vehicleSlot: actualSlot, creditsAwarded: reward + schedBonus, schedBonusAwarded: schedBonus, schedRuleType, newBalance });
   } catch (err) {
@@ -1369,10 +1490,44 @@ app.post('/api/user/profile', async (req, res) => {
   }
 });
 
-app.get('/api/admin/settings', async (req, res) => res.json(await getSystemSettings()));
+app.get('/api/app-config', async (req, res) => {
+  try {
+    const s = await getSystemSettings();
+    res.json({
+      parking_cds_disclaimer_text: s.parking_cds_disclaimer_text,
+      parking_size_warning_yellow: s.parking_size_warning_yellow,
+      parking_size_warning_red: s.parking_size_warning_red,
+      parking_size_warning_text: s.parking_size_warning_text,
+      parking_texts: s.parking_texts || {},
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'Errore caricamento configurazione app' });
+  }
+});
+
+app.get('/api/admin/settings', async (req, res) => res.json(await getSystemSettings({ forceRefresh: true })));
 app.post('/api/admin/settings', async (req, res) => {
   try {
     const bodyIn = { ...(req.body || {}) };
+    const parkingTextKeys = [
+      'parking_cds_disclaimer_text',
+      'parking_size_warning_yellow',
+      'parking_size_warning_red',
+      'parking_size_warning_text',
+    ];
+    if (useSupabase) {
+      const mergedParkingTexts = { ...(bodyIn.parking_texts && typeof bodyIn.parking_texts === 'object' ? bodyIn.parking_texts : {}) };
+      for (const pk of parkingTextKeys) {
+        if (typeof bodyIn[pk] === 'string') mergedParkingTexts[pk] = bodyIn[pk];
+      }
+      for (const pk of parkingTextKeys) {
+        if (typeof mergedParkingTexts[pk] === 'string' && mergedParkingTexts[pk].trim().length > 0) {
+          await supabase
+            .from('app_settings')
+            .upsert({ key: pk, value: mergedParkingTexts[pk].trim(), updated_at: new Date().toISOString() }, { onConflict: 'key' });
+        }
+      }
+    }
     if (bodyIn.search_fee !== undefined && bodyIn.fee_search === undefined) bodyIn.fee_search = bodyIn.search_fee;
     if (bodyIn.release_reward !== undefined && bodyIn.reward_release === undefined) bodyIn.reward_release = bodyIn.release_reward;
     if (bodyIn.cancellation_penalty !== undefined && bodyIn.penalty_false_release === undefined) bodyIn.penalty_false_release = bodyIn.cancellation_penalty;
@@ -1392,7 +1547,7 @@ app.post('/api/admin/settings', async (req, res) => {
     }
     if (useSupabase) {
       for (const [k, v] of Object.entries(bodyIn)) {
-        if (k === 'notifications' || k === 'sched_texts' || k === 'custom_holidays' || schedKeys.includes(k) || typeof v === 'object' || (typeof v === 'string' && v.trim() === '')) continue;
+        if (k === 'notifications' || k === 'sched_texts' || k === 'parking_texts' || k === 'custom_holidays' || schedKeys.includes(k) || parkingTextKeys.includes(k) || typeof v === 'object' || (typeof v === 'string' && v.trim() === '')) continue;
         const rawNum = typeof v === 'string' ? Number(v.replace(',', '.')) : Number(v);
         if (!Number.isFinite(rawNum)) continue;
         let cleanVal = rawNum;
@@ -1414,7 +1569,8 @@ app.post('/api/admin/settings', async (req, res) => {
         await supabase.from('system_settings').upsert({ setting_key: k, setting_value: cleanVal }, { onConflict: 'setting_key' });
       }
     }
-    res.json({ success: true, settings: await getSystemSettings() });
+    invalidateSystemSettingsCache();
+    res.json({ success: true, settings: await getSystemSettings({ forceRefresh: true }) });
   } catch (err) {
     res.status(500).json({ error: 'Errore impostazioni admin' });
   }

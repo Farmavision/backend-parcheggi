@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'sensor_fusion_engine.dart';
 
 import 'user_identity.dart';
+import 'parking_compatibility.dart';
 Widget buildMapSpotBadge(Color color, {int? mins, bool showP = false, String? customSymbol, bool emptyBadge = false}) {
   return Container(
     decoration: BoxDecoration(
@@ -77,40 +78,6 @@ class _SyncingSpotBadgeState extends State<_SyncingSpotBadge> with SingleTickerP
   }
 }
 
-class _BlinkingSpotBadge extends StatefulWidget {
-  final Color color;
-  final bool showP;
-  const _BlinkingSpotBadge({super.key, required this.color, this.showP = true});
-  @override
-  State<_BlinkingSpotBadge> createState() => _BlinkingSpotBadgeState();
-}
-
-class _BlinkingSpotBadgeState extends State<_BlinkingSpotBadge> with SingleTickerProviderStateMixin {
-  late final AnimationController _ctrl;
-  late final Animation<double> _opacity;
-
-  @override
-  void initState() {
-    super.initState();
-    _ctrl = AnimationController(vsync: this, duration: const Duration(milliseconds: 650))..repeat(reverse: true);
-    _opacity = Tween<double>(begin: 0.35, end: 1.0).animate(CurvedAnimation(parent: _ctrl, curve: Curves.easeInOut));
-  }
-
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return FadeTransition(
-      opacity: _opacity,
-      child: buildMapSpotBadge(widget.color, showP: widget.showP),
-    );
-  }
-}
-
 class SearchParkingScreen extends StatefulWidget {
   final SensorFusionEngine sensorEngine;
   final String backendBaseUrl;
@@ -135,6 +102,10 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
   int _tStalloForseLiberoSec = 120;
   DateTime _spotsFetchedAt = DateTime.now();
   StreamSubscription<Position>? _searchPosSub;
+  int? _userLengthBand;
+  ParkingCompatibilityConfig _parkingConfig = const ParkingCompatibilityConfig();
+  int _compatFilterMode = 0; // 0 = tutti (default), 1 = verde+giallo, 2 = solo verde
+  bool _blinkAltPhase = false;
 
   @override
   void initState() {
@@ -146,15 +117,66 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
     _refreshLocationAndSpots();
     SharedPreferences.getInstance().then((p) {
       if (!mounted) return;
+      final savedBand = p.getInt('car_length_band') ?? p.getInt('car_p2_length_band');
       setState(() {
         _tStalloLiberoSec = (p.getInt('t_stallo_libero_sec') ?? 60).clamp(10, 600);
         _tStalloForseLiberoSec = (p.getInt('t_stallo_forselibero_sec') ?? 120).clamp(10, 900);
+        if (savedBand != null && savedBand >= 1 && savedBand <= 5) {
+          _userLengthBand = savedBand;
+        }
       });
     });
+    _initCompatibilityContext();
     _pollingTimer = Timer.periodic(const Duration(seconds: 5), (_) => _fetchSpots(silent: true));
     _visualTickTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted && _spots.isNotEmpty) setState(() {});
+      if (mounted && _spots.isNotEmpty) {
+        setState(() => _blinkAltPhase = !_blinkAltPhase);
+      }
     });
+  }
+
+  Future<void> _initCompatibilityContext() async {
+    final cached = await ParkingCompatibilityConfig.loadCached();
+    if (mounted) setState(() => _parkingConfig = cached);
+    try {
+      final cfgRes = await http
+          .get(Uri.parse('${widget.backendBaseUrl}/api/app-config'), headers: {'Accept': 'application/json'})
+          .timeout(const Duration(seconds: 6));
+      if (cfgRes.statusCode == 200) {
+        final decoded = json.decode(cfgRes.body);
+        if (decoded is Map) {
+          final updated = await ParkingCompatibilityConfig.cacheFromMap(Map<String, dynamic>.from(decoded));
+          if (mounted) setState(() => _parkingConfig = updated);
+        }
+      }
+    } catch (_) {}
+    if (_userLengthBand == null) {
+      try {
+        final vRes = await http
+            .get(
+              Uri.parse('${widget.backendBaseUrl}/api/vehicles/my?userId=${Uri.encodeComponent(widget.userId)}'),
+              headers: {'Accept': 'application/json'},
+            )
+            .timeout(const Duration(seconds: 6));
+        if (vRes.statusCode == 200) {
+          final decoded = json.decode(vRes.body);
+          final p1 = decoded is Map ? decoded['primaryVehicle'] : null;
+          final p2 = decoded is Map ? decoded['secondaryVehicle'] : null;
+          final p1Lb = (p1 is Map) ? (p1['lengthBand'] as num?)?.toInt() : null;
+          final p2Lb = (p2 is Map) ? (p2['lengthBand'] as num?)?.toInt() : null;
+          final lb = (p1Lb != null && p1Lb >= 1 && p1Lb <= 5) ? p1Lb : p2Lb;
+          if (lb != null && lb >= 1 && lb <= 5) {
+            final prefs = await SharedPreferences.getInstance();
+            if (p1Lb != null && p1Lb >= 1 && p1Lb <= 5) {
+              await prefs.setInt('car_length_band', p1Lb);
+            } else if (p2Lb != null && p2Lb >= 1 && p2Lb <= 5) {
+              await prefs.setInt('car_p2_length_band', p2Lb);
+            }
+            if (mounted) setState(() => _userLengthBand = lb);
+          }
+        }
+      } catch (_) {}
+    }
   }
 
   void _onEngineUpdate() {
@@ -218,6 +240,11 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
         }
         if (body is Map && body['tStalloForseLiberoSec'] != null) {
           _tStalloForseLiberoSec = (body['tStalloForseLiberoSec'] as num).toInt().clamp(10, 900);
+        }
+        if (body is Map && body['parkingTexts'] is Map) {
+          ParkingCompatibilityConfig.cacheFromMap(Map<String, dynamic>.from(body['parkingTexts'] as Map)).then((cfg) {
+            if (mounted) setState(() => _parkingConfig = cfg);
+          });
         }
         final spots = body['spots'] as List<dynamic>? ?? [];
         setState(() {
@@ -283,45 +310,59 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
       }
     }
     final bool isBetaSpot = targetSpot?['isBetaTester'] == true;
+    final int? vacatedBand = (targetSpot?['vacatedLengthBand'] as num?)?.toInt();
+    final comp = evaluateParkingCompatibility(
+      userLengthBand: _userLengthBand,
+      vacatedLengthBand: vacatedBand,
+    );
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
-        icon: Icon(Icons.local_parking, color: Colors.green.shade700, size: 36),
-        title: const Text('Richiesta di prenotazione'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text('Confermi di voler prenotare questo parcheggio?', textAlign: TextAlign.center),
-            const SizedBox(height: 12),
-            Chip(
-              avatar: const Icon(Icons.account_balance_wallet, color: Colors.amber),
-              label: Text('Costo: $_feeSearch crediti', style: const TextStyle(fontWeight: FontWeight.bold)),
-            ),
-            if (isBetaSpot) ...[
+        icon: Icon(Icons.local_parking, color: comp.color, size: 36),
+        title: const Text('Dettaglio e prenotazione'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('Confermi di voler prenotare questo parcheggio?', textAlign: TextAlign.center),
               const SizedBox(height: 12),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                decoration: BoxDecoration(
-                  color: Colors.amber.shade50,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: Colors.amber.shade400),
-                ),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Icon(Icons.science_outlined, color: Colors.orange.shade800, size: 20),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        'Segnalazione da utente Beta Tester con automatismi evoluti di rilascio, potenzialmente soggetti a errore.',
-                        style: TextStyle(fontSize: 12, height: 1.3, color: Colors.orange.shade900, fontWeight: FontWeight.w600),
-                      ),
-                    ),
-                  ],
-                ),
+              Chip(
+                avatar: const Icon(Icons.account_balance_wallet, color: Colors.amber),
+                label: Text('Costo: $_feeSearch crediti', style: const TextStyle(fontWeight: FontWeight.bold)),
               ),
+              const SizedBox(height: 12),
+              ParkingDisclaimersBox(
+                config: _parkingConfig,
+                compatibility: comp,
+                vacatedLengthBand: vacatedBand,
+                userLengthBand: _userLengthBand,
+              ),
+              if (isBetaSpot) ...[
+                const SizedBox(height: 10),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: Colors.amber.shade50,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: Colors.amber.shade400),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(Icons.science_outlined, color: Colors.orange.shade800, size: 20),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'Segnalazione da utente Beta Tester con automatismi evoluti di rilascio, potenzialmente soggetti a errore.',
+                          style: TextStyle(fontSize: 12, height: 1.3, color: Colors.orange.shade900, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ],
-          ],
+          ),
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Annulla')),
@@ -382,9 +423,9 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final List<Marker> markers = [
-      Marker(point: _center, width: 36, height: 36, child: const Icon(Icons.my_location, color: Colors.blue, size: 26)),
-    ];
+    final List<Marker> phase3Markers = [];
+    final List<Marker> phase1Markers = [];
+    final List<Marker> phase2Markers = [];
     for (final rawSpot in _spots) {
       final spot = rawSpot as Map<String, dynamic>;
       final double sLat = (spot['latitude'] as num).toDouble();
@@ -399,20 +440,53 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
           continue;
         }
       }
+      final int? vacatedBand = (spot['vacatedLengthBand'] as num?)?.toInt();
+      final comp = evaluateParkingCompatibility(
+        userLengthBand: _userLengthBand,
+        vacatedLengthBand: vacatedBand,
+      );
+      if (_compatFilterMode == 2 && comp.tone != CompatibilityTone.green) {
+        continue;
+      }
+      if (_compatFilterMode == 1 && comp.tone == CompatibilityTone.orangeRed) {
+        continue;
+      }
+
       final bool isLeaving = spot['status'] == 'LEAVING_SOON';
       final int? rawEta = (spot['availableInMinutes'] as num?)?.toInt();
       final int? etaMin = (isLeaving && rawEta != null && rawEta > 0) ? rawEta : null;
       Widget spotBadge;
+      int zBucket = 1; // 0 = Fase 3 (sotto), 1 = Fase 1, 2 = Fase 2 (sopra)
       final bool winConfirmed = spot['windowConfirmed'] != false;
       if (isReleasing) {
-        spotBadge = _SyncingSpotBadge(key: ValueKey('sync_${spot['id']}'), color: Colors.green.shade600);
+        spotBadge = _SyncingSpotBadge(key: ValueKey('sync_${spot['id']}'), color: comp.color);
+        zBucket = 1;
       } else if (isLeaving) {
+        zBucket = 1;
         if (etaMin != null) {
-          spotBadge = buildMapSpotBadge(Colors.orange.shade600, mins: etaMin);
+          spotBadge = DynamicParkingPin(
+            key: ValueKey('dyn_pin_${spot['id']}'),
+            phase: ParkingPinPhase.incomingEta,
+            etaMinutes: etaMin,
+            compatibility: comp,
+            size: 44,
+          );
         } else if (!winConfirmed) {
-          spotBadge = buildMapSpotBadge(Colors.orange.shade600, customSymbol: '?');
+          spotBadge = DynamicParkingPin(
+            key: ValueKey('dyn_pin_${spot['id']}'),
+            phase: ParkingPinPhase.incomingEta,
+            customSymbol: '?',
+            compatibility: comp,
+            size: 44,
+          );
         } else {
-          spotBadge = buildMapSpotBadge(Colors.orange.shade600, emptyBadge: true);
+          spotBadge = DynamicParkingPin(
+            key: ValueKey('dyn_pin_${spot['id']}'),
+            phase: ParkingPinPhase.incomingEta,
+            showScheduleIcon: true,
+            compatibility: comp,
+            size: 44,
+          );
         }
       } else {
         int elapsedSec = 0;
@@ -420,7 +494,7 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
         if (spot['elapsedFreeSec'] != null) {
           elapsedSec = (spot['elapsedFreeSec'] as num).toInt() + (localDeltaSec > 0 ? localDeltaSec : 0);
         } else {
-          final rawUpdated = spot['updatedAt']?.toString().trim();
+          final rawUpdated = (spot['releasedAt'] ?? spot['updatedAt'])?.toString().trim();
           if (rawUpdated != null && rawUpdated.isNotEmpty) {
             final norm = (rawUpdated.endsWith('Z') || RegExp(r'[+-]\d{2}:?\d{2}$').hasMatch(rawUpdated))
                 ? rawUpdated
@@ -435,12 +509,25 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
         if (elapsedSec >= _tStalloLiberoSec + _tStalloForseLiberoSec) {
           continue;
         } else if (elapsedSec < _tStalloLiberoSec) {
-          spotBadge = _BlinkingSpotBadge(key: ValueKey('blink_${spot['id']}'), color: Colors.green.shade600, showP: true);
+          zBucket = 2;
+          spotBadge = DynamicParkingPin(
+            key: ValueKey('dyn_pin_${spot['id']}'),
+            phase: ParkingPinPhase.justReleasedBlink,
+            blinkShowCompatEmpty: _blinkAltPhase,
+            compatibility: comp,
+            size: 44,
+          );
         } else {
-          spotBadge = buildMapSpotBadge(Colors.red.shade600, customSymbol: '?');
+          zBucket = 0;
+          spotBadge = DynamicParkingPin(
+            key: ValueKey('dyn_pin_${spot['id']}'),
+            phase: ParkingPinPhase.postReleaseQuestion,
+            compatibility: comp,
+            size: 42,
+          );
         }
       }
-      markers.add(Marker(
+      final marker = Marker(
         point: LatLng(sLat, sLon),
         width: 46,
         height: 46,
@@ -450,7 +537,7 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
               ScaffoldMessenger.of(context).hideCurrentSnackBar();
               ScaffoldMessenger.of(context).showSnackBar(
                 SnackBar(
-                  content: const Text('Stallo in fase di liberazione: attendi la P verde lampeggiante per prenotare.'),
+                  content: const Text('Stallo in fase di liberazione: attendi la P lampeggiante per prenotare.'),
                   backgroundColor: Colors.green.shade700,
                   duration: const Duration(seconds: 3),
                 ),
@@ -461,14 +548,51 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
           },
           child: spotBadge,
         ),
-      ));
+      );
+      if (zBucket == 0) {
+        phase3Markers.add(marker);
+      } else if (zBucket == 2) {
+        phase2Markers.add(marker);
+      } else {
+        phase1Markers.add(marker);
+      }
     }
+    final List<Marker> markers = [
+      ...phase3Markers,
+      Marker(point: _center, width: 36, height: 36, child: const Icon(Icons.my_location, color: Colors.blue, size: 26)),
+      ...phase1Markers,
+      ...phase2Markers,
+    ];
     return Scaffold(
       appBar: AppBar(
         title: const Text('Cerca Parcheggio'),
         backgroundColor: Colors.green.shade800,
         foregroundColor: Colors.white,
-        actions: [IconButton(icon: const Icon(Icons.my_location), onPressed: _refreshLocationAndSpots)],
+        actions: [
+          PopupMenuButton<int>(
+            tooltip: 'Filtro dimensioni auto (opzionale)',
+            icon: Icon(_compatFilterMode == 0 ? Icons.filter_list : Icons.filter_alt),
+            onSelected: (v) => setState(() => _compatFilterMode = v),
+            itemBuilder: (_) => [
+              CheckedPopupMenuItem<int>(
+                value: 0,
+                checked: _compatFilterMode == 0,
+                child: const Text('Tutti gli stalli (default)'),
+              ),
+              CheckedPopupMenuItem<int>(
+                value: 1,
+                checked: _compatFilterMode == 1,
+                child: const Text('Compatibili + al limite'),
+              ),
+              CheckedPopupMenuItem<int>(
+                value: 2,
+                checked: _compatFilterMode == 2,
+                child: const Text('Solo compatibili (Verde)'),
+              ),
+            ],
+          ),
+          IconButton(icon: const Icon(Icons.my_location), onPressed: _refreshLocationAndSpots),
+        ],
       ),
       body: Stack(
         children: [
@@ -494,7 +618,12 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(_statusText, style: const TextStyle(fontWeight: FontWeight.w600)),
-                          const Text('Tocca un segnaposto per dettagli o prenotazione', style: TextStyle(fontSize: 11, color: Colors.grey)),
+                          Text(
+                            _userLengthBand != null
+                                ? 'Auto: ${VehicleLengthBand.fromCode(_userLengthBand)?.shortLabel ?? ''} · Tocca un PIN per dettagli'
+                                : 'Imposta la fascia auto in "Le mie auto" per i colori compatibilità',
+                            style: const TextStyle(fontSize: 11, color: Colors.grey),
+                          ),
                         ],
                       ),
                     ),
