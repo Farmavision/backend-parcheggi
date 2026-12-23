@@ -587,7 +587,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final liveTitle = _sensorEngine.releasePromptTitle;
     final liveBody = _sensorEngine.releasePromptBody;
     final bool p1Available = _sensorEngine.isCarParked;
-    final bool p2Available = _sensorEngine.isP2CarParked && !_sensorEngine.p2HiddenByPrivacy;
+    final bool p2Available = _sensorEngine.userLevel >= 2 && _sensorEngine.isP2CarParked && !_sensorEngine.p2HiddenByPrivacy;
     final bool bothCarsAvailable = p1Available && p2Available;
     final bool targetIsP2 = _sensorEngine.nativeActiveTargetSlot == 2 && p2Available;
     final String p1Name = _sensorEngine.primaryCarLabel;

@@ -35,6 +35,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
       _userLevel = clean;
       _autoShare = (clean == 3);
     });
+    UserIdentity.userLevelInitialized = true;
+    UserIdentity.userLevelNotifier.value = clean;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt('user_level', clean);
     await prefs.setBool('auto_share_enabled', clean == 3);
@@ -545,6 +547,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
     setState(() {
       _isBetaTester = prefs.getBool('is_beta_tester') ?? false;
       _userLevel = (prefs.getInt('user_level') ?? 3).clamp(1, 3);
+      UserIdentity.userLevelInitialized = true;
+      UserIdentity.userLevelNotifier.value = _userLevel;
       _lvl1Name = prefs.getString('user_level_1_name') ?? 'Beginner';
       _lvl2Name = prefs.getString('user_level_2_name') ?? 'Tester';
       _lvl3Name = prefs.getString('user_level_3_name') ?? 'Pioneer';
@@ -623,6 +627,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
             ? remoteUserLevel
             : ((remoteAutoShare == false && _userLevel == 3) ? 2 : _userLevel);
         await prefs.setInt('user_level', effectiveLevel);
+        UserIdentity.userLevelInitialized = true;
+        UserIdentity.userLevelNotifier.value = effectiveLevel;
         if (remoteLvlNames != null) {
           final n1 = (remoteLvlNames['1'] ?? '').toString().trim();
           final n2 = (remoteLvlNames['2'] ?? '').toString().trim();
@@ -853,6 +859,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
     _autoShare = (_userLevel == 3);
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt('user_level', _userLevel);
+    UserIdentity.userLevelInitialized = true;
+    UserIdentity.userLevelNotifier.value = _userLevel;
     await prefs.setBool('auto_share_enabled', _autoShare);
     await prefs.setBool('is_beta_tester', _isBetaTester);
     try {

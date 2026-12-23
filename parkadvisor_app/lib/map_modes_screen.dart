@@ -1034,6 +1034,11 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
   LatLng? _userPos;
   bool _loadingRemote = false;
   bool _hasSecondaryCar = false;
+  bool _carPosFromSlot2 = false;
+  int _userLevel = 3;
+  bool get _allowP2 => _userLevel >= 2;
+  bool get _allowManualRelease => _userLevel >= 2;
+  bool get _allowScheduledRelease => _userLevel == 3;
   bool _p2PrivacyHidden = false;
   int _p2PrivacyMacroRadiusM = 1000;
   String _p2PrivacyCompactTxt = "Parcheggio P2 registrato ma non visibile per privacy dell'altro utente (oltre {raggio} m di distanza).";
@@ -1054,26 +1059,79 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
   bool _initialRemoteCentered = false;
 
   LatLng? get _activeSlotCarPos {
-    if (_selectedSlot == 2 && _hasSecondaryCar) return _carPosP2;
-    return _carPosP1 ?? _carPos;
+    if (_allowP2 && _selectedSlot == 2 && _hasSecondaryCar) return _carPosP2;
+    if (_carPosP1 != null) return _carPosP1;
+    return _carPosFromSlot2 ? null : _carPos;
   }
 
   void _syncActiveCarPos() {
-    _carPos = _activeSlotCarPos;
+    if (_allowP2 && _selectedSlot == 2 && _hasSecondaryCar) {
+      _carPos = _carPosP2;
+      _carPosFromSlot2 = true;
+    } else {
+      _carPos = _carPosP1 ?? (_carPosFromSlot2 ? null : _carPos);
+      _carPosFromSlot2 = false;
+    }
+  }
+
+  void _applyUserLevel(int nextLvl, {bool triggerFetchIfUpgraded = false}) {
+    final clean = nextLvl.clamp(1, 3);
+    final prevLvl = _userLevel;
+    _userLevel = clean;
+    widget.sensorEngine.userLevel = clean;
+    widget.sensorEngine.autoShareEnabled = (clean == 3);
+    if (clean == 1 && widget.sensorEngine.activeCarSlot != 1) {
+      widget.sensorEngine.selectActiveCarSlot(1);
+    }
+    if (!mounted) return;
+    setState(() {
+      if (!_allowP2) {
+        _hasSecondaryCar = false;
+        _carPosP2 = null;
+        _p2LeavingSoon = false;
+        _p2EtaMin = null;
+        _p2PrivacyHidden = false;
+        _selectedSlot = 1;
+      } else {
+        final lat2 = widget.sensorEngine.parkedLatP2;
+        final lon2 = widget.sensorEngine.parkedLonP2;
+        if (_carPosP2 == null && lat2 != null && lon2 != null) {
+          _carPosP2 = LatLng(lat2, lon2);
+        }
+        _p2PrivacyHidden = widget.sensorEngine.p2HiddenByPrivacy;
+      }
+      _syncActiveCarPos();
+    });
+    if (triggerFetchIfUpgraded && prevLvl == 1 && clean >= 2) {
+      _fetchMultiSpots(showSpinner: false);
+    }
+  }
+
+  void _onNotifiedUserLevelChanged() {
+    _applyUserLevel(UserIdentity.userLevelNotifier.value, triggerFetchIfUpgraded: true);
   }
 
   @override
   void initState() {
     super.initState();
+    _userLevel = (UserIdentity.userLevelInitialized
+            ? UserIdentity.userLevelNotifier.value
+            : widget.sensorEngine.userLevel)
+        .clamp(1, 3);
+    widget.sensorEngine.userLevel = _userLevel;
+    widget.sensorEngine.autoShareEnabled = (_userLevel == 3);
     final pLat = widget.sensorEngine.parkedLat;
     final pLon = widget.sensorEngine.parkedLon;
     _carPosP1 = (pLat != null && pLon != null) ? LatLng(pLat, pLon) : null;
     final p2Lat = widget.sensorEngine.parkedLatP2;
     final p2Lon = widget.sensorEngine.parkedLonP2;
-    _carPosP2 = (p2Lat != null && p2Lon != null) ? LatLng(p2Lat, p2Lon) : null;
-    _p2PrivacyHidden = widget.sensorEngine.p2HiddenByPrivacy;
+    _carPosP2 = (_allowP2 && p2Lat != null && p2Lon != null) ? LatLng(p2Lat, p2Lon) : null;
+    _p2PrivacyHidden = _allowP2 && widget.sensorEngine.p2HiddenByPrivacy;
     SharedPreferences.getInstance().then((p) {
       if (!mounted) return;
+      final savedLvl = (p.getInt('user_level') ?? _userLevel).clamp(1, 3);
+      UserIdentity.userLevelInitialized = true;
+      UserIdentity.userLevelNotifier.value = savedLvl;
       setState(() {
         _p2PrivacyMacroRadiusM = p.getInt('r_geofence_rilascioprogrammato_m') ?? 1000;
         final c = p.getString('p2_privacy_banner_compact');
@@ -1083,16 +1141,23 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
         if (t != null && t.trim().isNotEmpty) _p2PrivacyTitleTxt = t.trim();
         if (b != null && b.trim().isNotEmpty) _p2PrivacyBodyTxt = b.trim();
       });
+      _applyUserLevel(savedLvl);
     });
     _p1Label = widget.sensorEngine.primaryCarLabel;
     _p2Label = widget.sensorEngine.secondaryCarLabel;
-    _selectedSlot = (widget.sensorEngine.isSlotLeavingSoon(2) && !widget.sensorEngine.isSlotLeavingSoon(1))
-        ? 2
-        : widget.sensorEngine.activeCarSlot;
+    _selectedSlot = _allowP2
+        ? ((widget.sensorEngine.isSlotLeavingSoon(2) && !widget.sensorEngine.isSlotLeavingSoon(1))
+            ? 2
+            : widget.sensorEngine.activeCarSlot)
+        : 1;
+    if (!_allowP2 && widget.sensorEngine.activeCarSlot != 1) {
+      widget.sensorEngine.selectActiveCarSlot(1);
+    }
     _syncActiveCarPos();
     final uLat = widget.sensorEngine.currentUserLat;
     final uLon = widget.sensorEngine.currentUserLon;
     if (uLat != null && uLon != null) _userPos = LatLng(uLat, uLon);
+    UserIdentity.userLevelNotifier.addListener(_onNotifiedUserLevelChanged);
     widget.sensorEngine.addListener(_onEngineUpdate);
     widget.sensorEngine.requestImmediateRemoteSpotSync();
     _fetchMultiSpots(showSpinner: false);
@@ -1107,10 +1172,26 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
     final pLat = widget.sensorEngine.parkedLat;
     final pLon = widget.sensorEngine.parkedLon;
     _carPosP1 = (pLat != null && pLon != null) ? LatLng(pLat, pLon) : null;
+    if (UserIdentity.userLevelInitialized) {
+      _userLevel = UserIdentity.userLevelNotifier.value.clamp(1, 3);
+      widget.sensorEngine.userLevel = _userLevel;
+      widget.sensorEngine.autoShareEnabled = (_userLevel == 3);
+    } else {
+      _userLevel = widget.sensorEngine.userLevel.clamp(1, 3);
+    }
     final p2Lat = widget.sensorEngine.parkedLatP2;
     final p2Lon = widget.sensorEngine.parkedLonP2;
-    _carPosP2 = (p2Lat != null && p2Lon != null) ? LatLng(p2Lat, p2Lon) : null;
-    _p2PrivacyHidden = widget.sensorEngine.p2HiddenByPrivacy;
+    if (_allowP2) {
+      _carPosP2 = (p2Lat != null && p2Lon != null) ? LatLng(p2Lat, p2Lon) : null;
+      _p2PrivacyHidden = widget.sensorEngine.p2HiddenByPrivacy;
+    } else {
+      _hasSecondaryCar = false;
+      _carPosP2 = null;
+      _p2LeavingSoon = false;
+      _p2EtaMin = null;
+      _p2PrivacyHidden = false;
+      _selectedSlot = 1;
+    }
     _syncActiveCarPos();
     final uLat = widget.sensorEngine.currentUserLat;
     final uLon = widget.sensorEngine.currentUserLon;
@@ -1121,6 +1202,15 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
   Future<void> _fetchMultiSpots({double? lat, double? lon, bool showSpinner = false}) async {
     if (showSpinner && mounted) setState(() => _loadingRemote = true);
     try {
+      final prefsForLvl = await SharedPreferences.getInstance();
+      final int preHttpLvl = (prefsForLvl.getInt('user_level') ?? _userLevel).clamp(1, 3);
+      UserIdentity.userLevelInitialized = true;
+      if (UserIdentity.userLevelNotifier.value != preHttpLvl) {
+        UserIdentity.userLevelNotifier.value = preHttpLvl;
+      }
+      if (mounted && _userLevel != preHttpLvl) {
+        _applyUserLevel(preHttpLvl);
+      }
       final qLat = lat ?? _userPos?.latitude;
       final qLon = lon ?? _userPos?.longitude;
       final locQuery = (qLat != null && qLon != null) ? '&lat=$qLat&lon=$qLon' : '';
@@ -1192,11 +1282,15 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
             _p1LeavingSoon = nextP1Leaving;
             _p1EtaMin = nextP1Eta;
 
-            _hasSecondaryCar = nextHasSec;
-            _carPosP2 = nextP2;
-            _p2LeavingSoon = nextP2Leaving;
-            _p2EtaMin = nextP2Eta;
-            _p2PrivacyHidden = nextPrivacyHidden;
+            final int effectiveLvl = (prefsForLvl.getInt('user_level') ?? UserIdentity.userLevelNotifier.value).clamp(1, 3);
+            _userLevel = effectiveLvl;
+            widget.sensorEngine.userLevel = effectiveLvl;
+            widget.sensorEngine.autoShareEnabled = (effectiveLvl == 3);
+            _hasSecondaryCar = _allowP2 && nextHasSec;
+            _carPosP2 = _allowP2 ? nextP2 : null;
+            _p2LeavingSoon = _allowP2 && nextP2Leaving;
+            _p2EtaMin = _allowP2 ? nextP2Eta : null;
+            _p2PrivacyHidden = _allowP2 && nextPrivacyHidden;
             if (priv != null) {
               final mr = (priv['macroRadiusM'] as num?)?.toInt();
               if (mr != null && mr >= 100) _p2PrivacyMacroRadiusM = mr;
@@ -1454,6 +1548,17 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
   }
 
   void _openParkingMeterSheet(BuildContext context, bool showMins, bool isWindowPin, bool isWindowConfirmed) {
+    if (!_allowManualRelease) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            duration: Duration(seconds: 2),
+            content: Text('Gestione rilascio disattivata nel livello Beginner (solo promemoria privato P1).'),
+          ),
+        );
+      return;
+    }
     final bool hasActiveRelease = showMins || isWindowPin;
     showModalBottomSheet(
       context: context,
@@ -1494,13 +1599,17 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
               const SizedBox(height: 10),
               _buildMeterActionTile(
                 icon: Icons.schedule_rounded, iconColor: Colors.indigo.shade700, bgColor: Colors.indigo.shade50,
-                title: 'Programma rilascio oggi', subtitle: _selectedSlot == 1 ? 'Imposta un orario di partenza valido per oggi' : 'Disponibile solo su auto principale (P1)', enabled: _selectedSlot == 1,
+                title: 'Programma rilascio oggi',
+                subtitle: !_allowScheduledRelease ? 'Funzionalità inclusa nel livello Pioneer' : (_selectedSlot == 1 ? 'Imposta un orario di partenza valido per oggi' : 'Disponibile solo su auto principale (P1)'),
+                enabled: _allowScheduledRelease && _selectedSlot == 1,
                 onTap: () { Navigator.pop(ctx); Navigator.push(context, MaterialPageRoute(builder: (_) => const ScheduledReleaseScreen(initialTabIndex: 0))); },
               ),
               const SizedBox(height: 10),
               _buildMeterActionTile(
                 icon: Icons.event_repeat_rounded, iconColor: Colors.teal.shade700, bgColor: Colors.teal.shade50,
-                title: 'Programmazione rilascio ricorrente', subtitle: _selectedSlot == 1 ? 'Configura giorni e orari abituali della settimana' : 'Disponibile solo su auto principale (P1)', enabled: _selectedSlot == 1,
+                title: 'Programmazione rilascio ricorrente',
+                subtitle: !_allowScheduledRelease ? 'Funzionalità inclusa nel livello Pioneer' : (_selectedSlot == 1 ? 'Configura giorni e orari abituali della settimana' : 'Disponibile solo su auto principale (P1)'),
+                enabled: _allowScheduledRelease && _selectedSlot == 1,
                 onTap: () { Navigator.pop(ctx); Navigator.push(context, MaterialPageRoute(builder: (_) => const ScheduledReleaseScreen(initialTabIndex: 1))); },
               ),
             ],
@@ -1626,6 +1735,7 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
   void dispose() {
     _remotePollTimer?.cancel();
     _findCarPosSub?.cancel();
+    UserIdentity.userLevelNotifier.removeListener(_onNotifiedUserLevelChanged);
     widget.sensorEngine.removeListener(_onEngineUpdate);
     super.dispose();
   }
@@ -1635,8 +1745,8 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
     final bool engLeaving = widget.sensorEngine.isSlotLeavingSoon(slot);
     final bool leaving = engLeaving || (isP1 ? _p1LeavingSoon : _p2LeavingSoon);
     final int? mins = engLeaving ? widget.sensorEngine.estimatedMinutesToRelease : (isP1 ? _p1EtaMin : _p2EtaMin);
-    final bool isWindowPin = isP1 && widget.sensorEngine.isScheduledWindowPinActive;
-    final bool isWindowConfirmed = isP1 && widget.sensorEngine.isScheduledWindowPinConfirmed;
+    final bool isWindowPin = isP1 && (_allowScheduledRelease && widget.sensorEngine.isScheduledWindowPinActive);
+    final bool isWindowConfirmed = isP1 && (_allowScheduledRelease && widget.sensorEngine.isScheduledWindowPinConfirmed);
     final bool isSelected = _selectedSlot == slot;
 
     Widget badge;
@@ -1682,13 +1792,13 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
     final double? distMeters = (_carPos != null && _userPos != null)
         ? Geolocator.distanceBetween(_userPos!.latitude, _userPos!.longitude, _carPos!.latitude, _carPos!.longitude)
         : (_selectedSlot == 1 ? widget.sensorEngine.distanceFromCarMeters : null);
-    final bool showMins = widget.sensorEngine.isSlotLeavingSoon(_selectedSlot) || (_selectedSlot == 1 ? _p1LeavingSoon : _p2LeavingSoon);
-    final bool isWindowPin = _selectedSlot == 1 && widget.sensorEngine.isScheduledWindowPinActive;
-    final bool isWindowConfirmed = _selectedSlot == 1 && widget.sensorEngine.isScheduledWindowPinConfirmed;
+    final bool showMins = _allowManualRelease && (widget.sensorEngine.isSlotLeavingSoon(_selectedSlot) || (_selectedSlot == 1 ? _p1LeavingSoon : _p2LeavingSoon));
+    final bool isWindowPin = _selectedSlot == 1 && (_allowScheduledRelease && widget.sensorEngine.isScheduledWindowPinActive);
+    final bool isWindowConfirmed = _selectedSlot == 1 && (_allowScheduledRelease && widget.sensorEngine.isScheduledWindowPinConfirmed);
     final int? walkMin = distMeters != null ? (distMeters / 75.0).ceil().clamp(1, 99) : null;
 
-    final LatLng? fallbackCenter = _carPos ?? _carPosP1 ?? _carPosP2;
-    final bool p2PrivacyNoticeVisible = _hasSecondaryCar && _carPosP2 == null && _p2PrivacyHidden;
+    final LatLng? fallbackCenter = _carPos ?? _carPosP1 ?? (_allowP2 ? _carPosP2 : null);
+    final bool p2PrivacyNoticeVisible = _allowP2 && _hasSecondaryCar && _carPosP2 == null && _p2PrivacyHidden;
     final bool showPrivacyBanner = p2PrivacyNoticeVisible && _selectedSlot == 2;
 
     return Scaffold(
@@ -1705,7 +1815,7 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           const Text('Nessun parcheggio attivo', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
-                          if (widget.sensorEngine.userLevel == 2) ...[
+                          if (_userLevel == 2) ...[
                             const SizedBox(height: 14),
                             ElevatedButton.icon(
                               onPressed: () async {
@@ -1738,14 +1848,14 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
                                 height: 54,
                                 child: _buildSlotPinWidget(1, _carPosP1!),
                               ),
-                            if (_carPosP2 != null)
+                            if (_allowP2 && _carPosP2 != null)
                               Marker(
                                 point: _carPosP2!,
                                 width: 54,
                                 height: 54,
                                 child: _buildSlotPinWidget(2, _carPosP2!),
                               ),
-                            if (_carPosP1 == null && _carPosP2 == null && _carPos != null)
+                            if (_carPosP1 == null && (!_allowP2 || _carPosP2 == null) && _carPos != null)
                               Marker(
                                 point: _carPos!,
                                 width: 54,
@@ -1915,7 +2025,7 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
                                             borderRadius: BorderRadius.circular(12),
                                             child: InkWell(
                                               borderRadius: BorderRadius.circular(12),
-                                              onTap: () { if (_navMode) setState(() => _navMode = false); _mapController.move(_carPos!, 18.0); },
+                                              onTap: () { if (_navMode) setState(() => _navMode = false); if (_carPos != null) _mapController.move(_carPos!, 18.0); },
                                               child: Container(
                                                 decoration: BoxDecoration(borderRadius: BorderRadius.circular(12), border: Border.all(color: Colors.blueGrey.shade200)),
                                                 child: const Icon(Icons.my_location_rounded, color: Color(0xFF0F172A), size: 24),
@@ -1931,21 +2041,54 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
                                 SizedBox(
                                   width: 102, height: 102,
                                   child: Tooltip(
-                                    message: 'Gestione rilascio parcheggio',
+                                    message: _allowManualRelease
+                                        ? 'Gestione rilascio parcheggio'
+                                        : 'Disattivato nel livello Beginner (solo promemoria privato P1)',
                                     child: Material(
-                                      color: (showMins || isWindowPin) ? Colors.orange.shade50 : Colors.white,
+                                      color: !_allowManualRelease
+                                          ? Colors.grey.shade100
+                                          : ((showMins || isWindowPin) ? Colors.orange.shade50 : Colors.white),
                                       borderRadius: BorderRadius.circular(18),
                                       child: InkWell(
                                         borderRadius: BorderRadius.circular(18),
+                                        splashFactory: !_allowManualRelease ? NoSplash.splashFactory : null,
+                                        highlightColor: !_allowManualRelease ? Colors.transparent : null,
                                         onTap: () => _openParkingMeterSheet(context, showMins, isWindowPin, isWindowConfirmed),
                                         child: Stack(
                                           children: [
                                             Container(
-                                              decoration: BoxDecoration(borderRadius: BorderRadius.circular(18), border: Border.all(color: (showMins || isWindowPin) ? Colors.orange.shade600 : const Color(0xFF1E293B), width: 2)),
+                                              decoration: BoxDecoration(
+                                                borderRadius: BorderRadius.circular(18),
+                                                border: Border.all(
+                                                  color: !_allowManualRelease
+                                                      ? Colors.grey.shade400
+                                                      : ((showMins || isWindowPin) ? Colors.orange.shade600 : const Color(0xFF1E293B)),
+                                                  width: 2,
+                                                ),
+                                              ),
                                               alignment: Alignment.center,
-                                              child: _ParkingMeterIcon(size: 68, color: (showMins || isWindowPin) ? Colors.orange.shade800 : const Color(0xFF0F172A)),
+                                              child: _ParkingMeterIcon(
+                                                size: 68,
+                                                color: !_allowManualRelease
+                                                    ? Colors.grey.shade400
+                                                    : ((showMins || isWindowPin) ? Colors.orange.shade800 : const Color(0xFF0F172A)),
+                                              ),
                                             ),
-                                            if (showMins || isWindowPin)
+                                            if (!_allowManualRelease)
+                                              Positioned(
+                                                top: 6,
+                                                right: 6,
+                                                child: Container(
+                                                  padding: const EdgeInsets.all(3),
+                                                  decoration: BoxDecoration(
+                                                    color: Colors.grey.shade600,
+                                                    shape: BoxShape.circle,
+                                                    border: Border.all(color: Colors.white, width: 1.5),
+                                                  ),
+                                                  child: const Icon(Icons.lock_rounded, size: 12, color: Colors.white),
+                                                ),
+                                              )
+                                            else if (showMins || isWindowPin)
                                               Positioned(
                                                 top: 8, right: 8,
                                                 child: Container(width: 11, height: 11, decoration: BoxDecoration(color: Colors.orange.shade700, shape: BoxShape.circle, border: Border.all(color: Colors.white, width: 1.5))),

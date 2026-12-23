@@ -64,7 +64,7 @@ class SensorFusionEngine extends ChangeNotifier {
   String? targetCarBluetoothName;
   String? secondaryCarBluetoothMac;
 
-  String get _allMonitoredCarBtMacs => [targetCarBluetoothMac, secondaryCarBluetoothMac]
+  String get _allMonitoredCarBtMacs => [targetCarBluetoothMac, userLevel >= 2 ? secondaryCarBluetoothMac : null]
       .whereType<String>()
       .map((s) => s.trim())
       .where((s) => s.isNotEmpty)

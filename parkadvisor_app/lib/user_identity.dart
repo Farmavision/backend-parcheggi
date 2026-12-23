@@ -6,6 +6,8 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 class UserIdentity {
+  static bool userLevelInitialized = false;
+  static final userLevelNotifier = ValueNotifier(3);
   static const MethodChannel _bgChannel = MethodChannel('parknow/bg_service');
   static final ValueNotifier<String> notifier = ValueNotifier<String>('');
   static String _cached = '';
