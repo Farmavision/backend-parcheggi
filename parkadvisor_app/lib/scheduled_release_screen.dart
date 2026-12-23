@@ -48,6 +48,27 @@ class _ScheduledReleaseEntryCardState extends State<ScheduledReleaseEntryCard> w
     });
   }
 
+  Widget _slotBadge(int slot) {
+    final isP2 = slot == 2;
+    return Container(
+      margin: const EdgeInsets.only(right: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: isP2 ? Colors.teal.shade50 : Colors.blueGrey.shade50,
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: isP2 ? Colors.teal.shade400 : Colors.blueGrey.shade300),
+      ),
+      child: Text(
+        isP2 ? 'P2' : 'P1',
+        style: TextStyle(
+          fontSize: 11,
+          fontWeight: FontWeight.w700,
+          color: isP2 ? Colors.teal.shade800 : Colors.blueGrey.shade800,
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final maxB = _cfg.rewardSchedToday > _cfg.rewardSchedRecurring ? _cfg.rewardSchedToday : _cfg.rewardSchedRecurring;
@@ -343,7 +364,7 @@ class _ScheduledReleaseScreenState extends State<ScheduledReleaseScreen> with Si
           _rewardBanner(_cfg.rewardSchedToday, Colors.deepOrange.shade800),
           if (tRules.isEmpty) Padding(padding: const EdgeInsets.only(top: 40), child: Center(child: Text('Nessuna finestra per oggi (${_cfg.finRilascioMin}m · raggio ${_cfg.rGeofenceRilascioProgrammatoM}m)', textAlign: TextAlign.center))),
           ...tRules.map((r) => Card(child: ListTile(
-            title: Text('${r.startTime} – ${ScheduledReleaseStore.formatWindowEnd(r.startTime, _cfg.finRilascioMin)}${r.label.isNotEmpty ? ' · ${r.label}' : ''}', style: const TextStyle(fontWeight: FontWeight.bold)),
+            title: Row(children: [_slotBadge(r.vehicleSlot), Flexible(child: Text('${r.startTime} – ${ScheduledReleaseStore.formatWindowEnd(r.startTime, _cfg.finRilascioMin)}${r.label.isNotEmpty ? ' · ${r.label}' : ''}', style: const TextStyle(fontWeight: FontWeight.bold), overflow: TextOverflow.ellipsis))]),
             subtitle: _occBadge(r.id),
             trailing: Row(mainAxisSize: MainAxisSize.min, children: [
               Switch(value: r.enabled, onChanged: (v) => _persist(ScheduledReleaseStore(updatedAtEpochMs: DateTime.now().millisecondsSinceEpoch, todayRules: _store.todayRules.map((x) => x.id == r.id ? x.copyWith(enabled: v) : x).toList(), recurringRules: rRules, dailyOccurrences: _store.dailyOccurrences))),
@@ -356,7 +377,7 @@ class _ScheduledReleaseScreenState extends State<ScheduledReleaseScreen> with Si
           _rewardBanner(_cfg.rewardSchedRecurring, Colors.indigo.shade700),
           if (rRules.isEmpty) const Padding(padding: EdgeInsets.only(top: 40), child: Center(child: Text('Nessuna regola ricorrente registrata', textAlign: TextAlign.center))),
           ...rRules.map((r) => Card(child: ListTile(
-            title: Text('${r.startTime} – ${ScheduledReleaseStore.formatWindowEnd(r.startTime, _cfg.finRilascioMin)}${r.label.isNotEmpty ? ' · ${r.label}' : ''}', style: const TextStyle(fontWeight: FontWeight.bold)),
+            title: Row(children: [_slotBadge(r.vehicleSlot), Flexible(child: Text('${r.startTime} – ${ScheduledReleaseStore.formatWindowEnd(r.startTime, _cfg.finRilascioMin)}${r.label.isNotEmpty ? ' · ${r.label}' : ''}', style: const TextStyle(fontWeight: FontWeight.bold), overflow: TextOverflow.ellipsis))]),
             subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(r.daysOfWeek.map((d) => dNames[d] ?? '').join(', '), style: const TextStyle(fontSize: 12)), _occBadge(r.id)]),
             trailing: Row(mainAxisSize: MainAxisSize.min, children: [
               Switch(value: r.enabled, onChanged: (v) => _persist(ScheduledReleaseStore(updatedAtEpochMs: DateTime.now().millisecondsSinceEpoch, todayRules: _store.todayRules, recurringRules: rRules.map((x) => x.id == r.id ? x.copyWith(enabled: v) : x).toList(), dailyOccurrences: _store.dailyOccurrences))),
