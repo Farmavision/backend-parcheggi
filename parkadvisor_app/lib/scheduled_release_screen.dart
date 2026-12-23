@@ -48,27 +48,6 @@ class _ScheduledReleaseEntryCardState extends State<ScheduledReleaseEntryCard> w
     });
   }
 
-  Widget _slotBadge(int slot) {
-    final isP2 = slot == 2;
-    return Container(
-      margin: const EdgeInsets.only(right: 6),
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-      decoration: BoxDecoration(
-        color: isP2 ? Colors.teal.shade50 : Colors.blueGrey.shade50,
-        borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: isP2 ? Colors.teal.shade400 : Colors.blueGrey.shade300),
-      ),
-      child: Text(
-        isP2 ? 'P2' : 'P1',
-        style: TextStyle(
-          fontSize: 11,
-          fontWeight: FontWeight.w700,
-          color: isP2 ? Colors.teal.shade800 : Colors.blueGrey.shade800,
-        ),
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final maxB = _cfg.rewardSchedToday > _cfg.rewardSchedRecurring ? _cfg.rewardSchedToday : _cfg.rewardSchedRecurring;
@@ -345,6 +324,27 @@ class _ScheduledReleaseScreenState extends State<ScheduledReleaseScreen> with Si
         ])),
       );
     }));
+  }
+
+  Widget _slotBadge(int slot) {
+    final isP2 = slot == 2;
+    return Container(
+      margin: const EdgeInsets.only(right: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: isP2 ? Colors.teal.shade50 : Colors.blueGrey.shade50,
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: isP2 ? Colors.teal.shade400 : Colors.blueGrey.shade300),
+      ),
+      child: Text(
+        isP2 ? 'P2' : 'P1',
+        style: TextStyle(
+          fontSize: 11,
+          fontWeight: FontWeight.w700,
+          color: isP2 ? Colors.teal.shade800 : Colors.blueGrey.shade800,
+        ),
+      ),
+    );
   }
 
   @override
