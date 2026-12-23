@@ -3477,17 +3477,65 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         return 0
     }
 
-    private fun isSlotEligibleInMacroGeofence(slot: Int): Boolean {
+    private fun isSlotEligibleInMacroGeofence(slot: Int, isHomeExit: Boolean = false): Boolean {
         val coords = getParkedLatLonForSlot(slot) ?: return false
         if (slot == 2 && prefs.getBoolean("p2_hidden_by_privacy", false)) return false
-        val uLoc = lastKnownUserLocation ?: return true
+        if (isCarBtConnected && (connectedCarBtSlot == 1 || connectedCarBtSlot == 2)) {
+            return slot == connectedCarBtSlot
+        }
+        val otherSlot = if (slot == 1) 2 else 1
+        val otherCoords = if (otherSlot == 2 && prefs.getBoolean("p2_hidden_by_privacy", false)) {
+            null
+        } else {
+            getParkedLatLonForSlot(otherSlot)
+        }
+        val baseMacroR = getEffectiveMacroRadiusM().coerceAtLeast(150f)
+        val uLoc = lastKnownUserLocation
+        if (otherCoords == null) {
+            if (uLoc == null) return true
+            val ageNs = SystemClock.elapsedRealtimeNanos() - uLoc.elapsedRealtimeNanos
+            val ageSec = if (ageNs >= 0L) ageNs / 1_000_000_000f else 9999f
+            if (ageSec > 300f || uLoc.accuracy > 250f) return true
+            val dist = distanceMetersBetween(uLoc.latitude, uLoc.longitude, coords.first, coords.second)
+            val effDist = kotlin.math.max(0f, dist - uLoc.accuracy.coerceAtMost(100f))
+            return effDist <= baseMacroR + 50f
+        }
+        val carsDist = distanceMetersBetween(coords.first, coords.second, otherCoords.first, otherCoords.second)
+        if (uLoc == null) {
+            if (carsDist <= 120f || (isHomeExit && carsDist <= 220f)) return true
+            val preferred = if (activeTargetVehicleSlot == 2) 2 else 1
+            return slot == preferred
+        }
         val ageNs = SystemClock.elapsedRealtimeNanos() - uLoc.elapsedRealtimeNanos
         val ageSec = if (ageNs >= 0L) ageNs / 1_000_000_000f else 9999f
-        if (ageSec > 300f || uLoc.accuracy > 250f) return true
-        val macroR = getEffectiveMacroRadiusM() + 100f
-        val dist = distanceMetersBetween(uLoc.latitude, uLoc.longitude, coords.first, coords.second)
-        val effDist = kotlin.math.max(0f, dist - uLoc.accuracy.coerceAtMost(150f))
-        return effDist <= macroR
+        val distSlot = distanceMetersBetween(uLoc.latitude, uLoc.longitude, coords.first, coords.second)
+        val distOther = distanceMetersBetween(uLoc.latitude, uLoc.longitude, otherCoords.first, otherCoords.second)
+        val isFreshGps = ageSec <= 180f && uLoc.accuracy <= 150f
+        if (!isFreshGps) {
+            val sameSpotLimit = if (isHomeExit) 220f else 120f
+            if (carsDist <= sameSpotLimit && (ageSec > 21600f || kotlin.math.min(distSlot, distOther) <= baseMacroR + 200f)) {
+                return true
+            }
+            val minDiff = kotlin.math.max(120f, uLoc.accuracy.coerceAtMost(400f))
+            if (ageSec <= 43200f && uLoc.accuracy <= 1500f && kotlin.math.abs(distSlot - distOther) > minDiff) {
+                return distSlot < distOther
+            }
+            val preferred = if (activeTargetVehicleSlot == 2) 2 else 1
+            return slot == preferred
+        }
+        val accPad = uLoc.accuracy.coerceAtMost(80f)
+        val effSlot = kotlin.math.max(0f, distSlot - accPad)
+        val effOther = kotlin.math.max(0f, distOther - accPad)
+        if (effSlot > baseMacroR) {
+            return effOther > baseMacroR && distSlot < distOther
+        }
+        val minDist = kotlin.math.min(distSlot, distOther)
+        return if (!isHomeExit || minDist <= 80f) {
+            val maxCoDist = if (isHomeExit) 220f else 150f
+            distSlot <= minDist + 110f && carsDist <= maxCoDist
+        } else {
+            distSlot - minDist <= 240f && distSlot <= minDist * 2.2f
+        }
     }
 
     private fun getEffectiveActiveSlot(): Int {
@@ -8652,11 +8700,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             Intent(ACTION_CONFIRM_RELEASE_P2).setPackage(packageName),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val p1Eligible = isSlotEligibleInMacroGeofence(1)
-        val p2Eligible = isSlotEligibleInMacroGeofence(2)
+        val p1Eligible = isSlotEligibleInMacroGeofence(1, isHomeExit)
+        val p2Eligible = isSlotEligibleInMacroGeofence(2, isHomeExit)
         val bothCarsEligible = p1Eligible && p2Eligible
         val nearP2Geofence = !isHomeExit && activeTargetVehicleSlot == 2 && getParkedLatLonForSlot(2) != null && !prefs.getBoolean("p2_hidden_by_privacy", false)
-        val onlyP2Target = !bothCarsEligible && (p2Eligible || nearP2Geofence || (getParkedLatLonForSlot(1) == null && getParkedLatLonForSlot(2) != null))
+        val onlyP2Target = !bothCarsEligible && (p2Eligible || (!p1Eligible && nearP2Geofence) || (getParkedLatLonForSlot(1) == null && getParkedLatLonForSlot(2) != null))
+        android.util.Log.d("FixedWifiMonitor", "slotEligibility p1=$p1Eligible p2=$p2Eligible both=$bothCarsEligible homeExit=$isHomeExit bt=$isCarBtConnected/$connectedCarBtSlot active=$activeTargetVehicleSlot")
         val p1Label = (prefs.getString("car_p1_label", "Auto P1") ?: "Auto P1").ifBlank { "Auto P1" }
         val p2Label = (prefs.getString("car_p2_label", "Auto P2") ?: "Auto P2").ifBlank { "Auto P2" }
 

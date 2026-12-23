@@ -1690,26 +1690,152 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
     }
   }
 
+  Future<void> _rectifyReleaseToOtherSlot(int targetSlot) async {
+    final int currentSlot = _selectedSlot == 2 ? 2 : 1;
+    if (targetSlot == currentSlot) return;
+    final String fromLbl = currentSlot == 2 ? 'P2' : 'P1';
+    final String toLbl = targetSlot == 2 ? 'P2' : 'P1';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dCtx) => AlertDialog(
+        title: Text('Rettificare rilascio su $toLbl?'),
+        content: Text(
+          'Il rilascio attivo su $fromLbl verrà annullato e trasferito subito su $toLbl.\n\n'
+          'Nota: se $fromLbl era già prenotato, potrebbe applicarsi la penalità anti-frode.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dCtx, false),
+            child: const Text('Annulla'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.deepOrange.shade600),
+            onPressed: () => Navigator.pop(dCtx, true),
+            child: Text('Sposta su $toLbl'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      final res = await http.post(
+        Uri.parse('${widget.backendBaseUrl}/api/parking/cancel-release'),
+        headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
+        body: json.encode({
+          'userId': widget.userId,
+          'vehicleSlot': currentSlot,
+          'cancelReason': 'USER_SLOT_RECTIFY',
+        }),
+      ).timeout(const Duration(seconds: 10));
+      if (!mounted) return;
+      if (res.statusCode == 200) {
+        final body = json.decode(res.body);
+        final bool wasReserved = body is Map && body['wasReserved'] == true;
+        final int penalty = (body is Map && body['penaltyApplied'] is num)
+            ? (body['penaltyApplied'] as num).toInt()
+            : 0;
+        await widget.sensorEngine.cancelManualReleaseLocal();
+        if (!mounted) return;
+        setState(() {
+          if (currentSlot == 2) {
+            _p2LeavingSoon = false;
+            _p2EtaMin = null;
+          } else {
+            _p1LeavingSoon = false;
+            _p1EtaMin = null;
+          }
+          _selectedSlot = targetSlot;
+          widget.sensorEngine.selectActiveCarSlot(targetSlot);
+          _syncActiveCarPos();
+        });
+        await widget.sensorEngine.confirmManualReleaseIntent(targetSlot);
+        if (_carPos != null) {
+          _mapController.move(_carPos!, 17.5);
+        }
+        await _fetchMultiSpots(showSpinner: false);
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).hideCurrentSnackBar();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: wasReserved ? Colors.orange.shade800 : Colors.teal.shade700,
+            content: Text(
+              wasReserved && penalty > 0
+                  ? 'Rilascio rettificato su $toLbl (penalità -$penalty crediti su $fromLbl già prenotato).'
+                  : 'Rilascio rettificato: annullato su $fromLbl e attivato su $toLbl.',
+            ),
+          ),
+        );
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Impossibile rettificare il rilascio (HTTP ${res.statusCode}).')),
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Errore di rete durante la rettifica del rilascio.')),
+        );
+      }
+    }
+  }
+
   void _openParkingPinSheet(BuildContext context) {
     if (_carPos == null) return;
     final latStr = _carPos!.latitude.toStringAsFixed(5);
     final lonStr = _carPos!.longitude.toStringAsFixed(5);
+    final bool isActiveLeavingSoon = widget.sensorEngine.isSlotLeavingSoon(_selectedSlot) || (_selectedSlot == 2 ? (_p2LeavingSoon || _p2EtaMin != null) : (_p1LeavingSoon || _p1EtaMin != null));
+    final int otherSlot = _selectedSlot == 2 ? 1 : 2;
+    final bool otherSlotAvailable = otherSlot == 2
+        ? (_allowP2 && _carPosP2 != null && !_p2PrivacyHidden)
+        : (_carPosP1 != null);
+    final String currentLbl = _selectedSlot == 2 ? 'P2' : 'P1';
+    final String otherLbl = otherSlot == 2 ? 'P2' : 'P1';
     showModalBottomSheet(
       context: context,
+      isScrollControlled: true,
       backgroundColor: Colors.white,
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
       builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Center(child: Container(width: 40, height: 4, margin: const EdgeInsets.only(bottom: 16), decoration: BoxDecoration(color: Colors.grey.shade300, borderRadius: BorderRadius.circular(2)))),
-              const Text('Posizione parcheggio', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Color(0xFF0F172A))),
-              const SizedBox(height: 4),
-              Text('Coordinate: $latStr, $lonStr', style: TextStyle(fontSize: 13, color: Colors.grey.shade600)),
-              const SizedBox(height: 16),
+        child: SingleChildScrollView(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Center(child: Container(width: 40, height: 4, margin: const EdgeInsets.only(bottom: 16), decoration: BoxDecoration(color: Colors.grey.shade300, borderRadius: BorderRadius.circular(2)))),
+                Text(
+                  isActiveLeavingSoon ? 'Rilascio attivo ($currentLbl)' : 'Posizione parcheggio ($currentLbl)',
+                  style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
+                ),
+                const SizedBox(height: 4),
+                Text('Coordinate: $latStr, $lonStr', style: TextStyle(fontSize: 13, color: Colors.grey.shade600)),
+                const SizedBox(height: 16),
+                if (_allowManualRelease && isActiveLeavingSoon) ...[
+                  _buildMeterActionTile(
+                    icon: Icons.cancel_outlined,
+                    iconColor: Colors.red.shade700,
+                    bgColor: Colors.red.shade50,
+                    title: 'Annulla rilascio ($currentLbl)',
+                    subtitle: 'Riporta lo stallo $currentLbl a occupato',
+                    onTap: () { Navigator.pop(ctx); _confirmAndCancelRelease(); },
+                  ),
+                  if (otherSlotAvailable) ...[
+                    const SizedBox(height: 10),
+                    _buildMeterActionTile(
+                      icon: Icons.swap_horiz_rounded,
+                      iconColor: Colors.deepOrange.shade700,
+                      bgColor: Colors.orange.shade50,
+                      title: 'Rettifica rilascio su $otherLbl',
+                      subtitle: 'Annulla su $currentLbl e attiva subito il rilascio su $otherLbl',
+                      onTap: () { Navigator.pop(ctx); _rectifyReleaseToOtherSlot(otherSlot); },
+                    ),
+                  ],
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 12),
+                    child: Divider(height: 1),
+                  ),
+                ],
               _buildMeterActionTile(
                 icon: Icons.share_rounded, iconColor: Colors.indigo.shade700, bgColor: Colors.indigo.shade50,
                 title: 'Condividi posizione parcheggio',
@@ -1740,6 +1866,7 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
             ],
           ),
         ),
+      ),
       ),
     );
   }
@@ -1970,6 +2097,9 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
             _syncActiveCarPos();
           });
           _mapController.move(pos, 17.5);
+          if (leaving) {
+            _openParkingPinSheet(context);
+          }
         } else {
           _openParkingPinSheet(context);
         }

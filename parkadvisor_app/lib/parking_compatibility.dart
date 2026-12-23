@@ -541,7 +541,7 @@ class DynamicParkingPin extends StatelessWidget {
         if (customSymbol != null && customSymbol!.isNotEmpty) {
           text = customSymbol!;
         } else if (etaMinutes != null && etaMinutes! > 0) {
-          text = '${etaMinutes}m';
+          text = '${etaMinutes}′';
         } else {
           text = 'P';
         }
