@@ -75,10 +75,127 @@ const DEFAULT_SCHED_TEXTS = {
   user_level_3_name: "Pioneer",
   p2_privacy_banner_compact: "Parcheggio P2 registrato ma non visibile per privacy dell'altro utente (oltre {raggio} m di distanza).",
   p2_privacy_banner_title: "Parcheggio P2 registrato ma non visibile per privacy dell'altro utente",
-  p2_privacy_banner_body: "La posizione apparirà automaticamente sulla mappa quando sarai entro {raggio} m dall'auto."
+  p2_privacy_banner_body: "La posizione apparirà automaticamente sulla mappa quando sarai entro {raggio} m dall'auto.",
+  sos_button_label: "SOS Parcheggio",
+  sos_notif_title: "SOS Parcheggio nella tua zona",
+  sos_notif_body: "Un automobilista cerca posto entro {raggio} m dalla tua auto. Parti a breve? Rispondi e guadagna +{crediti} crediti!"
 };
 const activeScheduledReleases = new Map();
 const rewardedScheduledOccurrences = new Set();
+const activeSosRequests = new Map();
+const activeSosSpotEstimates = new Map();
+const sosRequesterCooldowns = new Map();
+const sosDeclinedMutes = new Map();
+let _sosPruneInFlight = null;
+
+function getActiveSosEstimate(spotId, nowMs = Date.now()) {
+  const est = activeSosSpotEstimates.get(String(spotId));
+  if (!est) return null;
+  if (est.rewardExpiresAtMs <= nowMs) return null;
+  if (!est.verifiedMovement && est.noShowDeadlineMs <= nowMs) return null;
+  return est;
+}
+
+function getActiveUserSosRequest(userId, nowMs = Date.now()) {
+  const uid = String(userId || '').trim();
+  if (!uid) return null;
+  let latest = null;
+  for (const reqObj of activeSosRequests.values()) {
+    if (reqObj.requesterUserId === uid && reqObj.expiresAtMs > nowMs) {
+      if (!latest || reqObj.createdAtMs > latest.createdAtMs) latest = reqObj;
+    }
+  }
+  return latest;
+}
+
+async function pruneExpiredSosState() {
+  if (_sosPruneInFlight) return _sosPruneInFlight;
+  _sosPruneInFlight = (async () => {
+    try {
+      const nowMs = Date.now();
+      for (const [reqId, reqObj] of activeSosRequests.entries()) {
+        if (reqObj.expiresAtMs <= nowMs) activeSosRequests.delete(reqId);
+      }
+      for (const [muteKey, untilMs] of sosDeclinedMutes.entries()) {
+        if (untilMs <= nowMs) sosDeclinedMutes.delete(muteKey);
+      }
+      for (const [uid, lastMs] of sosRequesterCooldowns.entries()) {
+        if (nowMs - lastMs > 2 * 3600 * 1000) sosRequesterCooldowns.delete(uid);
+      }
+
+      const toVerifyNoShow = [];
+      for (const [spotKey, est] of activeSosSpotEstimates.entries()) {
+        if (est.rewardExpiresAtMs <= nowMs) {
+          activeSosSpotEstimates.delete(spotKey);
+          continue;
+        }
+        if (pendingCountdownReleases.has(spotKey)) {
+          est.verifiedMovement = true;
+          continue;
+        }
+        if (!est.verifiedMovement && est.noShowDeadlineMs <= nowMs && !est.processingExpiry) {
+          est.processingExpiry = true;
+          toVerifyNoShow.push([spotKey, est]);
+        }
+      }
+
+      if (toVerifyNoShow.length > 0 && useSupabase) {
+        const settings = await getSystemSettings();
+        const penalty = Math.max(0, Math.trunc(Number(settings.penalty_false_release ?? 15)));
+        const ids = toVerifyNoShow.map(([, e]) => e.spotId);
+        const { data: sRows } = await supabase
+          .from('parking_spots')
+          .select('id, status, available_in_minutes, verification_deadline')
+          .in('id', ids);
+        const rowById = new Map((sRows || []).map(r => [String(r.id), r]));
+
+        for (const [spotKey, est] of toVerifyNoShow) {
+          const row = rowById.get(spotKey);
+          if (!row || row.status === 'FREE' || row.status === 'RESERVED') {
+            activeSosSpotEstimates.delete(spotKey);
+            continue;
+          }
+          const movedOrPhase2 = pendingCountdownReleases.has(spotKey)
+            || row.available_in_minutes != null
+            || row.verification_deadline != null;
+          if (movedOrPhase2) {
+            est.verifiedMovement = true;
+            est.processingExpiry = false;
+            continue;
+          }
+          activeSosSpotEstimates.delete(spotKey);
+          if (row.status === 'LEAVING_SOON' && row.available_in_minutes == null) {
+            await supabase
+              .from('parking_spots')
+              .update({ status: 'OCCUPIED', confirmed_at: null, updated_at: new Date(nowMs).toISOString() })
+              .eq('id', est.spotId)
+              .eq('status', 'LEAVING_SOON')
+              .is('available_in_minutes', null);
+          }
+          if (penalty > 0 && !est.penalized) {
+            est.penalized = true;
+            const newBal = await ensureAndAdjustUserCredits(est.responderUserId, -penalty, 'PENALTY_SOS_FALSE_PROMISE', est.spotId);
+            await logCreditLedger(est.responderUserId, -penalty, newBal, 'PENALTY_SOS_FALSE_PROMISE', {
+              spotId: est.spotId,
+              note: `Penalità mancato rilascio dopo conferma SOS (${est.estimateMinutes} min)`,
+            });
+            await logAuditEvent(est.responderUserId, 'SOS_NO_SHOW_PENALTY', {
+              triggerSource: 'SYSTEM_EXPIRY',
+              spotId: est.spotId,
+              meta: { requestId: est.requestId, estimateMinutes: est.estimateMinutes, penalty, newBalance: newBal },
+            });
+          }
+        }
+      } else if (toVerifyNoShow.length > 0) {
+        for (const [spotKey] of toVerifyNoShow) activeSosSpotEstimates.delete(spotKey);
+      }
+    } catch (_) {
+    } finally {
+      _sosPruneInFlight = null;
+    }
+  })();
+  return _sosPruneInFlight;
+}
 
 let memoryNotificationTemplates = JSON.parse(JSON.stringify(DEFAULT_NOTIFICATION_TEMPLATES));
 
@@ -96,7 +213,7 @@ function sanitizeNotificationTemplates(raw) {
   }
   const rawSched = (raw && typeof raw._sched_texts === 'object' && raw._sched_texts) ? raw._sched_texts : {};
   const cleanSched = { ...DEFAULT_SCHED_TEXTS };
-  const maxLens = { sched_pre_notify_timeout_mode: 24, label_sched_main: 36, label_sched_find_car: 42, label_sched_today: 48, label_sched_recurring: 48, sched_pre_notify_title: 40, sched_pre_notify_body: 180, sched_pre_notify_btn_confirm: 16, sched_pre_notify_btn_postpone: 32, sched_pre_notify_btn_cancel: 16, sched_pin_unconfirmed_msg: 140, sched_pin_soon_msg: 140, user_level_1_name: 28, user_level_2_name: 28, user_level_3_name: 28, p2_privacy_banner_compact: 220, p2_privacy_banner_title: 140, p2_privacy_banner_body: 240};
+  const maxLens = { sched_pre_notify_timeout_mode: 24, label_sched_main: 36, label_sched_find_car: 42, label_sched_today: 48, label_sched_recurring: 48, sched_pre_notify_title: 40, sched_pre_notify_body: 180, sched_pre_notify_btn_confirm: 16, sched_pre_notify_btn_postpone: 32, sched_pre_notify_btn_cancel: 16, sched_pin_unconfirmed_msg: 140, sched_pin_soon_msg: 140, user_level_1_name: 28, user_level_2_name: 28, user_level_3_name: 28, p2_privacy_banner_compact: 220, p2_privacy_banner_title: 140, p2_privacy_banner_body: 240, sos_button_label: 28, sos_notif_title: 60, sos_notif_body: 200};
   for (const [k, maxL] of Object.entries(maxLens)) {
     if (typeof rawSched[k] === 'string' && rawSched[k].trim()) cleanSched[k] = rawSched[k].trim().slice(0, maxL);
   }
@@ -262,7 +379,7 @@ async function getSystemSettings(opts = {}) {
   }
   // [K_RETRO_PARKING_V1]
   const defaults = { reward_release: 10, fee_search: 5, penalty_false_release: 15, wifi_exit_timeout_sec: 35, gps_idle_timeout_min: 12, release_delta_minutes: 5, auto_release_delay_s: 60, t_grazia_min: 5, t_countdown_sec: 30, dt_countdown_min: 5, d_sgancio_m: 80, t_stallo_libero_sec: 60, t_stallo_forselibero_sec: 120, k_retro_proiezione_parcheggio: 1.0, v_min_ripartenza_kmh: 10.0, n_misure_ripartenza: 3, d_min_ripartenza_m: 25, r_prossimita_stallo_m: 30, t_imbarco_auto_sec: 180 }; // [GPS_SOLO_DEPARTURE_V9]
-  Object.assign(defaults, { fin_rilascio_min: 30, r_geofence_rilascioprogrammato_m: 1000, sched_pre_notify_min: 15, sched_postpone_step_min: 15, sched_max_eta_cancel_min: 20, sched_eta_alert_delta_min: 4, reward_sched_today: 5, reward_sched_recurring: 5, monthly_credits_primary_car: 0, monthly_credits_secondary_car: 10, p_errata_auto: 10 });
+  Object.assign(defaults, { fin_rilascio_min: 30, r_geofence_rilascioprogrammato_m: 1000, sched_pre_notify_min: 15, sched_postpone_step_min: 15, sched_max_eta_cancel_min: 20, sched_eta_alert_delta_min: 4, reward_sched_today: 5, reward_sched_recurring: 5, monthly_credits_primary_car: 0, monthly_credits_secondary_car: 10, p_errata_auto: 10, sos_enabled: 1, sos_request_cost_credits: 2, sos_response_reward_credits: 3, sos_ttl_minutes: 5, sos_cooldown_minutes: 10 });
   Object.assign(defaults, {
     initial_credits: 50,
     search_radius_meters: 500,
@@ -563,6 +680,7 @@ async function processExpiredReleaseVerifications() {
     }
   }
   await vehiclesManager.processMonthlyVehicleBilling(null);
+  await pruneExpiredSosState();
   } finally {
     _expiryVerificationsInFlight = null;
   }
@@ -570,6 +688,8 @@ async function processExpiredReleaseVerifications() {
   return _expiryVerificationsInFlight;
 }
 setInterval(() => processExpiredReleaseVerifications().catch(() => {}), 30000);
+
+app.locals.getActiveSosEstimate = getActiveSosEstimate;
 
 app.get('/', async (req, res) => {
   await processExpiredReleaseVerifications();
@@ -584,6 +704,75 @@ app.get('/api/parking/my-spot', async (req, res) => {
     if (!userId) return res.status(400).json({ error: 'userId richiesto' });
     if (!useSupabase) return res.json({ spot: null, spotP1: null, spotP2: null });
     const multi = await vehiclesManager.getUserVehicleSpotsWithPrivacy(String(userId).trim(), lat, lon);
+    let pendingSos = null;
+    if (activeSosRequests.size > 0) {
+      try {
+        const uid = String(userId).trim();
+        const nowMs = Date.now();
+        const candidateSpots = [];
+        if (multi.spotP1 && multi.spotP1.status === 'OCCUPIED' && !pendingCountdownReleases.has(String(multi.spotP1.id))) {
+          candidateSpots.push({ slot: 1, spot: multi.spotP1, lengthBand: multi.primaryVehicle?.length_band ?? multi.spotP1.vacated_length_band ?? null });
+        }
+        if (multi.spotP2 && multi.spotP2.status === 'OCCUPIED' && !(multi.p2Privacy && multi.p2Privacy.hidden) && !pendingCountdownReleases.has(String(multi.spotP2.id))) {
+          candidateSpots.push({ slot: 2, spot: multi.spotP2, lengthBand: multi.secondaryVehicle?.length_band ?? multi.spotP2.vacated_length_band ?? null });
+        }
+        if (candidateSpots.length > 0) {
+          const reqList = Array.from(activeSosRequests.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
+          let matchedReq = null;
+          let matchedCand = null;
+          let matchedDistM = 0;
+          for (const reqObj of reqList) {
+            if (reqObj.expiresAtMs <= nowMs) continue;
+            if (reqObj.requesterUserId === uid) continue;
+            if (reqObj.responses.has(uid)) continue;
+            if (reqObj.positiveCount >= 3) continue;
+            if (!reqObj.notifiedUsers.has(uid) && reqObj.notifiedUsers.size >= 12) continue;
+            for (const cand of candidateSpots) {
+              const sId = String(cand.spot.id);
+              if (getActiveSosEstimate(sId, nowMs)) continue;
+              const muteUntil = sosDeclinedMutes.get(`${uid}_${sId}`) || 0;
+              if (muteUntil > nowMs) continue;
+              const sLat = Number(cand.spot.latitude);
+              const sLon = Number(cand.spot.longitude);
+              if (!Number.isFinite(sLat) || !Number.isFinite(sLon)) continue;
+              const distM = getDistanceMeters(reqObj.lat, reqObj.lon, sLat, sLon);
+              if (distM > reqObj.radiusM) continue;
+              if (reqObj.userLengthBand && cand.lengthBand && (reqObj.userLengthBand - Number(cand.lengthBand)) >= 2) continue;
+              matchedReq = reqObj;
+              matchedCand = cand;
+              matchedDistM = distM;
+              break;
+            }
+            if (matchedReq) break;
+          }
+          if (matchedReq && matchedCand) {
+            const { data: uLvlRow } = await supabase.from('users').select('user_level').eq('external_user_id', uid).maybeSingle();
+            const userLvl = Number(uLvlRow?.user_level ?? 1);
+            if (userLvl >= 2) {
+              matchedReq.notifiedUsers.add(uid);
+              const settings = await getSystemSettings();
+              const schedTxt = (settings && settings.sched_texts) ? settings.sched_texts : DEFAULT_SCHED_TEXTS;
+              const rawTitle = String(schedTxt.sos_notif_title || DEFAULT_SCHED_TEXTS.sos_notif_title);
+              const rawBody = String(schedTxt.sos_notif_body || DEFAULT_SCHED_TEXTS.sos_notif_body);
+              const fillVars = (str) => str
+                .replace(/\{raggio\}/gi, String(Math.round(matchedReq.radiusM)))
+                .replace(/\{crediti\}/gi, String(matchedReq.rewardCredits));
+              pendingSos = {
+                requestId: matchedReq.id,
+                spotId: matchedCand.spot.id,
+                slot: matchedCand.slot,
+                radiusM: Math.round(matchedReq.radiusM),
+                distanceM: Math.round(matchedDistM),
+                rewardCredits: matchedReq.rewardCredits,
+                title: fillVars(rawTitle),
+                body: fillVars(rawBody),
+                expiresAt: new Date(matchedReq.expiresAtMs).toISOString(),
+              };
+            }
+          }
+        }
+      } catch (_) {}
+    }
     res.json({
       spot: multi.spotP1 || null,
       spotP1: multi.spotP1 || null,
@@ -593,9 +782,222 @@ app.get('/api/parking/my-spot', async (req, res) => {
       secondaryVehicle: multi.secondaryVehicle,
       fees: multi.fees,
       creditsBalance: multi.creditsBalance,
+      pendingSos,
     });
   } catch (err) {
     res.status(500).json({ error: 'Errore controllo stallo utente' });
+  }
+});
+
+
+app.post('/api/parking/sos-request', async (req, res) => {
+  try {
+    await pruneExpiredSosState();
+    const { userId, lat, lon, radiusM = 500, userLengthBand = null } = req.body || {};
+    const uid = String(userId || '').trim();
+    const nLat = Number(lat);
+    const nLon = Number(lon);
+    const nRad = Math.max(100, Math.min(2500, Math.round(Number(radiusM) || 500)));
+    if (!uid || !Number.isFinite(nLat) || !Number.isFinite(nLon)) {
+      return res.status(400).json({ error: 'userId, lat e lon richiesti' });
+    }
+    const settings = await getSystemSettings();
+    const enabled = Number(settings.sos_enabled ?? 1) !== 0;
+    if (!enabled) {
+      return res.status(403).json({ error: 'Funzione SOS Parcheggio temporaneamente disattivata' });
+    }
+    const nowMs = Date.now();
+    const existingReq = getActiveUserSosRequest(uid, nowMs);
+    if (existingReq) {
+      return res.status(429).json({
+        error: 'Hai già una richiesta SOS attiva in zona',
+        requestId: existingReq.id,
+        activeRequestExpiresInSec: Math.ceil((existingReq.expiresAtMs - nowMs) / 1000),
+      });
+    }
+    const cooldownMin = Math.max(1, Math.min(60, Math.round(Number(settings.sos_cooldown_minutes ?? 10))));
+    const ttlMin = Math.max(1, Math.min(30, Math.round(Number(settings.sos_ttl_minutes ?? 5))));
+    const lastSentMs = sosRequesterCooldowns.get(uid) || 0;
+    const elapsedMs = nowMs - lastSentMs;
+    const cooldownMs = cooldownMin * 60000;
+    if (lastSentMs > 0 && elapsedMs < cooldownMs) {
+      const remainingSec = Math.ceil((cooldownMs - elapsedMs) / 1000);
+      return res.status(429).json({
+        error: `Puoi inviare un nuovo SOS tra ${Math.ceil(remainingSec / 60)} min`,
+        cooldownRemainingSec: remainingSec,
+      });
+    }
+    const costCredits = Math.max(0, Math.min(100, Math.trunc(Number(settings.sos_request_cost_credits ?? 2))));
+    const rewardCredits = Math.max(0, Math.min(100, Math.trunc(Number(settings.sos_response_reward_credits ?? 3))));
+    let newBalance = null;
+    if (useSupabase) {
+      const { data: uRow } = await supabase.from('users').select('id, credits_balance').eq('external_user_id', uid).maybeSingle();
+      const curBal = Number(uRow?.credits_balance ?? 0);
+      if (costCredits > 0 && curBal < costCredits) {
+        return res.status(402).json({
+          error: `Crediti insufficienti (servono ${costCredits} crediti, saldo attuale ${curBal})`,
+          requiredCredits: costCredits,
+          currentBalance: curBal,
+        });
+      }
+      if (costCredits > 0) {
+        newBalance = await ensureAndAdjustUserCredits(uid, -costCredits, 'SOS_REQUEST_FEE', null);
+        await logCreditLedger(uid, -costCredits, newBalance, 'SOS_REQUEST_FEE', {
+          note: `Richiesta SOS Parcheggio entro ${nRad}m`,
+        });
+      } else {
+        newBalance = curBal;
+      }
+    }
+    const requestId = `sos_${nowMs}_${Math.random().toString(36).slice(2, 8)}`;
+    const expiresAtMs = nowMs + ttlMin * 60000;
+    const cleanBand = (userLengthBand != null && Number(userLengthBand) >= 1 && Number(userLengthBand) <= 5)
+      ? Math.trunc(Number(userLengthBand))
+      : null;
+    activeSosRequests.set(requestId, {
+      id: requestId,
+      requesterUserId: uid,
+      lat: nLat,
+      lon: nLon,
+      radiusM: nRad,
+      userLengthBand: cleanBand,
+      costCredits,
+      rewardCredits,
+      createdAtMs: nowMs,
+      expiresAtMs,
+      positiveCount: 0,
+      notifiedUsers: new Set(),
+      responses: new Map(),
+    });
+    sosRequesterCooldowns.set(uid, nowMs);
+    await logAuditEvent(uid, 'SOS_REQUEST_SENT', {
+      triggerSource: 'SEARCH_SCREEN',
+      meta: { requestId, lat: nLat, lon: nLon, radiusM: nRad, costCredits, rewardCredits, ttlMin, newBalance },
+    });
+    res.json({
+      success: true,
+      requestId,
+      costCharged: costCredits,
+      newBalance,
+      ttlSeconds: ttlMin * 60,
+      cooldownRemainingSec: cooldownMin * 60,
+      expiresAt: new Date(expiresAtMs).toISOString(),
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'Errore invio richiesta SOS' });
+  }
+});
+
+app.post('/api/parking/sos-respond', async (req, res) => {
+  try {
+    await pruneExpiredSosState();
+    const { userId, requestId, spotId, action } = req.body || {};
+    const uid = String(userId || '').trim();
+    const reqId = String(requestId || '').trim();
+    const act = String(action || '').trim().toUpperCase();
+    if (!uid || !reqId || !['ETA_5', 'ETA_15', 'DECLINE'].includes(act)) {
+      return res.status(400).json({ error: 'Parametri sos-respond non validi' });
+    }
+    const nowMs = Date.now();
+    const reqObj = activeSosRequests.get(reqId);
+    if (!reqObj || reqObj.expiresAtMs <= nowMs) {
+      return res.json({ success: true, expired: true, message: 'Richiesta SOS già conclusa, grazie!' });
+    }
+    if (reqObj.responses.has(uid)) {
+      return res.json({ success: true, alreadyResponded: true, action: reqObj.responses.get(uid) });
+    }
+
+    let ownedSpots = [];
+    if (useSupabase) {
+      const multi = await vehiclesManager.getUserVehicleSpotsWithPrivacy(uid, null, null);
+      if (multi.spotP1) ownedSpots.push(multi.spotP1);
+      if (multi.spotP2) ownedSpots.push(multi.spotP2);
+    }
+
+    if (act === 'DECLINE') {
+      reqObj.responses.set(uid, 'DECLINE');
+      const matchedDecline = spotId != null
+        ? ownedSpots.find(s => String(s.id) === String(spotId))
+        : ownedSpots[0];
+      const muteSpotId = matchedDecline ? matchedDecline.id : spotId;
+      if (muteSpotId != null && !getActiveSosEstimate(muteSpotId, nowMs)) {
+        sosDeclinedMutes.set(`${uid}_${String(muteSpotId)}`, nowMs + 60 * 60000);
+      }
+      await logAuditEvent(uid, 'SOS_RESPONSE_DECLINED', {
+        triggerSource: 'NOTIF_ACTION',
+        spotId: muteSpotId ?? null,
+        meta: { requestId: reqId },
+      });
+      return res.json({ success: true, action: 'DECLINE', mutedMinutes: 60 });
+    }
+
+    const estMin = act === 'ETA_5' ? 5 : 15;
+    let targetSpot = null;
+    if (spotId != null) {
+      targetSpot = ownedSpots.find(s => String(s.id) === String(spotId)) || null;
+    } else {
+      targetSpot = ownedSpots.find(s => s.status === 'OCCUPIED' && getDistanceMeters(reqObj.lat, reqObj.lon, Number(s.latitude), Number(s.longitude)) <= reqObj.radiusM)
+        || ownedSpots.find(s => s.status === 'OCCUPIED')
+        || null;
+    }
+    if (!targetSpot) {
+      return res.status(404).json({ error: 'Nessuno stallo associato trovato per questo utente' });
+    }
+    if (targetSpot.status !== 'OCCUPIED' || getActiveSosEstimate(targetSpot.id, nowMs)) {
+      return res.status(409).json({ error: 'Stallo già in rilascio o non più occupato', alreadyActive: true });
+    }
+
+    const targetSpotId = targetSpot.id;
+    if (useSupabase) {
+      const { data: updRows, error: updErr } = await supabase
+        .from('parking_spots')
+        .update({
+          status: 'LEAVING_SOON',
+          available_in_minutes: null,
+          confirmed_at: new Date(nowMs).toISOString(),
+          updated_at: new Date(nowMs).toISOString(),
+        })
+        .eq('id', targetSpotId)
+        .eq('status', 'OCCUPIED')
+        .select('id');
+      if (updErr || !updRows || updRows.length === 0) {
+        return res.status(409).json({ error: 'Stallo non più in stato occupato', alreadyActive: true });
+      }
+    }
+
+    reqObj.responses.set(uid, act);
+    reqObj.positiveCount = (reqObj.positiveCount || 0) + 1;
+    const noShowDeadlineMs = nowMs + (estMin + 5) * 60000;
+    const rewardExpiresAtMs = nowMs + (estMin + 25) * 60000;
+    activeSosSpotEstimates.set(String(targetSpotId), {
+      requestId: reqId,
+      responderUserId: uid,
+      spotId: targetSpotId,
+      estimateMinutes: estMin,
+      rewardCredits: reqObj.rewardCredits,
+      createdAtMs: nowMs,
+      noShowDeadlineMs,
+      rewardExpiresAtMs,
+      verifiedMovement: false,
+      processingExpiry: false,
+      rewarded: false,
+      penalized: false,
+    });
+    await logAuditEvent(uid, 'SOS_RESPONSE_ESTIMATE', {
+      triggerSource: 'NOTIF_ACTION',
+      spotId: targetSpotId,
+      meta: { requestId: reqId, estimateMinutes: estMin, rewardCredits: reqObj.rewardCredits, noShowDeadlineMin: estMin + 5 },
+    });
+    res.json({
+      success: true,
+      action: act,
+      spotId: targetSpotId,
+      estimateMinutes: estMin,
+      pendingRewardCredits: reqObj.rewardCredits,
+      expiresAt: new Date(noShowDeadlineMs).toISOString(),
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'Errore risposta SOS' });
   }
 });
 
@@ -650,7 +1052,7 @@ app.get('/api/parking/nearby', async (req, res) => {
     });
     const _schedTxt = (settings && settings.sched_texts) ? settings.sched_texts : DEFAULT_SCHED_TEXTS;
     const _maxWinGhostMs = ((settings.fin_rilascio_min || 30) + 5) * 60000;
-    const _staleWinIds = activeRows.filter(r => r.status === 'LEAVING_SOON' && r.available_in_minutes == null && r.updated_at && (nowMs - parseUtcMs(r.updated_at)) > _maxWinGhostMs).map(r => r.id);
+    const _staleWinIds = activeRows.filter(r => r.status === 'LEAVING_SOON' && r.available_in_minutes == null && !getActiveSosEstimate(r.id, nowMs) && r.updated_at && (nowMs - parseUtcMs(r.updated_at)) > _maxWinGhostMs).map(r => r.id);
     if (_staleWinIds.length > 0 && useSupabase) {
       supabase.from('parking_spots').update({ status: 'OCCUPIED', confirmed_at: null, verification_deadline: null, updated_at: new Date().toISOString() }).in('id', _staleWinIds).then(() => {}).catch(() => {});
     }
@@ -705,15 +1107,22 @@ app.get('/api/parking/nearby', async (req, res) => {
     const formatted = visibleRows.map(r => {
       const pInfo = (r.status === 'OCCUPIED' || r.status === 'LEAVING_SOON') ? pendingCountdownReleases.get(String(r.id)) : null;
       const isCountdownReleasing = Boolean(pInfo && pInfo.expiresAtMs > nowMs);
+      const sosEst = getActiveSosEstimate(r.id, nowMs);
+      if (sosEst && (isCountdownReleasing || r.available_in_minutes != null)) sosEst.verifiedMovement = true;
+      const isSosEstimate = Boolean(!isCountdownReleasing && sosEst && r.status === 'LEAVING_SOON' && r.available_in_minutes == null);
       const effStatus = isCountdownReleasing ? 'RELEASING' : r.status;
       return {
         id: r.id, userId: r.user_id, latitude: r.latitude, longitude: r.longitude,
         status: effStatus,
-        bookable: !isCountdownReleasing && (r.status === 'FREE' || (r.status === 'LEAVING_SOON' && r.available_in_minutes != null && Number(r.available_in_minutes) > 0)),
+        bookable: !isCountdownReleasing && !isSosEstimate && (r.status === 'FREE' || (r.status === 'LEAVING_SOON' && r.available_in_minutes != null && Number(r.available_in_minutes) > 0)),
         releasingTtlSec: isCountdownReleasing ? Math.max(5, Math.ceil((pInfo.expiresAtMs - nowMs) / 1000)) : null,
         isBetaTester: betaOwnerSet.has(r.user_id),
+        isSosEstimate,
+        sosEstimateMinutes: isSosEstimate ? sosEst.estimateMinutes : null,
         windowConfirmed: effStatus === 'LEAVING_SOON' ? (r.available_in_minutes != null || r.confirmed_at != null) : true,
-        pinBannerMsg: (effStatus === 'LEAVING_SOON' && r.available_in_minutes == null) ? (r.confirmed_at != null ? _schedTxt.sched_pin_soon_msg : _schedTxt.sched_pin_unconfirmed_msg) : null,
+        pinBannerMsg: isSosEstimate
+          ? `In aggiornamento: l'utente stima libero in ${sosEst.estimateMinutes} minuti`
+          : ((effStatus === 'LEAVING_SOON' && r.available_in_minutes == null) ? (r.confirmed_at != null ? _schedTxt.sched_pin_soon_msg : _schedTxt.sched_pin_unconfirmed_msg) : null),
         availableInMinutes: effStatus === 'LEAVING_SOON' ? (r.available_in_minutes == null ? null : Math.max(1, Number(r.available_in_minutes))) : (effStatus === 'RELEASING' ? 0 : r.available_in_minutes),
         vacatedLengthBand: r.vacated_length_band != null ? Number(r.vacated_length_band) : (fallbackBandBySpotId.get(r.id) ?? null),
         releasedAt: r.released_at || (effStatus === 'FREE' ? r.updated_at : null),
@@ -728,7 +1137,22 @@ app.get('/api/parking/nearby', async (req, res) => {
     // [GEOFENCE_SOLID_V4]
     const feeSearch = Number(settings.fee_search ?? settings.search_fee ?? 5);
     const parkingTexts = settings.parking_texts || {};
-    res.json({ count: result.length, appliedRadius: Number(radius), feeSearch, tStalloLiberoSec, tStalloForseLiberoSec, parkingTexts, spots: result });
+    const sosCooldownMin = Math.max(1, Math.min(60, Math.round(Number(settings.sos_cooldown_minutes ?? 10))));
+    const reqUid = req.query?.userId ? String(req.query.userId).trim() : '';
+    const lastSosMs = reqUid ? (sosRequesterCooldowns.get(reqUid) || 0) : 0;
+    const sosCooldownRemainingSec = lastSosMs > 0 ? Math.max(0, Math.ceil((lastSosMs + sosCooldownMin * 60000 - nowMs) / 1000)) : 0;
+    const activeUserSos = reqUid ? getActiveUserSosRequest(reqUid, nowMs) : null;
+    const sosConfig = {
+      enabled: Number(settings.sos_enabled ?? 1) !== 0,
+      buttonLabel: String(_schedTxt.sos_button_label || DEFAULT_SCHED_TEXTS.sos_button_label),
+      costCredits: Math.max(0, Math.min(100, Math.trunc(Number(settings.sos_request_cost_credits ?? 2)))),
+      rewardCredits: Math.max(0, Math.min(100, Math.trunc(Number(settings.sos_response_reward_credits ?? 3)))),
+      ttlMinutes: Math.max(1, Math.min(30, Math.round(Number(settings.sos_ttl_minutes ?? 5)))),
+      cooldownMinutes: sosCooldownMin,
+      cooldownRemainingSec: sosCooldownRemainingSec,
+      activeRequestExpiresInSec: activeUserSos ? Math.max(0, Math.ceil((activeUserSos.expiresAtMs - nowMs) / 1000)) : 0,
+    };
+    res.json({ count: result.length, appliedRadius: Number(radius), feeSearch, tStalloLiberoSec, tStalloForseLiberoSec, parkingTexts, sosConfig, spots: result });
   } catch (err) {
     res.status(500).json({ error: 'Errore interno del database' });
   }
@@ -1362,13 +1786,37 @@ app.post('/api/parking/release', async (req, res) => {
         }
       }
     }
+    let sosBonus = 0;
+    const sosEst = activeSosSpotEstimates.get(String(spotId));
+    if (sosEst) {
+      activeSosSpotEstimates.delete(String(spotId));
+      if (!sosEst.rewarded && sosEst.rewardExpiresAtMs > Date.now()) {
+        sosEst.rewarded = true;
+        const rawSosBonus = Math.max(0, Math.trunc(Number(sosEst.rewardCredits || 0)));
+        if (rawSosBonus > 0) {
+          const responderId = String(sosEst.responderUserId);
+          const respBal = await ensureAndAdjustUserCredits(responderId, rawSosBonus, 'REWARD_SOS_RESPONSE', spotId);
+          await logCreditLedger(responderId, rawSosBonus, respBal, 'REWARD_SOS_RESPONSE', {
+            spotId,
+            note: `Premio risposta SOS Parcheggio (${sosEst.estimateMinutes} min)`,
+          });
+          if (responderId === String(userId)) {
+            sosBonus = rawSosBonus;
+            newBalance = respBal;
+          }
+        }
+      }
+    }
+    for (const mk of Array.from(sosDeclinedMutes.keys())) {
+      if (mk.endsWith(`_${String(spotId)}`)) sosDeclinedMutes.delete(mk);
+    }
     await logAuditEvent(userId, 'SPOT_RELEASED', {
       triggerSource: req.body?.triggerSource || 'APP_RELEASE',
       spotId,
       vacatedLengthBand,
-      meta: { reward, schedBonus, schedRuleType, newBalance, vehicleId: actualVehId, vehicleSlot: actualSlot, vacatedLengthBand },
+      meta: { reward, schedBonus, sosBonus, schedRuleType, newBalance, vehicleId: actualVehId, vehicleSlot: actualSlot, vacatedLengthBand },
     });
-    res.json({ success: true, status: 'FREE', spotId, vehicleId: actualVehId, vehicleSlot: actualSlot, creditsAwarded: reward + schedBonus, schedBonusAwarded: schedBonus, schedRuleType, newBalance });
+    res.json({ success: true, status: 'FREE', spotId, vehicleId: actualVehId, vehicleSlot: actualSlot, creditsAwarded: reward + schedBonus + sosBonus, schedBonusAwarded: schedBonus, sosBonusAwarded: sosBonus, schedRuleType, newBalance });
   } catch (err) {
     res.status(500).json({ error: 'Errore rilascio stallo' });
   }
@@ -1566,6 +2014,10 @@ app.post('/api/admin/settings', async (req, res) => {
         else if (k === 'reward_sched_today' || k === 'reward_sched_recurring') cleanVal = Math.round(Math.max(0, Math.min(100, rawNum)));
         else if (k === 'monthly_credits_primary_car' || k === 'monthly_credits_secondary_car') cleanVal = Math.round(Math.max(0, Math.min(500, rawNum)));
         else if (k === 'p_errata_auto') cleanVal = Math.round(Math.max(0, Math.min(200, rawNum)));
+        else if (k === 'sos_enabled') cleanVal = rawNum ? 1 : 0;
+        else if (k === 'sos_request_cost_credits' || k === 'sos_response_reward_credits') cleanVal = Math.round(Math.max(0, Math.min(100, rawNum)));
+        else if (k === 'sos_ttl_minutes') cleanVal = Math.round(Math.max(1, Math.min(30, rawNum)));
+        else if (k === 'sos_cooldown_minutes') cleanVal = Math.round(Math.max(1, Math.min(60, rawNum)));
         await supabase.from('system_settings').upsert({ setting_key: k, setting_value: cleanVal }, { onConflict: 'setting_key' });
       }
     }

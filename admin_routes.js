@@ -44,6 +44,11 @@ const PARAM_DEFAULTS = {
   sched_eta_alert_delta_min: 4,
   reward_sched_today: 5,
   reward_sched_recurring: 5,
+  sos_enabled: 1,
+  sos_request_cost_credits: 2,
+  sos_response_reward_credits: 3,
+  sos_ttl_minutes: 5,
+  sos_cooldown_minutes: 10,
 };
 
 function haversineKm(lat1, lon1, lat2, lon2) {
@@ -600,6 +605,19 @@ const ADMIN_SECTIONS = [
           {k:'parking_size_warning_yellow', type:'textarea', maxLen:240, def:'Attenzione: il parcheggio potrebbe non essere idoneo alle dimensioni della tua auto (spazio al limite).', title:'Avviso dimensioni — PIN Giallo (delta = +1)', meta:'app_settings', desc:"Mostrato al tap quando l'auto dell'utente è di 1 fascia più lunga rispetto all'auto uscente."},
           {k:'parking_size_warning_red', type:'textarea', maxLen:240, def:'Attenzione: il parcheggio potrebbe non essere idoneo alle dimensioni della tua auto (stallo stretto per il tuo mezzo).', title:'Avviso dimensioni — PIN Arancione/Rosso (delta >= +2)', meta:'app_settings', desc:"Mostrato al tap quando l'auto dell'utente è di 2 o più fasce più lunga rispetto all'auto uscente."},
           {k:'parking_size_warning_text', type:'textarea', maxLen:240, def:'Attenzione: il parcheggio potrebbe non essere idoneo alle dimensioni della tua auto.', title:'Avviso dimensioni — Testo fallback generico', meta:'app_settings', desc:'Testo di riserva usato se i testi specifici Giallo o Rosso non sono valorizzati.'}
+        ]
+      },
+      {
+        label: 'D. SOS Parcheggio — Richiesta Urgente Community (Crediti, Tasto e Notifica)',
+        items: [
+          {k:'sos_enabled', type:'int', min:0, max:1, def:1, title:'Attiva funzione SOS Parcheggio (1 = Attivo, 0 = Disattivo)', meta:'Default: 1 | 0–1', desc:'Mostra o nasconde il pulsante SOS Parcheggio nella scheda Trova parcheggio.'},
+          {k:'sos_request_cost_credits', type:'int', min:0, max:100, def:2, title:'Addebito crediti per chi lancia SOS Parcheggio', meta:'Default: 2 cr | 0–100', desc:'Crediti scalati subito al lancio della richiesta urgente (addebito fisso).'},
+          {k:'sos_response_reward_credits', type:'int', min:0, max:100, def:3, title:'Incentivo crediti per chi risponde all’SOS', meta:'Default: 3 cr | 0–100', desc:'Crediti bonus riconosciuti all’utente che risponde 5 o 15 min e completa il rilascio dello stallo (se non libera lo stallo scatta la penalità falso rilascio).'},
+          {k:'sos_button_label', type:'text', maxLen:28, def:'SOS Parcheggio', title:'Nome del tasto SOS Parcheggio', meta:'Max 28 car.', desc:'Etichetta mostrata sul pulsante nella scheda Trova parcheggio.'},
+          {k:'sos_notif_title', type:'text', maxLen:60, def:'SOS Parcheggio nella tua zona', title:'Titolo della notifica SOS (per utente parcheggiato)', meta:'Usa {raggio} / {crediti} opz.', desc:'Titolo mostrato nella notifica ricevuta dagli utenti con auto parcheggiata in zona.'},
+          {k:'sos_notif_body', type:'textarea', maxLen:200, def:'Un automobilista cerca posto entro {raggio} m dalla tua auto. Parti a breve? Rispondi e guadagna +{crediti} crediti!', title:'Testo della notifica SOS (segnaposto {raggio} e {crediti})', meta:'Usa {raggio} e {crediti}', desc:'Corpo della notifica inviata agli utenti parcheggiati; {raggio} e {crediti} vengono sostituiti automaticamente.'},
+          {k:'sos_ttl_minutes', type:'int', min:1, max:30, def:5, title:'Durata validità richiesta SOS (minuti)', meta:'Default: 5 min | 1–30', desc:'Finestra temporale in cui la richiesta SOS resta attiva per le risposte della community.'},
+          {k:'sos_cooldown_minutes', type:'int', min:1, max:60, def:10, title:'Cooldown anti-spam tra due SOS dello stesso utente (minuti)', meta:'Default: 10 min | 1–60', desc:'Tempo minimo di attesa prima che lo stesso utente possa lanciare un altro SOS.'}
         ]
       }
     ]

@@ -176,9 +176,12 @@ module.exports = function registerParkingRoutes(app, { useSupabase, supabase, db
 
       const settings = await getSystemSettings();
       if (spot.status === 'LEAVING_SOON' && (spot.available_in_minutes == null || Number(spot.available_in_minutes) <= 0)) {
-        const msg = spot.confirmed_at
-          ? (settings.sched_pin_soon_msg || 'Il parcheggio sarà liberato a breve')
-          : (settings.sched_pin_unconfirmed_msg || 'Aggiornamento: rilascio parcheggio non confermato');
+        const sosEst = typeof app.locals.getActiveSosEstimate === 'function' ? app.locals.getActiveSosEstimate(spot.id) : null;
+        const msg = sosEst
+          ? `In aggiornamento: l'utente stima libero in ${sosEst.estimateMinutes} minuti`
+          : (spot.confirmed_at
+              ? (settings.sched_pin_soon_msg || 'Il parcheggio sarà liberato a breve')
+              : (settings.sched_pin_unconfirmed_msg || 'Aggiornamento: rilascio parcheggio non confermato'));
         return res.status(409).json({ error: msg, notBookableYet: true });
       }
       const fee = Number(settings.fee_search ?? settings.search_fee ?? 5);
