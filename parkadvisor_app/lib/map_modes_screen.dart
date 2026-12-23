@@ -41,7 +41,8 @@ Widget buildMapSpotBadge(Color color, {int? mins, bool showP = false, String? cu
 
 class _SyncingSpotBadge extends StatefulWidget {
   final Color color;
-  const _SyncingSpotBadge({super.key, required this.color});
+  final int? estimateMinutes;
+  const _SyncingSpotBadge({super.key, required this.color, this.estimateMinutes});
   @override
   State<_SyncingSpotBadge> createState() => _SyncingSpotBadgeState();
 }
@@ -70,9 +71,24 @@ class _SyncingSpotBadgeState extends State<_SyncingSpotBadge> with SingleTickerP
         boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 4)],
       ),
       alignment: Alignment.center,
-      child: RotationTransition(
-        turns: _turns,
-        child: const Icon(Icons.sync, color: Colors.white, size: 22),
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          RotationTransition(
+            turns: _turns,
+            child: Icon(Icons.sync, color: Colors.white, size: widget.estimateMinutes != null ? 32 : 22),
+          ),
+          if (widget.estimateMinutes != null)
+            Text(
+              '${widget.estimateMinutes}',
+              style: const TextStyle(
+                color: Colors.white,
+                fontWeight: FontWeight.w900,
+                fontSize: 12,
+                height: 1.0,
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -110,6 +126,14 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
   final Set<String> _knownSpotIds = <String>{};
   bool _hasCompletedInitialSpotLoad = false;
   DateTime? _lastVoiceAlertAt;
+  bool _sosEnabled = true;
+  String _sosButtonLabel = 'SOS Parcheggio';
+  int _sosCostCredits = 2;
+  int _sosRewardCredits = 3;
+  int _sosCooldownRemainingSec = 0;
+  int _sosActiveExpiresInSec = 0;
+  bool _isSendingSos = false;
+  Timer? _sosCountdownTimer;
 
   Future<void> _announceNewSpotAvailable() async {
     try {
@@ -140,6 +164,15 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
     });
     _initCompatibilityContext();
     _pollingTimer = Timer.periodic(const Duration(seconds: 5), (_) => _fetchSpots(silent: true));
+    _sosCountdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      if (_sosCooldownRemainingSec > 0 || _sosActiveExpiresInSec > 0) {
+        setState(() {
+          if (_sosCooldownRemainingSec > 0) _sosCooldownRemainingSec--;
+          if (_sosActiveExpiresInSec > 0) _sosActiveExpiresInSec--;
+        });
+      }
+    });
     _visualTickTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted && _spots.isNotEmpty) {
         setState(() => _blinkAltPhase = !_blinkAltPhase);
@@ -238,7 +271,7 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
       setState(() { _isLoading = true; _statusText = 'Ricerca entro ${widget.searchRadiusM}m...'; });
     }
     try {
-      final url = Uri.parse('${widget.backendBaseUrl}/api/parking/nearby?lat=${_center.latitude}&lon=${_center.longitude}&radius=${widget.searchRadiusM}');
+      final url = Uri.parse('${widget.backendBaseUrl}/api/parking/nearby?lat=${_center.latitude}&lon=${_center.longitude}&radius=${widget.searchRadiusM}&userId=${Uri.encodeComponent(widget.userId)}');
       final res = await http.get(url, headers: {'Accept': 'application/json'}).timeout(const Duration(seconds: 10));
       if (res.statusCode == 410 && mounted) {
         await UserIdentity.handleRemoteAccountDeleted(widget.userId);
@@ -257,6 +290,18 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
           ParkingCompatibilityConfig.cacheFromMap(Map<String, dynamic>.from(body['parkingTexts'] as Map)).then((cfg) {
             if (mounted) setState(() => _parkingConfig = cfg);
           });
+        }
+        final sosCfg = body['sosConfig'];
+        if (sosCfg is Map) {
+          _sosEnabled = sosCfg['enabled'] != false;
+          final lbl = sosCfg['buttonLabel']?.toString().trim() ?? '';
+          if (lbl.isNotEmpty) _sosButtonLabel = lbl;
+          _sosCostCredits = (sosCfg['costCredits'] as num?)?.toInt() ?? _sosCostCredits;
+          _sosRewardCredits = (sosCfg['rewardCredits'] as num?)?.toInt() ?? _sosRewardCredits;
+          final cd = (sosCfg['cooldownRemainingSec'] as num?)?.toInt() ?? 0;
+          final exp = (sosCfg['activeRequestExpiresInSec'] as num?)?.toInt() ?? 0;
+          if (cd > _sosCooldownRemainingSec || _sosCooldownRemainingSec == 0) _sosCooldownRemainingSec = cd;
+          if (exp > _sosActiveExpiresInSec || _sosActiveExpiresInSec == 0) _sosActiveExpiresInSec = exp;
         }
         final spots = body['spots'] as List<dynamic>? ?? [];
         final incomingIds = <String>{};
@@ -303,6 +348,77 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
     }
   }
 
+  Future<void> _sendParkingSos() async {
+    if (_isSendingSos || !_sosEnabled || _sosCooldownRemainingSec > 0) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        icon: Icon(Icons.campaign_rounded, color: Colors.deepOrange.shade700, size: 34),
+        title: Text(_sosButtonLabel),
+        content: Text(
+          'Invia una richiesta urgente agli utenti ParkAdvisor entro ${widget.searchRadiusM} m.\n\n'
+          '• Costo fisso al lancio: $_sosCostCredits crediti\n'
+          '• Chi risponde 5 o 15 min riceve +$_sosRewardCredits crediti al rilascio (penalità se non libera).',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Annulla')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.deepOrange.shade700),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text('Invia ($_sosCostCredits cr)'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() => _isSendingSos = true);
+    try {
+      final res = await http.post(
+        Uri.parse('${widget.backendBaseUrl}/api/parking/sos-request'),
+        headers: {'Content-Type': 'application/json'},
+        body: json.encode({
+          'userId': widget.userId,
+          'lat': _center.latitude,
+          'lon': _center.longitude,
+          'radiusM': widget.searchRadiusM,
+          'userLengthBand': _userLengthBand,
+        }),
+      ).timeout(const Duration(seconds: 10));
+      final data = json.decode(res.body);
+      if (!mounted) return;
+      if (res.statusCode == 200 && data is Map && data['success'] == true) {
+        setState(() {
+          _sosCooldownRemainingSec = (data['cooldownRemainingSec'] as num?)?.toInt() ?? 600;
+          _sosActiveExpiresInSec = (data['ttlSeconds'] as num?)?.toInt() ?? 300;
+        });
+        ScaffoldMessenger.of(context).hideCurrentSnackBar();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Richiesta $_sosButtonLabel inviata in zona (addebitati $_sosCostCredits crediti).'),
+            backgroundColor: Colors.deepOrange.shade700,
+          ),
+        );
+      } else {
+        final errMsg = (data is Map ? data['error']?.toString() : null) ?? 'Impossibile inviare SOS';
+        if (data is Map && data['cooldownRemainingSec'] != null) {
+          setState(() => _sosCooldownRemainingSec = (data['cooldownRemainingSec'] as num).toInt());
+        }
+        ScaffoldMessenger.of(context).hideCurrentSnackBar();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(errMsg), backgroundColor: Colors.red.shade700),
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Errore connessione durante invio SOS')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isSendingSos = false);
+    }
+  }
+
   void _showScheduledPinBanner(bool isConfirmedWindow, String? serverMsg) {
     final String fallback = isConfirmedWindow
         ? 'Il parcheggio sarà liberato a breve'
@@ -343,9 +459,12 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
           return;
         }
         if (raw['status'] == 'LEAVING_SOON') {
+          final bool isSosEst = raw['isSosEstimate'] == true;
           final int? rEta = (raw['availableInMinutes'] as num?)?.toInt();
-          if (rEta == null || rEta <= 0) {
-            _showScheduledPinBanner(raw['windowConfirmed'] != false, raw['pinBannerMsg']?.toString());
+          if (isSosEst || rEta == null || rEta <= 0) {
+            final int? sosMin = (raw['sosEstimateMinutes'] as num?)?.toInt();
+            final fallbackSosMsg = sosMin != null ? "In aggiornamento: l'utente stima libero in $sosMin minuti" : null;
+            _showScheduledPinBanner(raw['windowConfirmed'] != false, raw['pinBannerMsg']?.toString() ?? fallbackSosMsg);
             return;
           }
         }
@@ -459,6 +578,7 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
   void dispose() {
     _searchPosSub?.cancel();
     _pollingTimer?.cancel();
+    _sosCountdownTimer?.cancel();
     _visualTickTimer?.cancel();
     widget.sensorEngine.removeListener(_onEngineUpdate);
     super.dispose();
@@ -497,14 +617,19 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
 
       final bool isLeaving = spot['status'] == 'LEAVING_SOON';
       final int? rawEta = (spot['availableInMinutes'] as num?)?.toInt();
-      final int? etaMin = (isLeaving && rawEta != null && rawEta > 0) ? rawEta : null;
+      final bool isSosEst = spot['isSosEstimate'] == true;
+        final int? sosEstMin = (spot['sosEstimateMinutes'] as num?)?.toInt();
+        final int? etaMin = (!isSosEst && isLeaving && rawEta != null && rawEta > 0) ? rawEta : null;
       Widget spotBadge;
       int zBucket = 1; // 0 = Fase 3 (sotto), 1 = Fase 1, 2 = Fase 2 (sopra)
       final bool winConfirmed = spot['windowConfirmed'] != false;
       if (isReleasing) {
         spotBadge = _SyncingSpotBadge(key: ValueKey('sync_${spot['id']}'), color: comp.color);
         zBucket = 1;
-      } else if (isLeaving) {
+      } else if (isLeaving && isSosEst) {
+          spotBadge = _SyncingSpotBadge(key: ValueKey('sos_${spot['id']}'), color: comp.color, estimateMinutes: sosEstMin);
+          zBucket = 1;
+        } else if (isLeaving) {
         zBucket = 1;
         if (etaMin != null) {
           spotBadge = DynamicParkingPin(
@@ -676,6 +801,35 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
               ),
             ),
           ),
+            if (_sosEnabled)
+              Positioned(
+                left: 16,
+                right: 16,
+                bottom: 20,
+                child: Center(
+                  child: FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: _sosCooldownRemainingSec > 0 ? Colors.grey.shade700 : Colors.deepOrange.shade700,
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+                      elevation: 4,
+                    ),
+                    onPressed: (_isSendingSos || _sosCooldownRemainingSec > 0) ? null : _sendParkingSos,
+                    icon: _isSendingSos
+                        ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                        : const Icon(Icons.campaign_rounded),
+                    label: Text(
+                      _sosActiveExpiresInSec > 0
+                          ? '$_sosButtonLabel · attivo ${(_sosActiveExpiresInSec ~/ 60)}:${(_sosActiveExpiresInSec % 60).toString().padLeft(2, '0')}'
+                          : (_sosCooldownRemainingSec > 0
+                              ? '$_sosButtonLabel · ${(_sosCooldownRemainingSec / 60).ceil()} min'
+                              : '$_sosButtonLabel · $_sosCostCredits cr'),
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ),
+              ),
         ],
       ),
     );

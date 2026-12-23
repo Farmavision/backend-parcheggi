@@ -129,6 +129,18 @@ class _AdminScreenState extends State<AdminScreen> {
   final _nReleasedTitleCtrl = TextEditingController(text: "Parcheggio liberato");
   final _nReleasedBodyCtrl = TextEditingController(text: "Segnaposto P attivato sulla mappa: stallo segnalato come libero.");
 
+  // Sezione 9 — SOS Parcheggio (Richiesta Urgente Community)
+  bool _sosEnabled = true;
+  final _sosCostCreditsCtrl = TextEditingController(text: '2');
+  final _sosRewardCreditsCtrl = TextEditingController(text: '3');
+  final _sosTtlMinCtrl = TextEditingController(text: '5');
+  final _sosCooldownMinCtrl = TextEditingController(text: '10');
+  final _sosButtonLabelCtrl = TextEditingController(text: 'SOS Parcheggio');
+  final _sosNotifTitleCtrl = TextEditingController(text: 'SOS Parcheggio nella tua zona');
+  final _sosNotifBodyCtrl = TextEditingController(
+    text: 'Un automobilista cerca posto entro {raggio} m dalla tua auto. Parti a breve? Rispondi e guadagna +{crediti} crediti!',
+  );
+
   List<TextEditingController> get _allManagedControllers => [
         _nPassiCtrl, _t0PassiSecCtrl, _geofenceRadiusMCtrl, _deltaGpsMCtrl, _tGraziaMinCtrl, _autoReleaseDelayCtrl,
         _tCountdownSecCtrl, _dtCountdownMinCtrl, _dSgancioMCtrl, _kRetroProiezioneCtrl,
@@ -144,6 +156,8 @@ class _AdminScreenState extends State<AdminScreen> {
         _parkingCdsDisclaimerCtrl, _parkingSizeWarnYellowCtrl, _parkingSizeWarnRedCtrl, _parkingSizeWarnFallbackCtrl,
         _nHomeExitTitleCtrl, _nHomeExitBodyCtrl, _nGeofenceTitleCtrl, _nGeofenceBodyCtrl,
         _nCountdownTitleCtrl, _nCountdownBodyCtrl, _nWifiTitleCtrl, _nWifiBodyCtrl, _nReleasedTitleCtrl, _nReleasedBodyCtrl,
+        _sosCostCreditsCtrl, _sosRewardCreditsCtrl, _sosTtlMinCtrl, _sosCooldownMinCtrl,
+        _sosButtonLabelCtrl, _sosNotifTitleCtrl, _sosNotifBodyCtrl,
       ];
 
   @override
@@ -301,6 +315,17 @@ class _AdminScreenState extends State<AdminScreen> {
           setStrIfNonEmpty(data['parking_size_warning_red'], _parkingSizeWarnRedCtrl);
           setStrIfNonEmpty(data['parking_size_warning_text'], _parkingSizeWarnFallbackCtrl);
 
+          // Sezione 9 — SOS Parcheggio
+          final sosEnRaw = data['sos_enabled'] ?? cfgParams['sos_enabled'] ?? 1;
+          _sosEnabled = (int.tryParse(sosEnRaw.toString()) ?? 1) != 0;
+          _sosCostCreditsCtrl.text = (data['sos_request_cost_credits'] ?? cfgParams['sos_request_cost_credits'] ?? 2).toString();
+          _sosRewardCreditsCtrl.text = (data['sos_response_reward_credits'] ?? cfgParams['sos_response_reward_credits'] ?? 3).toString();
+          _sosTtlMinCtrl.text = (data['sos_ttl_minutes'] ?? cfgParams['sos_ttl_minutes'] ?? 5).toString();
+          _sosCooldownMinCtrl.text = (data['sos_cooldown_minutes'] ?? cfgParams['sos_cooldown_minutes'] ?? 10).toString();
+          setStrIfNonEmpty(data['sos_button_label'], _sosButtonLabelCtrl);
+          setStrIfNonEmpty(data['sos_notif_title'], _sosNotifTitleCtrl);
+          setStrIfNonEmpty(data['sos_notif_body'], _sosNotifBodyCtrl);
+
           // Sezione 7
           final notifs = data['notifications'];
           if (notifs is Map) {
@@ -400,6 +425,20 @@ class _AdminScreenState extends State<AdminScreen> {
       final parkingWarnFallback = _parkingSizeWarnFallbackCtrl.text.trim().isEmpty
           ? 'Attenzione: il parcheggio potrebbe non essere idoneo alle dimensioni della tua auto.'
           : _parkingSizeWarnFallbackCtrl.text.trim();
+      final sosEnabledInt = _sosEnabled ? 1 : 0;
+      final sosCostVal = (int.tryParse(_sosCostCreditsCtrl.text.trim()) ?? 2).clamp(0, 100);
+      final sosRewardVal = (int.tryParse(_sosRewardCreditsCtrl.text.trim()) ?? 3).clamp(0, 100);
+      final sosTtlVal = (int.tryParse(_sosTtlMinCtrl.text.trim()) ?? 5).clamp(1, 30);
+      final sosCooldownVal = (int.tryParse(_sosCooldownMinCtrl.text.trim()) ?? 10).clamp(1, 60);
+      final sosBtnLabel = _sosButtonLabelCtrl.text.trim().isEmpty
+          ? 'SOS Parcheggio'
+          : _sosButtonLabelCtrl.text.trim();
+      final sosNotifTitle = _sosNotifTitleCtrl.text.trim().isEmpty
+          ? 'SOS Parcheggio nella tua zona'
+          : _sosNotifTitleCtrl.text.trim();
+      final sosNotifBody = _sosNotifBodyCtrl.text.trim().isEmpty
+          ? 'Un automobilista cerca posto entro {raggio} m dalla tua auto. Parti a breve? Rispondi e guadagna +{crediti} crediti!'
+          : _sosNotifBodyCtrl.text.trim();
 
       await prefs.setInt('n_passi', nPassiVal);
       await prefs.setInt('t0_passi_sec', t0PassiVal);
@@ -422,6 +461,10 @@ class _AdminScreenState extends State<AdminScreen> {
       await prefs.setString('p2_privacy_banner_compact', p2Compact);
       await prefs.setString('p2_privacy_banner_title', p2Title);
       await prefs.setString('p2_privacy_banner_body', p2Body);
+      await prefs.setBool('sos_enabled', _sosEnabled);
+      await prefs.setInt('sos_request_cost_credits', sosCostVal);
+      await prefs.setInt('sos_response_reward_credits', sosRewardVal);
+      await prefs.setString('sos_button_label', sosBtnLabel);
 
       final notifsMap = {
         'home_exit_release': {'title': _nHomeExitTitleCtrl.text.trim(), 'body': _nHomeExitBodyCtrl.text.trim()},
@@ -511,6 +554,14 @@ class _AdminScreenState extends State<AdminScreen> {
         'parking_size_warning_yellow': parkingWarnYellow,
         'parking_size_warning_red': parkingWarnRed,
         'parking_size_warning_text': parkingWarnFallback,
+        'sos_enabled': sosEnabledInt,
+        'sos_request_cost_credits': sosCostVal,
+        'sos_response_reward_credits': sosRewardVal,
+        'sos_ttl_minutes': sosTtlVal,
+        'sos_cooldown_minutes': sosCooldownVal,
+        'sos_button_label': sosBtnLabel,
+        'sos_notif_title': sosNotifTitle,
+        'sos_notif_body': sosNotifBody,
         'notifications': notifsMap,
       };
 
@@ -1060,6 +1111,39 @@ class _AdminScreenState extends State<AdminScreen> {
                     ),
                   ],
                 ),
+
+                  _sectionCard(
+                    index: 9,
+                    icon: Icons.campaign_rounded,
+                    accent: Colors.deepOrange.shade700,
+                    title: '9. SOS Parcheggio (Richiesta Urgente Community)',
+                    subtitle: 'Addebito lancio, incentivo risposta, nome tasto e testo notifica',
+                    children: [
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Attiva funzione SOS Parcheggio', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5)),
+                        subtitle: const Text('Mostra il pulsante di richiesta urgente nella scheda Trova parcheggio.', style: TextStyle(fontSize: 12)),
+                        value: _sosEnabled,
+                        onChanged: (v) => setState(() => _sosEnabled = v),
+                      ),
+                      const Divider(),
+                      _subHeader('Economia Crediti & Tempistiche Anti-Spam', Colors.deepOrange.shade800),
+                      _numField(_sosCostCreditsCtrl, 'Addebito crediti per chi lancia l\'SOS (0–100)', 'Crediti scalati subito al lancio della richiesta (default: 2)'),
+                      _numField(_sosRewardCreditsCtrl, 'Incentivo crediti per chi risponde (0–100)', 'Bonus accreditato al rilascio effettivo dopo risposta 5/15 min (default: 3)'),
+                      _numField(_sosTtlMinCtrl, 'Durata validità richiesta SOS (minuti, 1–30)', 'Finestra entro cui gli utenti in zona possono rispondere (default: 5)'),
+                      _numField(_sosCooldownMinCtrl, 'Cooldown tra due SOS dello stesso utente (minuti, 1–60)', 'Attesa minima anti-spam prima di un nuovo invio (default: 10)'),
+                      const SizedBox(height: 8),
+                      _subHeader('Pulsante Mappa & Testo Notifica', Colors.deepOrange.shade800),
+                      _txtField(_sosButtonLabelCtrl, 'Nome del tasto SOS Parcheggio (max 28 car.)', helper: 'Etichetta mostrata sul pulsante in Trova parcheggio'),
+                      _notifBox(
+                        'Notifica SOS Parcheggio (per utenti parcheggiati in zona)',
+                        'Supporta i segnaposto {raggio} (metri) e {crediti} (incentivo risposta).',
+                        _sosNotifTitleCtrl,
+                        _sosNotifBodyCtrl,
+                      ),
+                    ],
+                  ),
+
               ],
             ),
     );

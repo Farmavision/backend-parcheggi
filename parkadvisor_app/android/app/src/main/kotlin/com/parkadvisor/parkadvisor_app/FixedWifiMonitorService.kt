@@ -95,6 +95,10 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         const val ACTION_SAVE_BT_P1 = "com.parkadvisor.ACTION_SAVE_BT_P1"
         const val ACTION_SAVE_BT_P2 = "com.parkadvisor.ACTION_SAVE_BT_P2"
         const val ACTION_IGNORE_BT = "com.parkadvisor.ACTION_IGNORE_BT"
+        const val ACTION_SOS_ETA_5 = "com.parkadvisor.ACTION_SOS_ETA_5"
+        const val ACTION_SOS_ETA_15 = "com.parkadvisor.ACTION_SOS_ETA_15"
+        const val ACTION_SOS_DECLINE = "com.parkadvisor.ACTION_SOS_DECLINE"
+        private const val SOS_NOTIF_ID = 9415
 
         const val GEOFENCE_REQ_ID = "parknow_active_stall_geofence"
         const val GEOFENCE_REQ_ID_P2 = "parknow_active_stall_geofence_p2"
@@ -388,6 +392,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 val st2 = spotP2?.optString("status", "") ?: ""
                 val lat2 = when { spotP2 == null -> Double.NaN; !spotP2.isNull("lat") -> spotP2.optDouble("lat", Double.NaN); else -> spotP2.optDouble("latitude", Double.NaN) }
                 val lon2 = when { spotP2 == null -> Double.NaN; !spotP2.isNull("lon") -> spotP2.optDouble("lon", Double.NaN); else -> spotP2.optDouble("longitude", Double.NaN) }
+                val pendingSos = root.optJSONObject("pendingSos")
+                if (pendingSos != null) handler.post { maybeShowSosNotification(pendingSos) }
                 val p2Reason = root.optJSONObject("p2Privacy")?.optString("reason", "") ?: ""
                 val p2Hidden = (p2Reason == "OUTSIDE_MACRO")
                 val p2LocReq = (p2Reason == "LOCATION_REQUIRED")
@@ -988,6 +994,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 ACTION_SAVE_BT_P1 -> handleSaveBtAction(intent.getStringExtra("bt_mac"), intent.getStringExtra("bt_name"), slot = 1)
                 ACTION_SAVE_BT_P2 -> handleSaveBtAction(intent.getStringExtra("bt_mac"), intent.getStringExtra("bt_name"), slot = 2)
                 ACTION_IGNORE_BT -> handleIgnoreBtAction(intent.getStringExtra("bt_mac"))
+                ACTION_SOS_ETA_5 -> handleSosResponseAction("ETA_5", intent.getStringExtra("sos_request_id"), intent.getStringExtra("sos_spot_id"))
+                ACTION_SOS_ETA_15 -> handleSosResponseAction("ETA_15", intent.getStringExtra("sos_request_id"), intent.getStringExtra("sos_spot_id"))
+                ACTION_SOS_DECLINE -> handleSosResponseAction("DECLINE", intent.getStringExtra("sos_request_id"), intent.getStringExtra("sos_spot_id"))
             }
         }
     }
@@ -7215,6 +7224,86 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         } catch (_: Exception) {}
     }
 
+    private var lastShownSosRequestId: String? = null
+
+    private fun maybeShowSosNotification(sos: JSONObject) {
+        val reqId = sos.optString("requestId", "").trim()
+        if (reqId.isEmpty() || reqId == lastShownSosRequestId) return
+        lastShownSosRequestId = reqId
+        val spotId = if (sos.isNull("spotId")) "" else sos.opt("spotId")?.toString().orEmpty()
+        val title = sos.optString("title", "SOS Parcheggio nella tua zona").ifBlank { "SOS Parcheggio nella tua zona" }
+        val body = sos.optString("body", "Un automobilista cerca posto vicino alla tua auto.").ifBlank { "Un automobilista cerca posto vicino alla tua auto." }
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            fun makePi(code: Int, action: String): PendingIntent {
+                val it = Intent(action)
+                    .setPackage(packageName)
+                    .putExtra("sos_request_id", reqId)
+                    .putExtra("sos_spot_id", spotId)
+                return PendingIntent.getBroadcast(this, code, it, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            }
+            val notif = NotificationCompat.Builder(this, CHANNEL_ALERT)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .addAction(0, "Entro 5 min", makePi(9416, ACTION_SOS_ETA_5))
+                .addAction(0, "Entro 15 min", makePi(9417, ACTION_SOS_ETA_15))
+                .addAction(0, "Non parto", makePi(9418, ACTION_SOS_DECLINE))
+                .build()
+            nm.notify(SOS_NOTIF_ID, notif)
+        } catch (_: Exception) {}
+    }
+
+    private fun handleSosResponseAction(action: String, requestId: String?, spotId: String?) {
+        val reqId = requestId?.trim().orEmpty()
+        if (reqId.isEmpty()) return
+        try {
+            (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.cancel(SOS_NOTIF_ID)
+        } catch (_: Exception) {}
+        val userId = resolveActiveUserId()
+        if (userId.isBlank()) return
+        Thread {
+            try {
+                val payload = JSONObject().apply {
+                    put("userId", userId)
+                    put("requestId", reqId)
+                    if (!spotId.isNullOrBlank()) put("spotId", spotId)
+                    put("action", action)
+                }
+                val conn = (URL("https://parknow-api.onrender.com/api/parking/sos-respond").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    setRequestProperty("Content-Type", "application/json")
+                    doOutput = true
+                    connectTimeout = 5000
+                    readTimeout = 5000
+                }
+                conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                val respStr = try {
+                    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                    stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                } catch (_: Exception) { "" }
+                conn.disconnect()
+                val respObj = try { if (respStr.isNotBlank()) JSONObject(respStr) else null } catch (_: Exception) { null }
+                val toastMsg = when {
+                    respObj?.optBoolean("expired", false) == true -> "Richiesta SOS già conclusa, grazie!"
+                    code in 200..299 && action == "ETA_5" -> "SOS confermato: stima rilascio entro 5 min"
+                    code in 200..299 && action == "ETA_15" -> "SOS confermato: stima rilascio entro 15 min"
+                    code in 200..299 && action == "DECLINE" -> "Richiesta SOS ignorata (nessuna penalità)"
+                    else -> respObj?.optString("error", "")?.ifBlank { "Errore invio risposta SOS" } ?: "Errore invio risposta SOS"
+                }
+                handler.post {
+                    try {
+                        android.widget.Toast.makeText(applicationContext, toastMsg, android.widget.Toast.LENGTH_SHORT).show()
+                    } catch (_: Exception) {}
+                }
+            } catch (_: Exception) {}
+        }.start()
+    }
+
     private fun handleSaveWifiAction(ssid: String?, isHome: Boolean) {
         val clean = ssid?.replace("\"", "")?.trim()?.takeIf { it.isNotEmpty() } ?: return
         val key = if (isHome) "home_wifi_ssid" else "work_wifi_ssid"
@@ -7664,6 +7753,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                     val statusP2 = spotP2?.optString("status", "") ?: ""
                     val latP2 = when { spotP2 == null -> Double.NaN; !spotP2.isNull("lat") -> spotP2.optDouble("lat", Double.NaN); else -> spotP2.optDouble("latitude", Double.NaN) }
                     val lonP2 = when { spotP2 == null -> Double.NaN; !spotP2.isNull("lon") -> spotP2.optDouble("lon", Double.NaN); else -> spotP2.optDouble("longitude", Double.NaN) }
+                    val pendingSos = root.optJSONObject("pendingSos")
+                    if (pendingSos != null) handler.post { maybeShowSosNotification(pendingSos) }
                     val p2Privacy = root.optJSONObject("p2Privacy")
                     val p2Reason = p2Privacy?.optString("reason", "") ?: ""
                     val p2Hidden = (p2Reason == "OUTSIDE_MACRO")
@@ -8305,6 +8396,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             addAction(ACTION_SAVE_BT_P1)
             addAction(ACTION_SAVE_BT_P2)
             addAction(ACTION_IGNORE_BT)
+            addAction(ACTION_SOS_ETA_5)
+            addAction(ACTION_SOS_ETA_15)
+            addAction(ACTION_SOS_DECLINE)
         }
         ContextCompat.registerReceiver(this, internalReceiver, internalFilter, ContextCompat.RECEIVER_EXPORTED)
 
