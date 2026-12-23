@@ -1718,11 +1718,14 @@ app.post('/api/parking/release', async (req, res) => {
     if (isWrongCar) {
       activeScheduledReleases.delete(userId);
       activeApproachTracker.delete(userId);
-      if (spotId) {
-        activeScheduledReleases.delete(spotId);
-        activeApproachTracker.delete(spotId);
-        finalGraceGrantedSpots.delete(spotId); betaAutoLeavingSpots.delete(String(spotId)); pendingCountdownReleases.delete(String(spotId));
-      }
+      for (const sid of [spotId, revertedDeclaredSpotId]) {
+          if (!sid) continue;
+          activeScheduledReleases.delete(sid);
+          activeApproachTracker.delete(sid);
+          finalGraceGrantedSpots.delete(sid);
+          betaAutoLeavingSpots.delete(String(sid));
+          pendingCountdownReleases.delete(String(sid));
+        }
       let newBalance = null;
       if (wrongCarPenalty > 0) {
         newBalance = await ensureAndAdjustUserCredits(userId, -wrongCarPenalty, 'PENALTY_WRONG_CAR', spotId || revertedDeclaredSpotId);

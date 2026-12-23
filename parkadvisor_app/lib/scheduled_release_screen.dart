@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'scheduled_release_models.dart';
 
 class ScheduledReleaseEntryCard extends StatefulWidget {
@@ -222,6 +223,34 @@ class _ScheduledReleaseScreenState extends State<ScheduledReleaseScreen> with Si
     return Padding(padding: const EdgeInsets.only(top: 5), child: Text(pair.$1, style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: pair.$2)));
   }
 
+  Future<int?> _resolveSlotForScheduledRule(BuildContext ctx, {int? initialSlot}) async {
+    final prefs = await SharedPreferences.getInstance();
+    final hasP1 = prefs.getDouble('parked_lat') != null && prefs.getDouble('parked_lon') != null;
+    final p2Hidden = prefs.getBool('p2_hidden_by_privacy') ?? false;
+    final hasP2 = !p2Hidden && prefs.getDouble('parked_lat_p2') != null && prefs.getDouble('parked_lon_p2') != null;
+
+    if (!hasP1 && hasP2) return 2;
+    if (!(hasP1 && hasP2)) return initialSlot == 2 ? 2 : 1;
+
+    final p1Raw = (prefs.getString('car_p1_label') ?? 'Auto P1').trim();
+    final p2Raw = (prefs.getString('car_p2_label') ?? 'Auto P2').trim();
+    final p1Label = p1Raw.isEmpty ? 'Auto P1' : p1Raw;
+    final p2Label = p2Raw.isEmpty ? 'Auto P2' : p2Raw;
+
+    if (!ctx.mounted) return initialSlot == 2 ? 2 : 1;
+    return showDialog<int>(
+      context: ctx,
+      builder: (dCtx) => AlertDialog(
+        title: const Text('Quale auto vuoi rilasciare?'),
+        content: const Text('Nella macrogeofence risultano registrati sia P1 che P2. Seleziona lo slot per questa finestra programmata.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dCtx, 1), child: Text('P1 · $p1Label')),
+          ElevatedButton(onPressed: () => Navigator.pop(dCtx, 2), child: Text('P2 · $p2Label')),
+        ],
+      ),
+    );
+  }
+
   Future<void> _editToday({TodayRule? ex}) async {
     final def = DateTime.now().add(const Duration(minutes: 20));
     var sel = ex != null ? _parseT(ex.startTime) : TimeOfDay(hour: def.hour, minute: def.minute);
@@ -242,8 +271,10 @@ class _ScheduledReleaseScreenState extends State<ScheduledReleaseScreen> with Si
           SizedBox(width: double.infinity, child: ElevatedButton(style: ElevatedButton.styleFrom(backgroundColor: Colors.deepOrange, foregroundColor: Colors.white), onPressed: () async {
             final now = DateTime.now(), iso = ItalianHolidayCalendar.formatIsoDate(now);
             if (!ScheduledReleaseStore.computeStartDateTime(iso, hhMm).isAfter(now)) { setS(() => err = 'Scegli un orario successivo alle ${_fmtT(TimeOfDay.fromDateTime(now))}.'); return; }
-            final r = TodayRule(id: ex?.id ?? ScheduledReleaseRepository.generateRuleId('td'), enabled: true, validForDate: iso, label: ctrl.text.trim(), startTime: hhMm, createdAtEpochMs: now.millisecondsSinceEpoch);
-            Navigator.pop(ctx);
+            final chosenSlot = await _resolveSlotForScheduledRule(ctx, initialSlot: ex?.vehicleSlot ?? 1);
+            if (chosenSlot == null) return;
+            final r = TodayRule(id: ex?.id ?? ScheduledReleaseRepository.generateRuleId('td'), enabled: true, validForDate: iso, label: ctrl.text.trim(), startTime: hhMm, createdAtEpochMs: now.millisecondsSinceEpoch, vehicleSlot: chosenSlot);
+            if (ctx.mounted) Navigator.pop(ctx);
             await _persist(ScheduledReleaseStore(updatedAtEpochMs: now.millisecondsSinceEpoch, todayRules: [..._store.todayRules.where((x) => x.id != r.id), r], recurringRules: _store.recurringRules, dailyOccurrences: _store.dailyOccurrences), resetId: r.id);
           }, child: const Text('Salva finestra di oggi'))),
         ]),
@@ -284,8 +315,10 @@ class _ScheduledReleaseScreenState extends State<ScheduledReleaseScreen> with Si
           SizedBox(width: double.infinity, child: ElevatedButton(style: ElevatedButton.styleFrom(backgroundColor: Colors.indigo, foregroundColor: Colors.white), onPressed: () async {
             if (days.isEmpty) { setS(() => err = 'Seleziona almeno un giorno.'); return; }
             final nowMs = DateTime.now().millisecondsSinceEpoch;
-            final r = RecurringRule(id: ex?.id ?? ScheduledReleaseRepository.generateRuleId('rc'), enabled: ex?.enabled ?? true, label: ctrl.text.trim(), startTime: hhMm, daysOfWeek: days.toList()..sort(), dayTypePolicy: pol, createdAtEpochMs: ex?.createdAtEpochMs ?? nowMs);
-            Navigator.pop(ctx);
+            final chosenSlot = await _resolveSlotForScheduledRule(ctx, initialSlot: ex?.vehicleSlot ?? 1);
+            if (chosenSlot == null) return;
+            final r = RecurringRule(id: ex?.id ?? ScheduledReleaseRepository.generateRuleId('rc'), enabled: ex?.enabled ?? true, label: ctrl.text.trim(), startTime: hhMm, daysOfWeek: days.toList()..sort(), dayTypePolicy: pol, createdAtEpochMs: ex?.createdAtEpochMs ?? nowMs, vehicleSlot: chosenSlot);
+            if (ctx.mounted) Navigator.pop(ctx);
             await _persist(ScheduledReleaseStore(updatedAtEpochMs: nowMs, todayRules: _store.todayRules, recurringRules: [..._store.recurringRules.where((x) => x.id != r.id), r], dailyOccurrences: _store.dailyOccurrences), resetId: r.id);
           }, child: const Text('Salva regola ricorrente'))),
         ])),

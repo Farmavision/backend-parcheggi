@@ -2990,8 +2990,10 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         if (uid.isBlank()) return
         val src = if (hit.isConfirmed) "SCHEDULED_WINDOW_OPEN" else "SCHEDULED_WINDOW_UNCONFIRMED"
         val suffix = if (hit.isConfirmed) "open_conf" else "open_unconf"
+        val ruleSlot = ScheduledReleaseEngine.findRuleVehicleSlot(prefs, hit.ruleId)
         val body = JSONObject().apply {
             put("userId", uid)
+            put("vehicleSlot", ruleSlot)
             put("availableInMinutes", JSONObject.NULL)
             put("windowRemainingMinutes", windowRemMin)
             put("windowEndEpochMs", hit.effectiveEndEpochMs)
@@ -3064,10 +3066,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         prefs.edit().putBoolean("prompt_release", false).apply()
         cancelPromptNotification()
         cancelGracePeriodRearm()
-        activeTargetVehicleSlot = 1
-        declaredLeavingSlot = 1
+        val schedSlot = ScheduledReleaseEngine.findRuleVehicleSlot(prefs, hit.ruleId)
+        activeTargetVehicleSlot = schedSlot
+        declaredLeavingSlot = schedSlot
         clearReleasedTripGuard()
-        setDeclaredLeavingSlotPersisted(1)
+        setDeclaredLeavingSlotPersisted(schedSlot)
+        prefs.edit().putBoolean("p2_leaving_soon", schedSlot == 2).apply()
         isLeavingSoonActive = true
         isBetaAutoLeavingSoon = false
         isScheduledLeavingSoon = true
@@ -7086,7 +7090,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         isScheduledLeavingSoon = false
         clearScheduledStageOneState()
         resetBetaApproachState()
-        if (!wrongCarTaken && actualSlot == 1) {
+        if (!wrongCarTaken) {
             ScheduledReleaseEngine.consumeActiveWindowForManualRelease(this, prefs)
         }
         if (wrongCarTaken) {
@@ -7147,7 +7151,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             canSpatialRearmOnExit = false
             resetHomeExitSessionFlags()
             passedThroughStall = false
+            val lockedTripSlot = getPersistedTripReleasedSlot()
             activeTargetVehicleSlot = when {
+                !fromRemoteSync && (lockedTripSlot == 1 || lockedTripSlot == 2) -> lockedTripSlot
                 getParkedLatLonForSlot(1) != null -> 1
                 getParkedLatLonForSlot(2) != null && !prefs.getBoolean("p2_hidden_by_privacy", false) -> 2
                 else -> 1
@@ -8179,12 +8185,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             "https://parknow-api.onrender.com/api/parking/confirm-release"
         }
         val body = if (minutes <= 0) {
-            val fallbackHit = if (!wrongCarTaken && effSlot == 1 && prefs.getString(ScheduledReleaseEngine.ACTIVE_REL_ID_KEY, null).isNullOrBlank()) {
+            val fallbackHit = if (!wrongCarTaken && prefs.getString(ScheduledReleaseEngine.ACTIVE_REL_ID_KEY, null).isNullOrBlank()) {
                 ScheduledReleaseEngine.tryConsumeEligibleOccurrence(this, prefs)
             } else null
-            val actId = if (!wrongCarTaken && effSlot == 1) (prefs.getString(ScheduledReleaseEngine.ACTIVE_REL_ID_KEY, null) ?: fallbackHit?.ruleId) else null
-            val actType = if (!wrongCarTaken && effSlot == 1) (prefs.getString(ScheduledReleaseEngine.ACTIVE_RULE_TYPE_KEY, null) ?: fallbackHit?.ruleType) else null
-            val actOcc = if (!wrongCarTaken && effSlot == 1) (prefs.getString(ScheduledReleaseEngine.ACTIVE_OCC_KEY, null) ?: fallbackHit?.occurrenceKey) else null
+            val actId = if (!wrongCarTaken) (prefs.getString(ScheduledReleaseEngine.ACTIVE_REL_ID_KEY, null) ?: fallbackHit?.ruleId) else null
+            val actType = if (!wrongCarTaken) (prefs.getString(ScheduledReleaseEngine.ACTIVE_RULE_TYPE_KEY, null) ?: fallbackHit?.ruleType) else null
+            val actOcc = if (!wrongCarTaken) (prefs.getString(ScheduledReleaseEngine.ACTIVE_OCC_KEY, null) ?: fallbackHit?.occurrenceKey) else null
             if (!actId.isNullOrBlank()) {
                 isScheduledLeavingSoon = false
                 prefs.edit().remove(ScheduledReleaseEngine.ACTIVE_REL_ID_KEY).remove(ScheduledReleaseEngine.ACTIVE_RULE_TYPE_KEY).remove(ScheduledReleaseEngine.ACTIVE_OCC_KEY).apply()

@@ -156,10 +156,11 @@ class TodayRule {
   final String id, validForDate, label, startTime;
   final bool enabled;
   final int createdAtEpochMs;
-  const TodayRule({required this.id, required this.enabled, required this.validForDate, required this.label, required this.startTime, required this.createdAtEpochMs});
-  TodayRule copyWith({bool? enabled, String? label, String? startTime}) => TodayRule(id: id, enabled: enabled ?? this.enabled, validForDate: validForDate, label: label ?? this.label, startTime: startTime ?? this.startTime, createdAtEpochMs: createdAtEpochMs);
-  factory TodayRule.fromJson(Map<String, dynamic> j) => TodayRule(id: j['id']?.toString() ?? '', enabled: j['enabled'] == true, validForDate: j['validForDate']?.toString() ?? '', label: (j['label']?.toString() ?? '').trim(), startTime: j['startTime']?.toString() ?? '08:00', createdAtEpochMs: _asInt(j['createdAtEpochMs'], 0));
-  Map<String, dynamic> toJson() => {'id': id, 'enabled': enabled, 'validForDate': validForDate, 'label': label.length <= 24 ? label : label.substring(0, 24), 'startTime': startTime, 'createdAtEpochMs': createdAtEpochMs};
+  final int vehicleSlot;
+  const TodayRule({required this.id, required this.enabled, required this.validForDate, required this.label, required this.startTime, required this.createdAtEpochMs, this.vehicleSlot = 1});
+  TodayRule copyWith({bool? enabled, String? label, String? startTime, int? vehicleSlot}) => TodayRule(id: id, enabled: enabled ?? this.enabled, validForDate: validForDate, label: label ?? this.label, startTime: startTime ?? this.startTime, createdAtEpochMs: createdAtEpochMs, vehicleSlot: vehicleSlot ?? this.vehicleSlot);
+  factory TodayRule.fromJson(Map<String, dynamic> j) => TodayRule(id: j['id']?.toString() ?? '', enabled: j['enabled'] == true, validForDate: j['validForDate']?.toString() ?? '', label: (j['label']?.toString() ?? '').trim(), startTime: j['startTime']?.toString() ?? '08:00', createdAtEpochMs: _asInt(j['createdAtEpochMs'], 0), vehicleSlot: _asInt(j['vehicleSlot'], 1) == 2 ? 2 : 1);
+  Map<String, dynamic> toJson() => {'id': id, 'enabled': enabled, 'validForDate': validForDate, 'label': label.length <= 24 ? label : label.substring(0, 24), 'startTime': startTime, 'createdAtEpochMs': createdAtEpochMs, 'vehicleSlot': vehicleSlot == 2 ? 2 : 1};
 }
 
 class RecurringRule {
@@ -167,13 +168,14 @@ class RecurringRule {
   final bool enabled;
   final List<int> daysOfWeek;
   final int createdAtEpochMs;
-  const RecurringRule({required this.id, required this.enabled, required this.label, required this.startTime, required this.daysOfWeek, required this.dayTypePolicy, required this.createdAtEpochMs});
-  RecurringRule copyWith({bool? enabled}) => RecurringRule(id: id, enabled: enabled ?? this.enabled, label: label, startTime: startTime, daysOfWeek: daysOfWeek, dayTypePolicy: dayTypePolicy, createdAtEpochMs: createdAtEpochMs);
+  final int vehicleSlot;
+  const RecurringRule({required this.id, required this.enabled, required this.label, required this.startTime, required this.daysOfWeek, required this.dayTypePolicy, required this.createdAtEpochMs, this.vehicleSlot = 1});
+  RecurringRule copyWith({bool? enabled, int? vehicleSlot}) => RecurringRule(id: id, enabled: enabled ?? this.enabled, label: label, startTime: startTime, daysOfWeek: daysOfWeek, dayTypePolicy: dayTypePolicy, createdAtEpochMs: createdAtEpochMs, vehicleSlot: vehicleSlot ?? this.vehicleSlot);
   factory RecurringRule.fromJson(Map<String, dynamic> j) {
     final d = ((j['daysOfWeek'] is List) ? (j['daysOfWeek'] as List) : const []).map((e) => _asInt(e, 0)).where((x) => x >= 1 && x <= 7).toSet().toList()..sort();
-    return RecurringRule(id: j['id']?.toString() ?? '', enabled: j['enabled'] == true, label: (j['label']?.toString() ?? '').trim(), startTime: j['startTime']?.toString() ?? '08:00', daysOfWeek: d.isEmpty ? [1,2,3,4,5] : d, dayTypePolicy: _normPolicy(j['dayTypePolicy']?.toString()), createdAtEpochMs: _asInt(j['createdAtEpochMs'], 0));
+    return RecurringRule(id: j['id']?.toString() ?? '', enabled: j['enabled'] == true, label: (j['label']?.toString() ?? '').trim(), startTime: j['startTime']?.toString() ?? '08:00', daysOfWeek: d.isEmpty ? [1,2,3,4,5] : d, dayTypePolicy: _normPolicy(j['dayTypePolicy']?.toString()), createdAtEpochMs: _asInt(j['createdAtEpochMs'], 0), vehicleSlot: _asInt(j['vehicleSlot'], 1) == 2 ? 2 : 1);
   }
-  Map<String, dynamic> toJson() => {'id': id, 'enabled': enabled, 'label': label.length <= 24 ? label : label.substring(0, 24), 'startTime': startTime, 'daysOfWeek': daysOfWeek, 'dayTypePolicy': dayTypePolicy, 'createdAtEpochMs': createdAtEpochMs};
+  Map<String, dynamic> toJson() => {'id': id, 'enabled': enabled, 'label': label.length <= 24 ? label : label.substring(0, 24), 'startTime': startTime, 'daysOfWeek': daysOfWeek, 'dayTypePolicy': dayTypePolicy, 'createdAtEpochMs': createdAtEpochMs, 'vehicleSlot': vehicleSlot == 2 ? 2 : 1};
 }
 
 class DailyOccurrence {

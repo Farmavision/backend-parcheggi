@@ -123,6 +123,21 @@ object ScheduledReleaseEngine {
         return ""
     }
 
+    fun findRuleVehicleSlot(prefs: SharedPreferences, ruleId: String): Int {
+        val raw = prefs.getString(STORE_KEY, null) ?: return 1
+        val root = try { JSONObject(raw) } catch (_: Exception) { return 1 }
+        for (arrName in listOf("todayRules", "recurringRules")) {
+            val arr = root.optJSONArray(arrName) ?: continue
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.optString("id") == ruleId) {
+                    return if (obj.optInt("vehicleSlot", 1) == 2) 2 else 1
+                }
+            }
+        }
+        return 1
+    }
+
     @Synchronized
     fun reconcileAndSchedule(ctx: Context, prefs: SharedPreferences = FixedWifiMonitorService.getPrefs(ctx)) {
         val raw = prefs.getString(STORE_KEY, null)
