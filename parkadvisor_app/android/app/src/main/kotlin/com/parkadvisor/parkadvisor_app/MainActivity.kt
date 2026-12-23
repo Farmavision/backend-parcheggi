@@ -19,11 +19,44 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import android.speech.tts.TextToSpeech
+import java.util.Locale
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
     private var bgChannel: MethodChannel? = null
     private var pendingBtPermResult: MethodChannel.Result? = null
+    private var ttsEngine: TextToSpeech? = null
+    private var ttsReady: Boolean = false
+    private var pendingTtsText: String? = null
+
+    private fun speakAnnouncement(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        if (ttsEngine == null) {
+            pendingTtsText = clean
+            ttsEngine = TextToSpeech(applicationContext) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    val langRes = ttsEngine?.setLanguage(Locale.ITALIAN)
+                    if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                        ttsEngine?.setLanguage(Locale.getDefault())
+                    }
+                    ttsReady = true
+                    val queued = pendingTtsText
+                    pendingTtsText = null
+                    if (!queued.isNullOrEmpty()) {
+                        ttsEngine?.speak(queued, TextToSpeech.QUEUE_FLUSH, null, "parkadvisor_spot_${System.currentTimeMillis()}")
+                    }
+                }
+            }
+            return
+        }
+        if (ttsReady) {
+            ttsEngine?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "parkadvisor_spot_${System.currentTimeMillis()}")
+        } else {
+            pendingTtsText = clean
+        }
+    }
     private val REQ_BT_PERMISSIONS = 4409
 
     private fun ensureBluetoothPermissions(result: MethodChannel.Result?) {
@@ -382,12 +415,24 @@ class MainActivity : FlutterActivity() {
                     sendBroadcast(Intent(FixedWifiMonitorService.ACTION_DETACH_COTRAVEL).setPackage(packageName))
                     result.success(true)
                 }
+                "speakAnnouncement" -> {
+                    val text = (call.arguments as? Map<*, *>)?.get("text")?.toString()?.trim().orEmpty()
+                    if (text.isNotEmpty()) speakAnnouncement(text)
+                    result.success(true)
+                }
                 else -> result.notImplemented()
             }
         }
     }
 
     override fun onDestroy() {
+        try {
+            ttsEngine?.stop()
+            ttsEngine?.shutdown()
+        } catch (_: Exception) {}
+        ttsEngine = null
+        ttsReady = false
+        pendingTtsText = null
         FixedWifiMonitorService.uiStateListener = null
         bgChannel = null
         super.onDestroy()

@@ -106,6 +106,18 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
   ParkingCompatibilityConfig _parkingConfig = const ParkingCompatibilityConfig();
   int _compatFilterMode = 0; // 0 = tutti (default), 1 = verde+giallo, 2 = solo verde
   bool _blinkAltPhase = false;
+  static const MethodChannel _ttsChannel = MethodChannel('parknow/bg_service');
+  final Set<String> _knownSpotIds = <String>{};
+  bool _hasCompletedInitialSpotLoad = false;
+  DateTime? _lastVoiceAlertAt;
+
+  Future<void> _announceNewSpotAvailable() async {
+    try {
+      await _ttsChannel.invokeMethod('speakAnnouncement', {
+        'text': 'Nuovo parcheggio disponibile!',
+      });
+    } catch (_) {}
+  }
 
   @override
   void initState() {
@@ -247,6 +259,37 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
           });
         }
         final spots = body['spots'] as List<dynamic>? ?? [];
+        final incomingIds = <String>{};
+        for (final raw in spots) {
+          if (raw is Map) {
+            final idStr = raw['id']?.toString().trim() ?? '';
+            if (idStr.isNotEmpty) {
+              incomingIds.add(idStr);
+            } else if (raw['latitude'] != null && raw['longitude'] != null) {
+              incomingIds.add('${raw['latitude']}_${raw['longitude']}');
+            }
+          }
+        }
+        bool hasNewSpot = false;
+        if (!_hasCompletedInitialSpotLoad) {
+          _knownSpotIds.addAll(incomingIds);
+          _hasCompletedInitialSpotLoad = true;
+        } else {
+          for (final id in incomingIds) {
+            if (!_knownSpotIds.contains(id)) {
+              hasNewSpot = true;
+              break;
+            }
+          }
+          _knownSpotIds.addAll(incomingIds);
+        }
+        if (hasNewSpot) {
+          final now = DateTime.now();
+          if (_lastVoiceAlertAt == null || now.difference(_lastVoiceAlertAt!).inSeconds >= 6) {
+            _lastVoiceAlertAt = now;
+            _announceNewSpotAvailable();
+          }
+        }
         setState(() {
           _spotsFetchedAt = DateTime.now();
           _spots = spots;
