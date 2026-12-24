@@ -312,7 +312,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (!mounted) return;
     if (_sensorEngine.departureCountdownActive && !_isDepartureAlertOpen) {
       _isDepartureAlertOpen = true;
-      SystemSound.play(SystemSoundType.alert);
       HapticFeedback.heavyImpact();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || !_sensorEngine.departureCountdownActive) {
@@ -339,6 +338,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       final rem = _sensorEngine.departureCountdownSec.clamp(0, total);
                       final progress = total > 0 ? rem / total : 0.0;
                       final srcLabel = _departureSourceLabel(_sensorEngine.departureTriggerSource);
+                      final isL2OptIn = _sensorEngine.departurePromptMode == 'L2_OPT_IN_YES_ONLY';
                       return Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 32),
                         child: Column(
@@ -401,26 +401,51 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                       ),
                                     ),
                                   ),
-                                  Column(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Text(
-                                        '$rem',
-                                        style: const TextStyle(color: Colors.white, fontSize: 64, fontWeight: FontWeight.w900),
+                                  if (isL2OptIn)
+                                    SizedBox(
+                                      width: 156,
+                                      height: 156,
+                                      child: ElevatedButton(
+                                        style: ElevatedButton.styleFrom(
+                                          shape: const CircleBorder(),
+                                          backgroundColor: Colors.green.shade600,
+                                          foregroundColor: Colors.white,
+                                          elevation: 8,
+                                        ),
+                                        onPressed: () async {
+                                          await _sensorEngine.confirmUserInCarFromPrompt();
+                                        },
+                                        child: Column(
+                                          mainAxisAlignment: MainAxisAlignment.center,
+                                          children: [
+                                            const Text('SÌ', style: TextStyle(fontSize: 38, fontWeight: FontWeight.w900)),
+                                            Text('${rem}s', style: const TextStyle(fontSize: 14, color: Colors.white70)),
+                                          ],
+                                        ),
                                       ),
-                                      const Text(
-                                        'secondi',
-                                        style: TextStyle(color: Colors.white60, fontSize: 15, letterSpacing: 1.1),
-                                      ),
-                                    ],
-                                  ),
+                                    )
+                                  else
+                                    Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          '$rem',
+                                          style: const TextStyle(color: Colors.white, fontSize: 64, fontWeight: FontWeight.w900),
+                                        ),
+                                        const Text(
+                                          'secondi',
+                                          style: TextStyle(color: Colors.white60, fontSize: 15, letterSpacing: 1.1),
+                                        ),
+                                      ],
+                                    ),
                                 ],
                               ),
                             ),
-                            Column(
-                              children: [
-                                const Text(
-                                  'Non sei in auto? Premi il tasto qui sotto per annullare:',
+                            if (!isL2OptIn)
+                              Column(
+                                children: [
+                                  const Text(
+                                    'Non sei in auto? Premi il tasto qui sotto per annullare:',
                                   style: TextStyle(color: Colors.white60, fontSize: 13),
                                   textAlign: TextAlign.center,
                                 ),

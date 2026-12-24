@@ -115,6 +115,7 @@ class SensorFusionEngine extends ChangeNotifier {
   bool departureCountdownActive = false;
   int departureCountdownSec = 0;
   String departureTriggerSource = '';
+  String departurePromptMode = 'L3_COUNTDOWN';
   int anchoredPendingSteps = 0;
   bool isHighAccuracyGpsActive = false;
   int gpsWindowRemainingSec = 0;
@@ -606,6 +607,7 @@ class SensorFusionEngine extends ChangeNotifier {
     departureCountdownActive = snap['departureCountdownActive'] == true;
     departureCountdownSec = (snap['departureCountdownSec'] as num?)?.toInt() ?? 0;
     departureTriggerSource = (snap['departureTriggerSource'] as String?) ?? '';
+    departurePromptMode = (snap['departurePromptMode'] as String?) ?? 'L3_COUNTDOWN';
     final nativeDist = (snap['distanceFromCarM'] as num?)?.toDouble();
     if (nativeDist != null) distanceFromCarMeters = nativeDist;
     else if (snap['hasParked'] == false) distanceFromCarMeters = null;

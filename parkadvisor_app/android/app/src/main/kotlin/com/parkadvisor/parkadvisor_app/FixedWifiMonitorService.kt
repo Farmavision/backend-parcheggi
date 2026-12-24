@@ -3,6 +3,7 @@ package com.parkadvisor.parkadvisor_app
 import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
+import android.speech.tts.TextToSpeech
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
@@ -247,6 +248,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private var departureCountdownRunnable: Runnable? = null
     private var departureCountdownEndElapsedMs: Long = 0L
     private var departureCountdownWakeLock: android.os.PowerManager.WakeLock? = null
+    private var serviceTts: TextToSpeech? = null
+    private var serviceTtsReady: Boolean = false
+    private var pendingServiceTtsText: String? = null
     private var btDisconnectDebounceRunnable: Runnable? = null
     private var btDisconnectPendingSlot: Int = 0
     private var btDisconnectCurbSnapshot: Location? = null
@@ -1253,6 +1257,13 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         cleanupCoTravelTimersAndGps()
         stopPassiveInCarLocation()
         stopParkingCaptureSession()
+        try {
+            serviceTts?.stop()
+            serviceTts?.shutdown()
+        } catch (_: Exception) {}
+        serviceTts = null
+        serviceTtsReady = false
+        pendingServiceTtsText = null
         updateDynamicAccelerometerRegistration(shouldListen = false)
         stepStoppedRunnable?.let { handler.removeCallbacks(it) }
         anchoredStepResetRunnable?.let { handler.removeCallbacks(it) }
@@ -1371,6 +1382,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             "departureCountdownActive" to (departureCountdownRemainingSec > 0),
             "departureCountdownSec" to departureCountdownRemainingSec,
             "departureTriggerSource" to departureTriggerSource,
+            "departurePromptMode" to if (getUserLevel() == 2) "L2_OPT_IN_YES_ONLY" else "L3_COUNTDOWN",
             "notifDepartureTitle" to getNotifText("departure_countdown", "title", "Il sistema ha rilevato la ripartenza"),
             "notifDepartureBody" to getNotifText("departure_countdown", "body", "Conferma automatica tra {sec}s • Premi NEGA se non sei in auto."),
             "notifReleaseTitle" to if (lastReleasePromptIsHomeExit) getNotifText("home_exit_release", "title", "Stai andando a prendere l'auto?") else getNotifText("geofence_release", "title", "Stai lasciando il parcheggio?"),
@@ -2271,8 +2283,36 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         handler.postDelayed(checkRun, 240L)
     }
 
+    private fun speakServiceAnnouncement(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        if (serviceTts == null) {
+            pendingServiceTtsText = clean
+            serviceTts = TextToSpeech(applicationContext) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    val langRes = serviceTts?.setLanguage(java.util.Locale.ITALIAN)
+                    if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                        serviceTts?.setLanguage(java.util.Locale.getDefault())
+                    }
+                    serviceTtsReady = true
+                    val queued = pendingServiceTtsText
+                    pendingServiceTtsText = null
+                    if (!queued.isNullOrEmpty()) {
+                        serviceTts?.speak(queued, TextToSpeech.QUEUE_FLUSH, null, "parkadvisor_cd_${System.currentTimeMillis()}")
+                    }
+                }
+            }
+            return
+        }
+        if (serviceTtsReady) {
+            serviceTts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "parkadvisor_cd_${System.currentTimeMillis()}")
+        } else {
+            pendingServiceTtsText = clean
+        }
+    }
+
     private fun wakeScreenForDepartureAlert() {
-        startUrgentAlertSound(totalDurationMs = 4_100L, isDepartureCountdown = true)
+        triggerStrongUrgentVibration()
         if (isAppInForeground) return
         try {
             val prevWl = departureAlertWakeLock
@@ -2650,7 +2690,13 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         startPassiveInCarLocation()
         transitionUserState(STATE_IN_CAR)
 
-        if (getUserLevel() < 3) {
+        val userLvl = getUserLevel()
+        if (userLvl < 2) {
+            inCarDepartureConfirmedForSession = true
+            persistAndBroadcastState(forceNotification = false)
+            return
+        }
+        if (userLvl == 2 && (!hasActiveParking() || !shouldExecuteAutoDepartureOnActiveParking())) {
             inCarDepartureConfirmedForSession = true
             persistAndBroadcastState(forceNotification = false)
             return
@@ -2681,7 +2727,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             baseCountdown
         }
         departureCountdownEndElapsedMs = SystemClock.elapsedRealtime() + (departureCountdownRemainingSec * 1000L)
-        if (hasActiveParking() && isAutoShareEnabled() && !isOnFixedWifi()) {
+        if (userLvl >= 3 && hasActiveParking() && isAutoShareEnabled() && !isOnFixedWifi()) {
             val preSlot = when {
                 declaredLeavingSlot == 1 || declaredLeavingSlot == 2 -> declaredLeavingSlot
                 else -> resolveActualDepartingSlot()
@@ -2714,6 +2760,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         acquireDepartureCountdownWakeLock((departureCountdownRemainingSec + 15) * 1000L)
         logDeviceTrace("DEV_CD_START", source.uppercase(), mapOf("sec" to departureCountdownRemainingSec, "btConn" to isCarBtConnected, "btSlot" to connectedCarBtSlot, "charging" to isDeviceCharging, "leavingSoon" to isLeavingSoonActive, "activeSlot" to activeTargetVehicleSlot, "declSlot" to declaredLeavingSlot, "spd" to getRecentVehicleSpeedKmh()))
         wakeScreenForDepartureAlert()
+        val ttsPhrase = if (userLvl == 2) {
+            "Rilevata ripartenza, vuoi condividere il parcheggio?"
+        } else {
+            "Rilevata ripartenza, condivisione automatica in corso. Premi nega se non sei in auto."
+        }
+        speakServiceAnnouncement(ttsPhrase)
         showDepartureCountdownNotification(departureCountdownRemainingSec, isInitial = true)
         persistAndBroadcastState(forceNotification = true)
 
@@ -2727,7 +2779,14 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 val remMs = departureCountdownEndElapsedMs - SystemClock.elapsedRealtime()
                 departureCountdownRemainingSec = if (remMs <= 250L) 0 else ((remMs + 999L) / 1000L).toInt()
                 if (departureCountdownRemainingSec <= 0) {
-                    completeDepartureCountdownAutoAccept()
+                    if (getUserLevel() == 2) {
+                        handleUserDenyInCarFromNotif()
+                        if (isCarBtConnected || getRecentVehicleSpeedKmh() >= 10.0f) {
+                            transitionUserState(STATE_IN_CAR)
+                        }
+                    } else {
+                        completeDepartureCountdownAutoAccept()
+                    }
                 } else {
                     showDepartureCountdownNotification(departureCountdownRemainingSec, isInitial = false)
                     uiStateListener?.invoke(buildSnapshotMap())
@@ -5239,7 +5298,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         val dist = res[0]
         lastDistanceFromCarMeters = dist
         if (dist <= 30f) passedThroughStall = true
-        if (passedThroughStall && isCarBtConnected && !btDeniedUntilDisconnect &&
+        if (getUserLevel() >= 3 && isAutoShareEnabled() &&
+            passedThroughStall && isCarBtConnected && !btDeniedUntilDisconnect &&
             departureCountdownRemainingSec <= 0 && inCarDepartureConfirmedForSession && dist > 15f &&
             shouldExecuteAutoDepartureOnActiveParking()) {
             completeAutomaticVehicleDeparture(); return
@@ -8424,10 +8484,22 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 .setOngoing(true)
                 .setAutoCancel(false)
                 .setOnlyAlertOnce(!isInitial)
+                .setSilent(true)
                 .setContentIntent(fullScreenPi)
                 .setFullScreenIntent(fullScreenPi, true)
-                .addAction(0, "NEGA", denyPi)
-                .addAction(0, "APRI", fullScreenPi)
+            if (getUserLevel() == 2) {
+                val yesPi = PendingIntent.getBroadcast(
+                    this,
+                    47,
+                    Intent(ACTION_CONFIRM_IN_CAR).setPackage(packageName),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                builder.addAction(0, "SÌ, CONDIVIDI", yesPi)
+                    .addAction(0, "APRI", fullScreenPi)
+            } else {
+                builder.addAction(0, "NEGA", denyPi)
+                    .addAction(0, "APRI", fullScreenPi)
+            }
 
             (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
                 .notify(IN_CAR_PROMPT_NOTIF_ID, builder.build())
