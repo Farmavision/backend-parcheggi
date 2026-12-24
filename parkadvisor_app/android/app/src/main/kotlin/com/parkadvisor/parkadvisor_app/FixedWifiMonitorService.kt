@@ -203,6 +203,17 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private var promptShownForCurrentSession = false
     private var homeExitPromptShownForSession = false
     private var lastHomeExitPromptMs = 0L
+    // [L3_OUTCASA_APPROACHING_V1]
+    private var outCasaMonitorActive = false
+    private var outCasaStartMs = 0L
+    private var outCasaTimeoutRunnable: Runnable? = null
+    private var outCasaLocationCallback: LocationCallback? = null
+    private val outCasaBaseDist = mutableMapOf<Int, Float>()
+    private val outCasaMinDist = mutableMapOf<Int, Float>()
+    private val outCasaPrevDist = mutableMapOf<Int, Float>()
+    private val outCasaConsecDec = mutableMapOf<Int, Int>()
+    private val outCasaLastMoveMs = mutableMapOf<Int, Long>()
+    private val outCasaApproachingSlots = mutableSetOf<Int>()
     private var awaitingGeofenceExitBeforeTrigger2 = false
     private var wasOutsideGeofenceAfterHomeExit = false
     private var canSpatialRearmOnExit = false
@@ -3321,7 +3332,179 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             return
         }
         if (isScheduledWindowPinActive) return
+        if (getUserLevel() == 3) {
+            startOutCasaApproachMonitor(checkedLoc)
+            return
+        }
         dispatchHomeExitReleasePromptNow(checkedLoc)
+    }
+
+    private fun postApproachingStateAsync(slot: Int, active: Boolean, ttlSec: Int = 180) {
+        val baseUrl = prefs.getString("backend_base_url", null)?.trim()?.trimEnd('/') ?: return
+        val uid = prefs.getString("user_id", null)?.trim() ?: return
+        if (baseUrl.isEmpty() || uid.isEmpty()) return
+        Thread {
+            try {
+                val ep = if (active) "/api/parking/approaching" else "/api/parking/approaching-cancel"
+                val conn = (java.net.URL(baseUrl + ep).openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 5000
+                    readTimeout = 5000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                }
+                val payload = org.json.JSONObject().apply {
+                    put("userId", uid)
+                    put("vehicleSlot", slot)
+                    if (active) put("ttlSec", ttlSec)
+                }.toString()
+                conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+                conn.responseCode
+                conn.disconnect()
+            } catch (_: Exception) {}
+        }.start()
+    }
+
+    private fun stopOutCasaApproachMonitor(cancelRemoteApproaching: Boolean = false) {
+        outCasaTimeoutRunnable?.let { handler.removeCallbacks(it) }
+        outCasaTimeoutRunnable = null
+        outCasaLocationCallback?.let {
+            try { fusedLocationClient.removeLocationUpdates(it) } catch (_: Exception) {}
+        }
+        outCasaLocationCallback = null
+        if (cancelRemoteApproaching && outCasaApproachingSlots.isNotEmpty()) {
+            for (s in outCasaApproachingSlots.toList()) {
+                postApproachingStateAsync(s, active = false)
+            }
+        }
+        outCasaMonitorActive = false
+        outCasaBaseDist.clear()
+        outCasaMinDist.clear()
+        outCasaPrevDist.clear()
+        outCasaConsecDec.clear()
+        outCasaLastMoveMs.clear()
+        outCasaApproachingSlots.clear()
+    }
+
+    private fun startOutCasaApproachMonitor(initialLoc: Location?) {
+        if (isOnFixedWifi() || isLeavingSoonActive || !hasActiveParking()) return
+        stopOutCasaApproachMonitor(cancelRemoteApproaching = false)
+        val tgpsSec = prefs.getInt("tgps_outcasa_sec", 25).coerceIn(5, 60)
+        val warmupMs = prefs.getInt("gps_outcasa_warmup_sec", 4).coerceIn(2, 10) * 1000L
+        val maxAccM = prefs.getInt("gps_outcasa_max_acc_m", 20).coerceIn(10, 35).toFloat()
+        val minDeltaM = prefs.getInt("d_avvicinamento_min_m", 18).coerceIn(10, 35).toFloat()
+        val minConsec = prefs.getInt("n_fix_avvicinamento_consec", 3).coerceIn(2, 5)
+        val maxDistM = prefs.getInt("d_max_outcasa_m", 600).coerceIn(200, 1200).toFloat()
+        val geoR = prefs.getInt("r_geofence_prerilascio_m", 100).coerceIn(60, 150).toFloat()
+        val doorM = prefs.getInt("d_sotto_portone_m", 35).coerceIn(20, 50).toFloat()
+        val under100DeltaM = prefs.getInt("d_avvicinamento_sotto100_m", 12).coerceIn(8, 20).toFloat()
+        val ttlSec = prefs.getInt("ttl_approaching_sec", 180).coerceIn(90, 300)
+        val awayCancelM = prefs.getInt("d_allontanamento_cancel_m", 15).coerceIn(10, 30).toFloat()
+        val stillCancelMs = prefs.getInt("t_fermo_cancel_sec", 30).coerceIn(15, 60) * 1000L
+
+        val slots = mutableListOf<Pair<Int, Pair<Double, Double>>>()
+        getParkedLatLonForSlot(1)?.let { slots.add(1 to it) }
+        if (!prefs.getBoolean("p2_hidden_by_privacy", false)) {
+            getParkedLatLonForSlot(2)?.let { slots.add(2 to it) }
+        }
+        if (slots.isEmpty()) return
+
+        if (initialLoc != null && initialLoc.accuracy <= maxAccM) {
+            for ((slot, coords) in slots) {
+                val d0 = distanceMetersBetween(initialLoc.latitude, initialLoc.longitude, coords.first, coords.second)
+                if (d0 <= doorM) {
+                    activeTargetVehicleSlot = slot
+                    dispatchHomeExitReleasePromptNow(initialLoc)
+                    return
+                }
+            }
+        }
+
+        outCasaMonitorActive = true
+        outCasaStartMs = System.currentTimeMillis()
+        val cb = object : LocationCallback() {
+            override fun onLocationResult(result: LocationResult) {
+                if (!outCasaMonitorActive || isOnFixedWifi() || isLeavingSoonActive) {
+                    stopOutCasaApproachMonitor(cancelRemoteApproaching = true)
+                    return
+                }
+                val loc = result.lastLocation ?: return
+                if (loc.accuracy > maxAccM) return
+                val now = System.currentTimeMillis()
+                if ((now - outCasaStartMs) < warmupMs) return
+
+                for ((slot, coords) in slots) {
+                    val d = distanceMetersBetween(loc.latitude, loc.longitude, coords.first, coords.second)
+                    if (d > maxDistM) continue
+                    val d0 = outCasaBaseDist.getOrPut(slot) { d }
+                    val prevD = outCasaPrevDist[slot] ?: d
+                    val minD = minOf(outCasaMinDist[slot] ?: d, d)
+                    outCasaMinDist[slot] = minD
+                    outCasaPrevDist[slot] = d
+
+                    if (d <= doorM) {
+                        activeTargetVehicleSlot = slot
+                        stopOutCasaApproachMonitor(cancelRemoteApproaching = false)
+                        dispatchHomeExitReleasePromptNow(loc)
+                        return
+                    }
+
+                    if (d < prevD - 1.5f) {
+                        outCasaConsecDec[slot] = (outCasaConsecDec[slot] ?: 0) + 1
+                        outCasaLastMoveMs[slot] = now
+                    } else if (d > prevD + 2.0f) {
+                        outCasaConsecDec[slot] = 0
+                    }
+                    val consec = outCasaConsecDec[slot] ?: 0
+                    val delta = d0 - d
+
+                    if (d0 <= geoR) {
+                        if (delta >= under100DeltaM && consec >= 2) {
+                            activeTargetVehicleSlot = slot
+                            stopOutCasaApproachMonitor(cancelRemoteApproaching = false)
+                            dispatchHomeExitReleasePromptNow(loc)
+                            return
+                        }
+                    } else {
+                        if (!outCasaApproachingSlots.contains(slot) && delta >= minDeltaM && consec >= minConsec) {
+                            outCasaApproachingSlots.add(slot)
+                            outCasaLastMoveMs[slot] = now
+                            postApproachingStateAsync(slot, active = true, ttlSec = ttlSec)
+                        }
+                        if (outCasaApproachingSlots.contains(slot)) {
+                            if (d <= geoR) {
+                                activeTargetVehicleSlot = slot
+                                stopOutCasaApproachMonitor(cancelRemoteApproaching = false)
+                                dispatchHomeExitReleasePromptNow(loc)
+                                return
+                            }
+                            val lastMove = outCasaLastMoveMs[slot] ?: now
+                            if ((d - minD) >= awayCancelM || (now - lastMove) >= stillCancelMs) {
+                                outCasaApproachingSlots.remove(slot)
+                                postApproachingStateAsync(slot, active = false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        outCasaLocationCallback = cb
+        try {
+            val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 2000L)
+                .setMinUpdateIntervalMillis(1500L)
+                .build()
+            fusedLocationClient.requestLocationUpdates(req, cb, Looper.getMainLooper())
+        } catch (_: Exception) {
+            stopOutCasaApproachMonitor(cancelRemoteApproaching = false)
+            return
+        }
+        val timeoutRun = Runnable {
+            if (outCasaMonitorActive && outCasaApproachingSlots.isEmpty()) {
+                stopOutCasaApproachMonitor(cancelRemoteApproaching = false)
+            }
+        }
+        outCasaTimeoutRunnable = timeoutRun
+        handler.postDelayed(timeoutRun, tgpsSec * 1000L)
     }
 
     private fun triggerHomeExitReleasePrompt() {

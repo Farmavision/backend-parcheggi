@@ -458,6 +458,10 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
         if (raw['status'] == 'RELEASING') {
           return;
         }
+        if (raw['status'] == 'APPROACHING' || raw['isApproaching'] == true) {
+          _showScheduledPinBanner(false, raw['pinBannerMsg']?.toString() ?? "In aggiornamento: l'utente si sta avvicinando al parcheggio");
+          return;
+        }
         if (raw['status'] == 'LEAVING_SOON') {
           final bool isSosEst = raw['isSosEstimate'] == true;
           final int? rEta = (raw['availableInMinutes'] as num?)?.toInt();
@@ -615,6 +619,7 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
         continue;
       }
 
+      final bool isApproaching = spot['status'] == 'APPROACHING' || spot['isApproaching'] == true;
       final bool isLeaving = spot['status'] == 'LEAVING_SOON';
       final int? rawEta = (spot['availableInMinutes'] as num?)?.toInt();
       final bool isSosEst = spot['isSosEstimate'] == true;
@@ -625,6 +630,9 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
       final bool winConfirmed = spot['windowConfirmed'] != false;
       if (isReleasing) {
         spotBadge = _SyncingSpotBadge(key: ValueKey('sync_${spot['id']}'), color: comp.color);
+        zBucket = 1;
+      } else if (isApproaching) {
+        spotBadge = _SyncingSpotBadge(key: ValueKey('appr_${spot['id']}'), color: comp.color);
         zBucket = 1;
       } else if (isLeaving && isSosEst) {
           spotBadge = _SyncingSpotBadge(key: ValueKey('sos_${spot['id']}'), color: comp.color, estimateMinutes: sosEstMin);
