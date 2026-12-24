@@ -1477,7 +1477,7 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
               _carPosP1 = null;
             }
             _p1LeavingSoon = nextP1Leaving;
-            _p1EtaMin = nextP1Eta;
+            _p1EtaMin = nextP1Leaving ? nextP1Eta : null;
 
             final int effectiveLvl = (prefsForLvl.getInt('user_level') ?? UserIdentity.userLevelNotifier.value).clamp(1, 3);
             _userLevel = effectiveLvl;
@@ -1486,7 +1486,7 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
             _hasSecondaryCar = _allowP2 && nextHasSec;
             _carPosP2 = _allowP2 ? nextP2 : null;
             _p2LeavingSoon = _allowP2 && nextP2Leaving;
-            _p2EtaMin = _allowP2 ? nextP2Eta : null;
+            _p2EtaMin = (_allowP2 && nextP2Leaving) ? nextP2Eta : null;
             _p2PrivacyHidden = _allowP2 && nextPrivacyHidden;
             if (priv != null) {
               final mr = (priv['macroRadiusM'] as num?)?.toInt();
@@ -1779,11 +1779,76 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
     }
   }
 
+  Future<void> _confirmAndCancelParking() async {
+    final int slot = _selectedSlot;
+    final String lbl = slot == 2 ? 'P2' : 'P1';
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dCtx) => AlertDialog(
+        title: Text('Annulla parcheggio ($lbl)'),
+        content: Text(
+          'Vuoi rimuovere il pin del parcheggio $lbl?\n\n'
+          'La posizione verrà cancellata senza condividere lo stallo con la community.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dCtx, false),
+            child: const Text('Mantieni'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.red.shade700),
+            onPressed: () => Navigator.pop(dCtx, true),
+            child: const Text('Annulla parcheggio'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      final res = await http.post(
+        Uri.parse('${widget.backendBaseUrl}/api/parking/cancel-park'),
+        headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
+        body: json.encode({
+          'userId': widget.userId,
+          'vehicleSlot': slot,
+        }),
+      );
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        await widget.sensorEngine.clearLocalParkingOnly(slot);
+        if (!mounted) return;
+        setState(() {
+          if (slot == 2) {
+            _carPosP2 = null;
+            _p2LeavingSoon = false;
+            _p2EtaMin = null;
+          } else {
+            _carPosP1 = null;
+            _p1LeavingSoon = false;
+            _p1EtaMin = null;
+          }
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Parcheggio $lbl annullato.')),
+        );
+      } else if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Impossibile annullare il parcheggio (HTTP ${res.statusCode}).')),
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Errore di rete durante l\'annullamento del parcheggio.')),
+        );
+      }
+    }
+  }
+
   void _openParkingPinSheet(BuildContext context) {
     if (_carPos == null) return;
     final latStr = _carPos!.latitude.toStringAsFixed(5);
     final lonStr = _carPos!.longitude.toStringAsFixed(5);
-    final bool isActiveLeavingSoon = widget.sensorEngine.isSlotLeavingSoon(_selectedSlot) || (_selectedSlot == 2 ? (_p2LeavingSoon || _p2EtaMin != null) : (_p1LeavingSoon || _p1EtaMin != null));
+    final bool isActiveLeavingSoon = widget.sensorEngine.isSlotLeavingSoon(_selectedSlot) || (_selectedSlot == 2 ? _p2LeavingSoon : _p1LeavingSoon);
     final int otherSlot = _selectedSlot == 2 ? 1 : 2;
     final bool otherSlotAvailable = otherSlot == 2
         ? (_allowP2 && _carPosP2 != null && !_p2PrivacyHidden)
@@ -1831,6 +1896,19 @@ class _FindMyCarScreenState extends State<FindMyCarScreen> {
                       onTap: () { Navigator.pop(ctx); _rectifyReleaseToOtherSlot(otherSlot); },
                     ),
                   ],
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 12),
+                    child: Divider(height: 1),
+                  ),
+                ] else ...[
+                  _buildMeterActionTile(
+                    icon: Icons.delete_outline_rounded,
+                    iconColor: Colors.red.shade700,
+                    bgColor: Colors.red.shade50,
+                    title: 'Annulla parcheggio ($currentLbl)',
+                    subtitle: 'Rimuovi il pin di sosta $currentLbl senza condividerlo',
+                    onTap: () { Navigator.pop(ctx); _confirmAndCancelParking(); },
+                  ),
                   const Padding(
                     padding: EdgeInsets.symmetric(vertical: 12),
                     child: Divider(height: 1),

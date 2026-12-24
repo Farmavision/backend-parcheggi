@@ -1222,6 +1222,32 @@ app.post('/api/parking/park', async (req, res) => {
   }
 });
 
+app.post('/api/parking/cancel-park', async (req, res) => {
+  try {
+    const { userId, vehicleId = null, vehicleSlot = 1 } = req.body || {};
+    if (!userId) return res.status(400).json({ error: 'userId richiesto' });
+    const resolved = await vehiclesManager.resolveVehicleForAction(userId, { vehicleId, vehicleSlot });
+    if (!resolved.allowed) return res.status(403).json({ error: resolved.error || 'Veicolo non autorizzato' });
+    const effVehId = resolved.vehicleId || null;
+    const effSlot = resolved.slot || 1;
+    clearPendingCountdownForUser(userId, effSlot);
+    if (useSupabase) {
+      if (resolved.schemaReady && effVehId) {
+        await supabase.from('parking_spots').delete().eq('vehicle_id', effVehId);
+      } else {
+        await supabase.from('parking_spots').delete().eq('user_id', userId);
+      }
+    }
+    await logAuditEvent(userId, 'PARK_CANCELLED', {
+      triggerSource: 'MANUAL_CANCEL_PARK',
+      meta: { vehicleId: effVehId, vehicleSlot: effSlot },
+    });
+    res.status(200).json({ success: true, vehicleId: effVehId, vehicleSlot: effSlot, status: 'CANCELLED' });
+  } catch (err) {
+    res.status(500).json({ error: 'Errore annullamento parcheggio' });
+  }
+});
+
 app.post('/api/parking/confirm-release', async (req, res) => {
   try {
     const {

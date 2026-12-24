@@ -1416,6 +1416,30 @@ class SensorFusionEngine extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> clearLocalParkingOnly(int slot) async {
+    final int effSlot = (slot == 2 && hasSecondaryCarConfigured) ? 2 : 1;
+    final prefs = await SharedPreferences.getInstance();
+    if (effSlot == 2) {
+      parkedLatP2 = null;
+      parkedLonP2 = null;
+      isP2LeavingSoon = false;
+      await prefs.remove('parked_lat_p2');
+      await prefs.remove('parked_lon_p2');
+    } else {
+      parkedLat = null;
+      parkedLon = null;
+      distanceFromCarMeters = null;
+      await prefs.remove('parked_lat');
+      await prefs.remove('parked_lon');
+    }
+    await _pushConfigToNative(
+      skipRemoteSync: true,
+      clearParking: true,
+      vehicleSlot: effSlot,
+    );
+    notifyListeners();
+  }
+
   Future<void> simulateParkHere({int? slot}) async {
     final int effSlot = ((slot ?? effectiveSimulationSlot) == 2 && hasSecondaryCarConfigured) ? 2 : 1;
     await _recordParkingSpot('SIMULATION', slot: effSlot);
