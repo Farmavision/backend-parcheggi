@@ -1296,6 +1296,7 @@ app.post('/api/parking/confirm-release', async (req, res) => {
     const baseDelta = settings.release_delta_minutes || 5;
     const isSched = String(triggerSource || '').startsWith('SCHEDULED_');
     const isUnconfirmedWindow = (triggerSource === 'SCHEDULED_WINDOW_UNCONFIRMED');
+    if (!isUnconfirmedWindow) clearPendingApproachingForUser(userId, null);
     const isWindowOpenOnly = (triggerSource === 'SCHEDULED_WINDOW_OPEN' || isUnconfirmedWindow || req.body.availableInMinutes === null);
     const availableInMinutes = isWindowOpenOnly ? null : (Number(req.body.availableInMinutes) > 0 ? Math.round(Number(req.body.availableInMinutes)) : 2);
     const winRem = Number(windowRemainingMinutes) > 0 ? Math.ceil(Number(windowRemainingMinutes)) : (settings.fin_rilascio_min || 30);
@@ -1510,6 +1511,7 @@ app.post('/api/parking/leaving', async (req, res) => {
           spot = data && data[0];
         }
         if (spot) {
+          clearPendingApproachingForUser(userId, null);
           const trackKey = spot.id;
           const prevEta = spot.available_in_minutes != null ? Number(spot.available_in_minutes) : null;
           const isSched = activeScheduledReleases.has(trackKey) || activeScheduledReleases.has(userId);
@@ -1567,24 +1569,33 @@ app.locals.pendingApproachingReleases = pendingApproachingReleases;
 
 app.post('/api/parking/approaching', async (req, res) => {
   try {
-    const { userId, vehicleId = null, vehicleSlot = 1, ttlSec = 180 } = req.body || {};
+    const { userId, vehicleId = null, vehicleSlot = 1, ttlSec = 120 } = req.body || {};
     if (!userId) return res.status(400).json({ error: 'userId richiesto' });
+    if (global.__coTravelManager && global.__coTravelManager.isDormantCoMoving(userId)) {
+      clearPendingApproachingForUser(userId, null);
+      return res.status(409).json({ error: 'Co-Movimento attivo' });
+    }
     const resolved = await vehiclesManager.resolveVehicleForAction(userId, { vehicleId, vehicleSlot });
     if (!resolved.allowed) return res.status(403).json({ error: resolved.error || 'Veicolo non autorizzato' });
     const effVehId = resolved.vehicleId || null;
     const effSlot = resolved.slot || 1;
     let spotRow = null;
     if (useSupabase) {
-      const q = (resolved.schemaReady && effVehId)
-        ? supabase.from('parking_spots').select('id, status').eq('vehicle_id', effVehId).eq('status', 'OCCUPIED').maybeSingle()
-        : supabase.from('parking_spots').select('id, status').eq('user_id', userId).eq('status', 'OCCUPIED').maybeSingle();
-      const { data } = await q;
-      spotRow = data || null;
+      if (effSlot === 2) {
+        const multi = await vehiclesManager.getUserVehicleSpotsWithPrivacy(userId, null, null);
+        if (multi && multi.p2Privacy && multi.p2Privacy.hidden) {
+          clearPendingApproachingForUser(userId, 2);
+          return res.status(200).json({ success: false, reason: 'P2_PRIVACY_HIDDEN' });
+        }
+      }
+      spotRow = await vehiclesManager.findActiveSpotForVehicleOrUser(userId, effVehId, effSlot, ['OCCUPIED']);
+    } else {
+      spotRow = db.prepare("SELECT id, status FROM parking_spots WHERE user_id = ? AND status = 'OCCUPIED' ORDER BY id DESC LIMIT 1").get(userId);
     }
     if (!spotRow || !spotRow.id) {
       return res.status(200).json({ success: false, reason: 'NO_OCCUPIED_SPOT' });
     }
-    const safeTtlSec = Math.max(60, Math.min(300, Math.round(Number(ttlSec || 180))));
+    const safeTtlSec = Math.max(60, Math.min(300, Math.round(Number(ttlSec || 120))));
     pendingApproachingReleases.set(String(spotRow.id), {
       userId: String(userId),
       vehicleSlot: effSlot,
@@ -1635,6 +1646,7 @@ app.post('/api/parking/countdown-start', async (req, res) => {
     }
     const nowMs = Date.now();
     const ttlSec = Math.max(15, Math.min(120, (Number(countdownSec) || 10) + 12));
+    clearPendingApproachingForUser(userId, null);
     pendingCountdownReleases.set(String(curSpot.id), {
       startedAtMs: nowMs,
       expiresAtMs: nowMs + ttlSec * 1000,
@@ -1703,6 +1715,7 @@ app.post('/api/parking/release', async (req, res) => {
     const actualVehId = resolvedActual.vehicleId || null;
     const actualSlot = resolvedActual.slot || 1;
     clearPendingCountdownForUser(userId, actualSlot);
+    clearPendingApproachingForUser(userId, null);
     if (global.__coTravelManager) global.__coTravelManager.onLeaderReleaseEvent({ userId, triggerType: 'FINAL_RELEASE', vehicleId: actualVehId, lat: req.body?.lat ?? null, lon: req.body?.lon ?? null, isScheduled: false });
 
     let isWrongCar = Boolean(wrongCarTaken);
