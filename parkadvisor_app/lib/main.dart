@@ -1,3 +1,4 @@
+import 'package:geolocator/geolocator.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
@@ -613,7 +614,22 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final liveBody = _sensorEngine.releasePromptBody;
     final bool p1Available = _sensorEngine.isCarParked;
     final bool p2Available = _sensorEngine.userLevel >= 2 && _sensorEngine.isP2CarParked && !_sensorEngine.p2HiddenByPrivacy;
-    final bool bothCarsAvailable = p1Available && p2Available;
+    bool bothCarsAvailable = p1Available && p2Available;
+    if (bothCarsAvailable &&
+        _sensorEngine.parkedLat != null &&
+        _sensorEngine.parkedLon != null &&
+        _sensorEngine.parkedLatP2 != null &&
+        _sensorEngine.parkedLonP2 != null) {
+      final double carsDistM = Geolocator.distanceBetween(
+        _sensorEngine.parkedLat!,
+        _sensorEngine.parkedLon!,
+        _sensorEngine.parkedLatP2!,
+        _sensorEngine.parkedLonP2!,
+      );
+      if (carsDistM > 220.0) {
+        bothCarsAvailable = false;
+      }
+    }
     final bool targetIsP2 = _sensorEngine.nativeActiveTargetSlot == 2 && p2Available;
     final String p1Name = _sensorEngine.primaryCarLabel;
     final String p2Name = _sensorEngine.secondaryCarLabel;
