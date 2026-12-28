@@ -809,31 +809,56 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
               ),
             ),
           ),
-            if (_sosEnabled)
+            if (_sosEnabled && !_isLoading && _spots.isEmpty)
               Positioned(
                 left: 16,
                 right: 16,
-                bottom: 20,
+                bottom: MediaQuery.of(context).viewPadding.bottom + 72,
                 child: Center(
-                  child: FilledButton.icon(
-                    style: FilledButton.styleFrom(
-                      backgroundColor: _sosCooldownRemainingSec > 0 ? Colors.grey.shade700 : Colors.deepOrange.shade700,
-                      foregroundColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-                      elevation: 4,
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 450),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(26),
+                      boxShadow: (!_isSendingSos && _sosCooldownRemainingSec == 0 && _sosActiveExpiresInSec == 0 && _blinkAltPhase)
+                          ? [
+                              BoxShadow(
+                                color: Colors.deepOrangeAccent.withValues(alpha: 0.75),
+                                blurRadius: 16,
+                                spreadRadius: 2,
+                              ),
+                            ]
+                          : [
+                              BoxShadow(
+                                color: Colors.black.withValues(alpha: 0.25),
+                                blurRadius: 6,
+                                offset: const Offset(0, 3),
+                              ),
+                            ],
                     ),
-                    onPressed: (_isSendingSos || _sosCooldownRemainingSec > 0) ? null : _sendParkingSos,
-                    icon: _isSendingSos
-                        ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
-                        : const Icon(Icons.campaign_rounded),
-                    label: Text(
-                      _sosActiveExpiresInSec > 0
-                          ? '$_sosButtonLabel · attivo ${(_sosActiveExpiresInSec ~/ 60)}:${(_sosActiveExpiresInSec % 60).toString().padLeft(2, '0')}'
-                          : (_sosCooldownRemainingSec > 0
-                              ? '$_sosButtonLabel · ${(_sosCooldownRemainingSec / 60).ceil()} min'
-                              : '$_sosButtonLabel · $_sosCostCredits cr'),
-                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    child: FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: _sosCooldownRemainingSec > 0
+                            ? Colors.grey.shade700
+                            : ((!_isSendingSos && _sosActiveExpiresInSec == 0 && _blinkAltPhase)
+                                ? Colors.redAccent.shade700
+                                : Colors.deepOrange.shade700),
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 13),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(26)),
+                        elevation: 0,
+                      ),
+                      onPressed: (_isSendingSos || _sosCooldownRemainingSec > 0) ? null : _sendParkingSos,
+                      icon: _isSendingSos
+                          ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                          : const Icon(Icons.campaign_rounded),
+                      label: Text(
+                        _sosActiveExpiresInSec > 0
+                            ? '$_sosButtonLabel · attivo ${(_sosActiveExpiresInSec ~/ 60)}:${(_sosActiveExpiresInSec % 60).toString().padLeft(2, '0')}'
+                            : (_sosCooldownRemainingSec > 0
+                                ? '$_sosButtonLabel · ${(_sosCooldownRemainingSec / 60).ceil()} min'
+                                : '$_sosButtonLabel · $_sosCostCredits cr'),
+                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      ),
                     ),
                   ),
                 ),
