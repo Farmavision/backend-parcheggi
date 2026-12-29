@@ -270,9 +270,11 @@ module.exports = function registerAdminBackoffice(app, { useSupabase, supabase, 
           .limit(50);
         if (Array.isArray(txData) && txData.length > 0) {
           const existingTs = new Set(ledger.map((x) => String(x.created_at || '').slice(0, 19)));
+          const existingSemantic = new Set(ledger.map((x) => `${x.reason_code || ''}|${x.spot_id || ''}|${Number(x.delta || 0)}`));
           for (const tx of txData) {
             const key = String(tx.created_at || '').slice(0, 19);
-            if (!existingTs.has(key)) {
+            const semKey = `${tx.transaction_type || ''}|${tx.spot_id || ''}|${Number(tx.amount || 0)}`;
+            if (!existingTs.has(key) && !existingSemantic.has(semKey)) {
               ledger.push({
                 id: `tx_${tx.id}`,
                 user_id: externalUserId,

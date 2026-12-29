@@ -150,11 +150,13 @@ module.exports = function registerParkingRoutes(app, { useSupabase, supabase, db
         : db.prepare('SELECT * FROM parking_spots WHERE id = ?').get(spotId);
 
       if (!spot) return res.status(404).json({ error: 'Stallo non trovato' });
+      const wasFreeBeforeReserve = spot.status === 'FREE';
+      const vm = app.locals.vehiclesManager;
+      const isSameFamilyVehicle = Boolean(spot.vehicle_id && vm && (await vm.userOwnsOrSharesVehicle(userId, spot.vehicle_id)));
+      const isSelfOrFamilyBooking = String(spot.user_id) === String(userId) || isSameFamilyVehicle;
       if (app.locals.adminConfig) {
         const cfg = await app.locals.adminConfig.getFullConfig();
-        const vm = app.locals.vehiclesManager;
-        const isSameFamilyVehicle = Boolean(spot.vehicle_id && vm && (await vm.userOwnsOrSharesVehicle(userId, spot.vehicle_id)));
-        if (Number(cfg.params.self_booking_block_enabled) === 1 && (String(spot.user_id) === String(userId) || isSameFamilyVehicle)) {
+        if (Number(cfg.params.self_booking_block_enabled) === 1 && isSelfOrFamilyBooking) {
           return res.status(400).json({ error: 'Non puoi prenotare il tuo stesso stallo o un veicolo condiviso con te' });
         }
         const geo = await app.locals.adminConfig.isPointAllowed(Number(spot.latitude), Number(spot.longitude));
@@ -215,9 +217,15 @@ module.exports = function registerParkingRoutes(app, { useSupabase, supabase, db
       const foundOwner = await findUser(spot.user_id);
       const owner = foundOwner ? foundOwner.row : null;
 
-      // Accredito premio prenotazione al proprietario dello stallo (solo se prenotato da altro utente)
+      // Traccia eventuale auto-prenotazione (se blocco disabilitato in test) per non premiarla al rilascio
+      if (isSelfOrFamilyBooking) {
+        if (!app.locals.selfBookedSpots) app.locals.selfBookedSpots = new Set();
+        app.locals.selfBookedSpots.add(String(spot.id));
+      }
+
+      // Accredito immediato premio prenotazione solo se lo stallo è già FREE (se LEAVING_SOON matura al rilascio effettivo)
       const bookingReward = Math.max(0, Math.trunc(Number(settings.reward_booking ?? 10)));
-      if (useSupabase && owner && bookingReward > 0 && String(spot.user_id) !== String(userId)) {
+      if (useSupabase && wasFreeBeforeReserve && owner && bookingReward > 0 && !isSelfOrFamilyBooking) {
         try {
           const { data: alreadyRewarded } = await supabase
             .from('credit_transactions')
@@ -227,7 +235,7 @@ module.exports = function registerParkingRoutes(app, { useSupabase, supabase, db
             .limit(1);
           if (!alreadyRewarded || alreadyRewarded.length === 0) {
             const ownerBalCol = 'credits_balance' in owner ? 'credits_balance' : 'credits';
-            const ownerNewBal = Number(owner[ownerBalCol] ?? 0) + bookingReward;
+            const ownerNewBal = Math.trunc(Number(owner[ownerBalCol] ?? 0) + bookingReward);
             await supabase
               .from('users')
               .update({ [ownerBalCol]: ownerNewBal, updated_at: new Date().toISOString() })
@@ -238,6 +246,17 @@ module.exports = function registerParkingRoutes(app, { useSupabase, supabase, db
               transaction_type: 'REWARD_BOOKING',
               spot_id: spot.id,
             });
+            try {
+              await supabase.from('user_credit_ledger').insert({
+                user_id: String(owner.external_user_id || spot.user_id),
+                delta: bookingReward,
+                balance_after: ownerNewBal,
+                reason_code: 'REWARD_BOOKING',
+                note: 'Premio prenotazione stallo da altro utente',
+                spot_id: spot.id,
+                actor: 'SYSTEM',
+              });
+            } catch (_) {}
           }
         } catch (rewErr) {
           console.error('Errore accredito reward_booking:', rewErr);

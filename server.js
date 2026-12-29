@@ -1706,7 +1706,8 @@ app.post('/api/parking/release', async (req, res) => {
     } = req.body;
     if (!userId) return res.status(400).json({ error: 'userId richiesto' });
     const settings = await getSystemSettings();
-    const reward = Math.abs(settings.reward_release || 10);
+    const reward = Math.max(0, Math.trunc(Number(settings.reward_release ?? 10)));
+    const bookingRewardCfg = Math.max(0, Math.trunc(Number(settings.reward_booking ?? 10)));
     const wrongCarPenalty = Math.abs(Number(settings.p_errata_auto ?? 10));
     const nowIso = new Date().toISOString();
 
@@ -1781,6 +1782,7 @@ app.post('/api/parking/release', async (req, res) => {
 
     let spotId = null;
     let vacatedLengthBand = null;
+    let wasReservedBeforeRelease = false;
     if (useSupabase) {
       const targetSpot = await vehiclesManager.findActiveSpotForVehicleOrUser(
         userId,
@@ -1789,6 +1791,7 @@ app.post('/api/parking/release', async (req, res) => {
         ['OCCUPIED', 'LEAVING_SOON', 'RESERVED']
       );
       if (targetSpot) {
+        wasReservedBeforeRelease = targetSpot.status === 'RESERVED';
         vacatedLengthBand = await resolveVehicleLengthBand(actualVehId || targetSpot.vehicle_id, userId);
         if (vacatedLengthBand == null && targetSpot.vacated_length_band != null) {
           vacatedLengthBand = Number(targetSpot.vacated_length_band);
@@ -1861,6 +1864,35 @@ app.post('/api/parking/release', async (req, res) => {
     }
 
     let newBalance = await ensureAndAdjustUserCredits(userId, reward, 'RELEASE_REWARD', spotId);
+    if (reward > 0) {
+      await logCreditLedger(userId, reward, newBalance, 'RELEASE_REWARD', {
+        spotId,
+        note: 'Premio base rilascio stallo',
+      });
+    }
+    let bookingBonus = 0;
+    const isSelfBooked = Boolean(spotId && app.locals.selfBookedSpots && app.locals.selfBookedSpots.has(String(spotId)));
+    if (spotId && app.locals.selfBookedSpots) app.locals.selfBookedSpots.delete(String(spotId));
+    if (useSupabase && wasReservedBeforeRelease && !isSelfBooked && bookingRewardCfg > 0 && spotId) {
+      try {
+        const { data: alreadyBookingRew } = await supabase
+          .from('credit_transactions')
+          .select('id')
+          .eq('spot_id', spotId)
+          .eq('transaction_type', 'REWARD_BOOKING')
+          .limit(1);
+        if (!alreadyBookingRew || alreadyBookingRew.length === 0) {
+          bookingBonus = bookingRewardCfg;
+          newBalance = await ensureAndAdjustUserCredits(userId, bookingBonus, 'REWARD_BOOKING', spotId);
+          await logCreditLedger(userId, bookingBonus, newBalance, 'REWARD_BOOKING', {
+            spotId,
+            note: 'Premio prenotazione stallo (rilascio completato)',
+          });
+        }
+      } catch (bRewErr) {
+        console.error('Errore accredito reward_booking in release:', bRewErr);
+      }
+    }
     let schedBonus = 0;
     let schedRuleType = null;
     const schedInfo = (spotId && activeScheduledReleases.get(spotId))
@@ -1920,9 +1952,9 @@ app.post('/api/parking/release', async (req, res) => {
       triggerSource: req.body?.triggerSource || 'APP_RELEASE',
       spotId,
       vacatedLengthBand,
-      meta: { reward, schedBonus, sosBonus, schedRuleType, newBalance, vehicleId: actualVehId, vehicleSlot: actualSlot, vacatedLengthBand },
+      meta: { reward, bookingBonus, schedBonus, sosBonus, wasReservedBeforeRelease, schedRuleType, newBalance, vehicleId: actualVehId, vehicleSlot: actualSlot, vacatedLengthBand },
     });
-    res.json({ success: true, status: 'FREE', spotId, vehicleId: actualVehId, vehicleSlot: actualSlot, creditsAwarded: reward + schedBonus + sosBonus, schedBonusAwarded: schedBonus, sosBonusAwarded: sosBonus, schedRuleType, newBalance });
+    res.json({ success: true, status: 'FREE', spotId, vehicleId: actualVehId, vehicleSlot: actualSlot, creditsAwarded: reward + bookingBonus + schedBonus + sosBonus, bookingBonusAwarded: bookingBonus, schedBonusAwarded: schedBonus, sosBonusAwarded: sosBonus, schedRuleType, newBalance });
   } catch (err) {
     res.status(500).json({ error: 'Errore rilascio stallo' });
   }
@@ -2117,6 +2149,7 @@ app.post('/api/admin/settings', async (req, res) => {
         else if (k === 'r_geofence_rilascioprogrammato_m') cleanVal = Math.round(Math.max(200, Math.min(3000, rawNum)));
         else if (k === 'sched_pre_notify_min' || k === 'sched_postpone_step_min' || k === 'sched_max_eta_cancel_min') cleanVal = Math.round(Math.max(5, Math.min(60, rawNum)));
         else if (k === 'sched_eta_alert_delta_min') cleanVal = Math.round(Math.max(2, Math.min(15, rawNum)));
+        else if (k === 'reward_release' || k === 'reward_booking') cleanVal = Math.round(Math.max(0, Math.min(200, rawNum)));
         else if (k === 'reward_sched_today' || k === 'reward_sched_recurring') cleanVal = Math.round(Math.max(0, Math.min(100, rawNum)));
         else if (k === 'monthly_credits_primary_car' || k === 'monthly_credits_secondary_car') cleanVal = Math.round(Math.max(0, Math.min(500, rawNum)));
         else if (k === 'p_errata_auto') cleanVal = Math.round(Math.max(0, Math.min(200, rawNum)));
