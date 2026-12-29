@@ -1037,6 +1037,160 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               ),
             ],
           ),
+          const SizedBox(height: 18),
+          const Text('I tuoi veicoli', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+          const SizedBox(height: 8),
+          SizedBox(
+            height: 92,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              children: [
+                SizedBox(
+                  width: 196,
+                  child: Card(
+                    elevation: 0,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      side: BorderSide(
+                        color: _sensorEngine.effectiveSimulationSlot == 1 ? const Color(0xFF1D63ED) : Colors.grey.shade300,
+                        width: _sensorEngine.effectiveSimulationSlot == 1 ? 1.8 : 1,
+                      ),
+                    ),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(12),
+                      onTap: () => _sensorEngine.setSimulationTargetSlot(1),
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                const Icon(Icons.directions_car, size: 22),
+                                if (_sensorEngine.effectiveSimulationSlot == 1)
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFF15803D),
+                                      borderRadius: BorderRadius.circular(999),
+                                    ),
+                                    child: const Text('Active', style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w600)),
+                                  ),
+                              ],
+                            ),
+                            Text('P1 • ${_sensorEngine.primaryCarLabel}', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                if (_sensorEngine.hasSecondaryCarConfigured) ...[
+                  const SizedBox(width: 10),
+                  SizedBox(
+                    width: 196,
+                    child: Card(
+                      elevation: 0,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        side: BorderSide(
+                          color: _sensorEngine.effectiveSimulationSlot == 2 ? const Color(0xFF1D63ED) : Colors.grey.shade300,
+                          width: _sensorEngine.effectiveSimulationSlot == 2 ? 1.8 : 1,
+                        ),
+                      ),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(12),
+                        onTap: () => _sensorEngine.setSimulationTargetSlot(2),
+                        child: Padding(
+                          padding: const EdgeInsets.all(12),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                children: [
+                                  const Icon(Icons.directions_car_outlined, size: 22),
+                                  if (_sensorEngine.effectiveSimulationSlot == 2)
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xFF15803D),
+                                        borderRadius: BorderRadius.circular(999),
+                                      ),
+                                      child: const Text('Active', style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w600)),
+                                    ),
+                                ],
+                              ),
+                              Text('P2 • ${_sensorEngine.secondaryCarLabel}', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+          Card(
+            elevation: 0,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(color: Colors.grey.shade300),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    'Sosta Attiva • ${_sensorEngine.effectiveSimulationSlot == 2 && _sensorEngine.hasSecondaryCarConfigured ? _sensorEngine.secondaryCarLabel : _sensorEngine.primaryCarLabel}',
+                    style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(_sensorEngine.userActivityLabel, style: TextStyle(color: Colors.grey.shade700, fontSize: 13)),
+                  const SizedBox(height: 12),
+                  OutlinedButton(
+                    onPressed: () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => FindMyCarScreen(
+                            sensorEngine: _sensorEngine,
+                            backendBaseUrl: _backendBaseUrl,
+                            userId: _userId,
+                          ),
+                        ),
+                      );
+                    },
+                    child: const Text('Gestisci / Termina sosta'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Card(
+            elevation: 0,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(color: Colors.grey.shade300),
+            ),
+            child: ListTile(
+              leading: const Icon(Icons.tune),
+              title: const Text('Calibrazione manuale'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () async {
+                await Navigator.push(context, MaterialPageRoute(builder: (_) => const ProfileScreen()));
+                await _sensorEngine.reloadUserPreferences();
+                _loadLocalAndRemoteUser();
+              },
+            ),
+          ),
           const SizedBox(height: 24),
           const Text('Pannello Collaudo & Simulazione', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
           const SizedBox(height: 8),
