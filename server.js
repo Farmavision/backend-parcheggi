@@ -1960,6 +1960,108 @@ app.post('/api/parking/release', async (req, res) => {
   }
 });
 
+app.get('/api/user/credits/summary', async (req, res) => {
+  try {
+    const userId = String(req.query.userId || '').trim();
+    if (!userId) return res.status(400).json({ error: 'userId richiesto' });
+    const s = await getSystemSettings();
+    const criteria = {
+      initial_credits: Math.max(0, Math.trunc(Number(s.initial_credits ?? 50))),
+      reward_release: Math.max(0, Math.trunc(Number(s.reward_release ?? 10))),
+      reward_booking: Math.max(0, Math.trunc(Number(s.reward_booking ?? 10))),
+      reward_sched_today: Math.max(0, Math.trunc(Number(s.reward_sched_today ?? 0))),
+      reward_sched_recurring: Math.max(0, Math.trunc(Number(s.reward_sched_recurring ?? 0))),
+      sos_enabled: Number(s.sos_enabled ?? 1) ? 1 : 0,
+      sos_response_reward_credits: Math.max(0, Math.trunc(Number(s.sos_response_reward_credits ?? 3))),
+      fee_search: Math.max(0, Math.trunc(Number(s.fee_search ?? 5))),
+      sos_request_cost_credits: Math.max(0, Math.trunc(Number(s.sos_request_cost_credits ?? 2))),
+      monthly_credits_primary_car: Math.max(0, Math.trunc(Number(s.monthly_credits_primary_car ?? 0))),
+      monthly_credits_secondary_car: Math.max(0, Math.trunc(Number(s.monthly_credits_secondary_car ?? 10))),
+      penalty_false_release: Math.max(0, Math.trunc(Number(s.penalty_false_release ?? 15))),
+      p_errata_auto: Math.max(0, Math.trunc(Number(s.p_errata_auto ?? 10))),
+    };
+    const sinceIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    if (!useSupabase) {
+      return res.json({
+        success: true,
+        userId,
+        creditsBalance: criteria.initial_credits,
+        isBetaTester: false,
+        since: sinceIso,
+        criteria,
+        history24h: [],
+      });
+    }
+
+    const { data: user } = await supabase
+      .from('users')
+      .select('id, external_user_id, credits_balance, is_beta_tester')
+      .eq('external_user_id', userId)
+      .maybeSingle();
+
+    const creditsBalance = user ? Math.trunc(Number(user.credits_balance ?? criteria.initial_credits)) : criteria.initial_credits;
+    const isBetaTester = Boolean(user && user.is_beta_tester);
+
+    let history24h = [];
+    try {
+      const { data: lRows } = await supabase
+        .from('user_credit_ledger')
+        .select('*')
+        .eq('user_id', userId)
+        .gte('created_at', sinceIso)
+        .order('created_at', { ascending: false })
+        .limit(100);
+      if (Array.isArray(lRows)) history24h = lRows.slice();
+    } catch (_) {}
+
+    if (user && user.id) {
+      try {
+        const { data: txRows } = await supabase
+          .from('credit_transactions')
+          .select('*')
+          .eq('user_id', user.id)
+          .gte('created_at', sinceIso)
+          .order('created_at', { ascending: false })
+          .limit(100);
+        if (Array.isArray(txRows) && txRows.length > 0) {
+          const existingTs = new Set(history24h.map((x) => String(x.created_at || '').slice(0, 19)));
+          const existingSem = new Set(history24h.map((x) => `${x.reason_code || ''}|${x.spot_id || ''}|${Number(x.delta || 0)}`));
+          for (const tx of txRows) {
+            const key = String(tx.created_at || '').slice(0, 19);
+            const sem = `${tx.transaction_type || ''}|${tx.spot_id || ''}|${Number(tx.amount || 0)}`;
+            if (!existingTs.has(key) && !existingSem.has(sem)) {
+              history24h.push({
+                id: `tx_${tx.id}`,
+                user_id: userId,
+                delta: Number(tx.amount || 0),
+                balance_after: null,
+                reason_code: tx.transaction_type || 'LEGACY_TX',
+                note: null,
+                spot_id: tx.spot_id || null,
+                created_at: tx.created_at,
+              });
+            }
+          }
+          history24h.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+        }
+      } catch (_) {}
+    }
+
+    res.json({
+      success: true,
+      userId,
+      creditsBalance,
+      isBetaTester,
+      since: sinceIso,
+      criteria,
+      history24h,
+    });
+  } catch (err) {
+    console.error('Errore /api/user/credits/summary:', err);
+    res.status(500).json({ error: 'Errore caricamento riepilogo crediti' });
+  }
+});
+
 app.get('/api/user/profile', async (req, res) => {
   try {
     await processExpiredReleaseVerifications();

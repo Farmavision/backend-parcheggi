@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'map_modes_screen.dart';
 import 'profile_screen.dart';
+import 'credits_screen.dart';
 import 'sensor_fusion_engine.dart';
 import 'notification_service.dart';
 import 'user_identity.dart';
@@ -836,11 +837,35 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         foregroundColor: Colors.white,
         actions: [
           Center(
-            child: Container(
-              margin: const EdgeInsets.only(right: 8),
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              decoration: BoxDecoration(color: Colors.white24, borderRadius: BorderRadius.circular(16)),
-              child: Text('$_creditsBalance cr', style: const TextStyle(fontWeight: FontWeight.bold)),
+            child: Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: Material(
+                color: Colors.white24,
+                borderRadius: BorderRadius.circular(16),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(16),
+                  onTap: () async {
+                    await Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => CreditsScreen(initialBalance: _creditsBalance),
+                      ),
+                    );
+                    _loadLocalAndRemoteUser();
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.account_balance_wallet, size: 15, color: Colors.white),
+                        const SizedBox(width: 5),
+                        Text('$_creditsBalance cr', style: const TextStyle(fontWeight: FontWeight.bold)),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
             ),
           ),
           IconButton(

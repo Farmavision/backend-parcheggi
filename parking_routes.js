@@ -186,18 +186,39 @@ module.exports = function registerParkingRoutes(app, { useSupabase, supabase, db
               : (settings.sched_pin_unconfirmed_msg || 'Aggiornamento: rilascio parcheggio non confermato'));
         return res.status(409).json({ error: msg, notBookableYet: true });
       }
-      const fee = Number(settings.fee_search ?? settings.search_fee ?? 5);
+      const fee = Math.max(0, Math.trunc(Number(settings.fee_search ?? settings.search_fee ?? 5)));
       const foundUser = await findUser(userId);
       const user = foundUser ? foundUser.row : null;
+      const isBetaUser = Boolean(user && user.is_beta_tester);
+      const effFee = isBetaUser ? 0 : fee;
       const curBal = user ? Number(user.credits_balance ?? user.credits ?? 50) : 50;
-      if (curBal < fee) return res.status(400).json({ error: 'Crediti insufficienti' });
-      const newBalance = curBal - fee;
+      if (curBal < effFee) return res.status(400).json({ error: 'Crediti insufficienti' });
+      const newBalance = curBal - effFee;
 
       if (useSupabase) {
-        if (user) {
+        if (user && effFee > 0) {
           const balCol = 'credits_balance' in user ? 'credits_balance' : 'credits';
           const kCol = foundUser.keyCol;
           await supabase.from('users').update({ [balCol]: newBalance }).eq(kCol, user[kCol]);
+          try {
+            await supabase.from('credit_transactions').insert({
+              user_id: user.id,
+              amount: -effFee,
+              transaction_type: 'BOOKING_FEE',
+              spot_id: spot.id,
+            });
+          } catch (_) {}
+          try {
+            await supabase.from('user_credit_ledger').insert({
+              user_id: String(user.external_user_id || userId),
+              delta: -effFee,
+              balance_after: newBalance,
+              reason_code: 'BOOKING_FEE',
+              note: 'Costo prenotazione parcheggio',
+              spot_id: spot.id,
+              actor: 'SYSTEM',
+            });
+          } catch (_) {}
         }
         await supabase.from('parking_spots')
           .update({ status: 'RESERVED', updated_at: new Date().toISOString() })

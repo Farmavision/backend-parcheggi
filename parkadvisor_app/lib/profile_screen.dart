@@ -8,6 +8,7 @@ import 'my_cars_screen.dart';
 import 'admin_screen.dart';
 import 'admin_hub_screen.dart';
 import 'scheduled_release_screen.dart';
+import 'credits_screen.dart';
 
 class ProfileScreen extends StatefulWidget {
   const ProfileScreen({super.key});
@@ -988,8 +989,27 @@ class _ProfileScreenState extends State<ProfileScreen> {
             child: ListTile(
               leading: Icon(Icons.account_balance_wallet, color: Colors.blue.shade800, size: 38),
               title: const Text('Borsellino Crediti', style: TextStyle(fontWeight: FontWeight.bold)),
-              subtitle: Text(_isBetaTester ? 'Account Beta Tester (Costi esenti)' : 'Saldo attuale disponibile'),
-              trailing: Text('$_creditsBalance cr', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.blue.shade900)),
+              subtitle: Text(_isBetaTester ? 'Account Beta Tester (Costi esenti) • Tocca per dettagli' : 'Saldo attuale disponibile • Tocca per dettagli'),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text('$_creditsBalance cr', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.blue.shade900)),
+                  const SizedBox(width: 4),
+                  Icon(Icons.chevron_right, color: Colors.blue.shade700),
+                ],
+              ),
+              onTap: () async {
+                await Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => CreditsScreen(
+                      initialBalance: _creditsBalance,
+                      isBetaTester: _isBetaTester,
+                    ),
+                  ),
+                );
+                _loadProfileData();
+              },
             ),
           ),
           if (_isBetaTester) ...[
