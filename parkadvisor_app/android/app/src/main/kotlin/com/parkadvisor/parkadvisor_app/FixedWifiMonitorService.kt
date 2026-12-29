@@ -2307,26 +2307,58 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private fun speakServiceAnnouncement(text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
+        val audioAttrs = android.media.AudioAttributes.Builder()
+            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+
+        fun dispatchSpeak(phrase: String) {
+            val tts = serviceTts ?: return
+            try {
+                tts.setAudioAttributes(audioAttrs)
+            } catch (_: Exception) {}
+            val uttId = "parkadvisor_cd_${System.currentTimeMillis()}"
+            val res = try {
+                tts.speak(phrase, TextToSpeech.QUEUE_FLUSH, null, uttId)
+            } catch (e: Exception) {
+                logDeviceTrace("DEV_TTS_EVENT", "SPEAK_EXC", mapOf("err" to (e.message ?: "err"), "btConn" to isCarBtConnected))
+                TextToSpeech.ERROR
+            }
+            if (res == TextToSpeech.ERROR) {
+                logDeviceTrace("DEV_TTS_EVENT", "SPEAK_ERR", mapOf("btConn" to isCarBtConnected, "slot" to connectedCarBtSlot))
+            } else {
+                logDeviceTrace("DEV_TTS_EVENT", "SPEAK_OK", mapOf("btConn" to isCarBtConnected, "slot" to connectedCarBtSlot))
+            }
+        }
+
         if (serviceTts == null) {
             pendingServiceTtsText = clean
+            serviceTtsReady = false
             serviceTts = TextToSpeech(applicationContext) { status ->
                 if (status == TextToSpeech.SUCCESS) {
                     val langRes = serviceTts?.setLanguage(java.util.Locale.ITALIAN)
                     if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
                         serviceTts?.setLanguage(java.util.Locale.getDefault())
                     }
+                    try {
+                        serviceTts?.setAudioAttributes(audioAttrs)
+                    } catch (_: Exception) {}
                     serviceTtsReady = true
                     val queued = pendingServiceTtsText
                     pendingServiceTtsText = null
-                    if (!queued.isNullOrEmpty()) {
-                        serviceTts?.speak(queued, TextToSpeech.QUEUE_FLUSH, null, "parkadvisor_cd_${System.currentTimeMillis()}")
+                    if (!queued.isNullOrEmpty() && departureCountdownRemainingSec > 0) {
+                        dispatchSpeak(queued)
                     }
+                } else {
+                    serviceTtsReady = false
+                    pendingServiceTtsText = null
+                    logDeviceTrace("DEV_TTS_EVENT", "INIT_ERR", mapOf("status" to status, "btConn" to isCarBtConnected))
                 }
             }
             return
         }
         if (serviceTtsReady) {
-            serviceTts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "parkadvisor_cd_${System.currentTimeMillis()}")
+            dispatchSpeak(clean)
         } else {
             pendingServiceTtsText = clean
         }
