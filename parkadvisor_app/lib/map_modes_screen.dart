@@ -174,7 +174,13 @@ class _SearchParkingScreenState extends State<SearchParkingScreen> {
       }
     });
     _visualTickTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted && _spots.isNotEmpty) {
+      final shouldBlinkSos = _sosEnabled &&
+          !_isLoading &&
+          _spots.isEmpty &&
+          !_isSendingSos &&
+          _sosCooldownRemainingSec == 0 &&
+          _sosActiveExpiresInSec == 0;
+      if (mounted && (_spots.isNotEmpty || shouldBlinkSos)) {
         setState(() => _blinkAltPhase = !_blinkAltPhase);
       }
     });
