@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'map_modes_screen.dart';
 import 'profile_screen.dart';
+import 'my_cars_screen.dart';
 import 'credits_screen.dart';
 import 'sensor_fusion_engine.dart';
 import 'notification_service.dart';
@@ -878,6 +879,83 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             },
           ),
         ],
+      ),
+      bottomNavigationBar: Container(
+        decoration: BoxDecoration(
+          color: Colors.white,
+          border: Border(top: BorderSide(color: Colors.grey.shade200)),
+        ),
+        child: SafeArea(
+          top: false,
+          child: BottomNavigationBar(
+            currentIndex: 0,
+            type: BottomNavigationBarType.fixed,
+            backgroundColor: Colors.white,
+            selectedItemColor: const Color(0xFF1D63ED),
+            unselectedItemColor: Colors.grey.shade600,
+            selectedFontSize: 12,
+            unselectedFontSize: 12,
+            elevation: 0,
+            onTap: (index) async {
+              if (index == 0) return;
+              if (index == 1) {
+                await Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => SearchParkingScreen(
+                      sensorEngine: _sensorEngine,
+                      backendBaseUrl: _backendBaseUrl,
+                      userId: _userId,
+                      searchRadiusM: _searchRadiusM,
+                    ),
+                  ),
+                );
+                if (mounted) _loadLocalAndRemoteUser();
+              } else if (index == 2) {
+                await Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => MyCarsScreen(
+                      backendBaseUrl: _backendBaseUrl,
+                      userId: _userId,
+                    ),
+                  ),
+                );
+                await _sensorEngine.reloadUserPreferences();
+                if (mounted) _loadLocalAndRemoteUser();
+              } else if (index == 3) {
+                await Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const ProfileScreen()),
+                );
+                await _sensorEngine.reloadUserPreferences();
+                if (mounted) _loadLocalAndRemoteUser();
+              }
+            },
+            items: const [
+              BottomNavigationBarItem(
+                icon: Icon(Icons.home_outlined),
+                activeIcon: Icon(Icons.home),
+                label: 'Home',
+              ),
+              BottomNavigationBarItem(
+                icon: Icon(Icons.map_outlined),
+                activeIcon: Icon(Icons.map),
+                label: 'Mappa',
+              ),
+              BottomNavigationBarItem(
+                icon: Icon(Icons.directions_car_outlined),
+                activeIcon: Icon(Icons.directions_car),
+                label: 'Veicoli',
+              ),
+              BottomNavigationBarItem(
+                icon: Icon(Icons.person_outline),
+                activeIcon: Icon(Icons.person),
+                label: 'Profilo',
+              ),
+            ],
+          ),
+        ),
       ),
       body: ListView(
         padding: const EdgeInsets.all(16),
