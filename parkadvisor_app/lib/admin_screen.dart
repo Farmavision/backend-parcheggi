@@ -85,6 +85,7 @@ class _AdminScreenState extends State<AdminScreen> {
   // Sezione 5 — Economia, Crediti, Multi-Auto (P1/P2) & Antifrode
   final _initialCreditsCtrl = TextEditingController(text: '50');
   final _rewardCtrl = TextEditingController(text: '10');
+  final _rewardBookingCtrl = TextEditingController(text: '10');
   final _feeCtrl = TextEditingController(text: '5');
   final _penaltyCtrl = TextEditingController(text: '15');
   final _pErrataAutoCtrl = TextEditingController(text: '10');
@@ -151,7 +152,7 @@ class _AdminScreenState extends State<AdminScreen> {
         _schedPreTitleCtrl, _schedPreBodyCtrl, _schedBtnConfirmCtrl, _schedBtnPostponeCtrl, _schedBtnCancelCtrl,
         _lblSchedMainCtrl, _lblSchedFindCarCtrl, _lblSchedTodayCtrl, _lblSchedRecurringCtrl,
         _schedPinUnconfirmedMsgCtrl, _schedPinSoonMsgCtrl,
-        _initialCreditsCtrl, _rewardCtrl, _feeCtrl, _penaltyCtrl, _pErrataAutoCtrl, _monthlyPrimaryCarCtrl, _monthlySecondaryCarCtrl,
+        _initialCreditsCtrl, _rewardCtrl, _rewardBookingCtrl, _feeCtrl, _penaltyCtrl, _pErrataAutoCtrl, _monthlyPrimaryCarCtrl, _monthlySecondaryCarCtrl,
         _lvl1NameCtrl, _lvl2NameCtrl, _lvl3NameCtrl, _p2PrivacyCompactCtrl, _p2PrivacyTitleCtrl, _p2PrivacyBodyCtrl,
         _parkingCdsDisclaimerCtrl, _parkingSizeWarnYellowCtrl, _parkingSizeWarnRedCtrl, _parkingSizeWarnFallbackCtrl,
         _nHomeExitTitleCtrl, _nHomeExitBodyCtrl, _nGeofenceTitleCtrl, _nGeofenceBodyCtrl,
@@ -295,6 +296,7 @@ class _AdminScreenState extends State<AdminScreen> {
           // Sezione 5
           _initialCreditsCtrl.text = (data['initial_credits'] ?? cfgParams['initial_credits'] ?? 50).toString();
           _rewardCtrl.text = (data['reward_release'] ?? cfgParams['release_reward'] ?? 10).toString();
+          _rewardBookingCtrl.text = (data['reward_booking'] ?? cfgParams['reward_booking'] ?? 10).toString();
           _feeCtrl.text = (data['fee_search'] ?? cfgParams['search_fee'] ?? 5).toString();
           _penaltyCtrl.text = (data['penalty_false_release'] ?? cfgParams['cancellation_penalty'] ?? 15).toString();
           _pErrataAutoCtrl.text = (data['p_errata_auto'] ?? 10).toString();
@@ -396,6 +398,7 @@ class _AdminScreenState extends State<AdminScreen> {
 
       final initCreditsVal = (int.tryParse(_initialCreditsCtrl.text.trim()) ?? 50).clamp(0, 1000);
       final rewardVal = (int.tryParse(_rewardCtrl.text.trim()) ?? 10).clamp(0, 200);
+      final rewardBookingVal = (int.tryParse(_rewardBookingCtrl.text.trim()) ?? 10).clamp(0, 200);
       final feeVal = (int.tryParse(_feeCtrl.text.trim()) ?? 5).clamp(0, 200);
       final penaltyVal = (int.tryParse(_penaltyCtrl.text.trim()) ?? 15).clamp(0, 200);
       final pErrataVal = (int.tryParse(_pErrataAutoCtrl.text.trim()) ?? 10).clamp(0, 200);
@@ -537,6 +540,7 @@ class _AdminScreenState extends State<AdminScreen> {
         'sched_pin_soon_msg': _schedPinSoonMsgCtrl.text.trim(),
         'initial_credits': initCreditsVal,
         'reward_release': rewardVal,
+        'reward_booking': rewardBookingVal,
         'fee_search': feeVal,
         'penalty_false_release': penaltyVal,
         'p_errata_auto': pErrataVal,
@@ -574,6 +578,7 @@ class _AdminScreenState extends State<AdminScreen> {
             'initial_credits': initCreditsVal,
             'fee_search': feeVal,
             'reward_release': rewardVal,
+            'reward_booking': rewardBookingVal,
             'penalty_false_release': penaltyVal,
             'search_radius_meters': searchRadVal,
             'release_delta_minutes': releaseDeltaVal,
@@ -968,6 +973,7 @@ class _AdminScreenState extends State<AdminScreen> {
                   children: [
                     _numField(_initialCreditsCtrl, 'Crediti iniziali nuovo utente', 'Default: 50 cr. Saldo assegnato alla creazione di un nuovo profilo.'),
                     _numField(_rewardCtrl, 'Premio Rilascio Stallo completato (crediti)', 'Default: 10 cr. Accreditati quando lo stallo passa effettivamente a FREE.'),
+                    _numField(_rewardBookingCtrl, 'Premio Prenotazione Stallo (crediti)', 'Default: 10 cr. Accreditati al proprietario solo quando un altro utente prenota lo stallo.'),
                     _numField(_feeCtrl, 'Costo Ricerca / Prenotazione Parcheggio (crediti)', 'Default: 5 cr. Scalati alla prenotazione (esenti i Beta Tester).'),
                     _numField(_penaltyCtrl, 'Penale Falso Rilascio / Scadenza (crediti)', 'Default: 15 cr. Detratta se lo stallo confermato non viene liberato entro la scadenza.'),
                     _numField(_pErrataAutoCtrl, 'Perrata_auto — Penale partenza con auto diversa (cr)', 'Default: 10 cr. Applicata se si dichiara uscita con P1 ma si parte con P2 (o viceversa).'),
