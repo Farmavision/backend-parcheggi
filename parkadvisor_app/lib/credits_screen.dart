@@ -36,7 +36,7 @@ class _CreditsScreenState extends State<CreditsScreen> {
     _loadSummary();
   }
 
-  Future?> _fetchSummary() async {
+  Future<Map<String, dynamic>?> _fetchSummary() async {
     final uri = Uri.parse(
       '${widget.backendBaseUrl}/api/user/credits/summary?userId=${Uri.encodeComponent(_userId)}',
     );
@@ -297,7 +297,7 @@ class _SubCardTile extends StatelessWidget {
 // ---------------------------------------------------------------------------
 class CreditCriteriaScreen extends StatefulWidget {
   final Map<String, dynamic>? initialSummary;
-  final Future?> Function() fetchSummary;
+  final Future<Map<String, dynamic>?> Function() fetchSummary;
   final bool isBetaTester;
 
   const CreditCriteriaScreen({
@@ -645,7 +645,7 @@ class _CreditCriteriaScreenState extends State<CreditCriteriaScreen> {
 // ---------------------------------------------------------------------------
 class CreditHistory24hScreen extends StatefulWidget {
   final Map<String, dynamic>? initialSummary;
-  final Future?> Function() fetchSummary;
+  final Future<Map<String, dynamic>?> Function() fetchSummary;
 
   const CreditHistory24hScreen({
     super.key,

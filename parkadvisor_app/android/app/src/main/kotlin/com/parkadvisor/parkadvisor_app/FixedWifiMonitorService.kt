@@ -280,6 +280,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private val deviceTraceLock = Any()
     private val deviceTraceBuffer = mutableListOf<JSONObject>()
     private var lastDeviceTraceFlushMs: Long = 0L
+    private var lastMoratoriumSkipZeroLogMs: Long = 0L
     private var lastDeviceTraceTsMs: Long = 0L
     @Volatile private var deviceTraceFlushInFlight: Boolean = false
     @Volatile private var deviceTraceFlushPending: Boolean = false
@@ -2759,7 +2760,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         }
 
         if (inCarDepartureConfirmedForSession || departureCountdownRemainingSec > 0) {
-            logDeviceTrace("DEV_CD_MORATORIUM_SKIP", source.uppercase(), mapOf("inCarConf" to inCarDepartureConfirmedForSession, "remSec" to departureCountdownRemainingSec, "btConn" to isCarBtConnected, "charging" to isDeviceCharging, "spd" to getRecentVehicleSpeedKmh()))
+            val _nowMoratoriumMs = SystemClock.elapsedRealtime()
+            val _moratoriumRemSec = departureCountdownRemainingSec
+            if (_moratoriumRemSec > 0 || (_nowMoratoriumMs - lastMoratoriumSkipZeroLogMs) >= 60_000L) {
+                if (_moratoriumRemSec <= 0) lastMoratoriumSkipZeroLogMs = _nowMoratoriumMs
+                logDeviceTrace("DEV_CD_MORATORIUM_SKIP", source.uppercase(), mapOf("inCarConf" to inCarDepartureConfirmedForSession, "remSec" to departureCountdownRemainingSec, "btConn" to isCarBtConnected, "charging" to isDeviceCharging, "spd" to getRecentVehicleSpeedKmh()))
+            }
             persistAndBroadcastState(forceNotification = false)
             return
         }
@@ -5224,7 +5230,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
         if (isCarBtConnected) {
             if (!btDeniedUntilDisconnect) {
-                enterInCarWithDepartureCountdown(source = "bt")
+                if (userActivityState != STATE_IN_CAR || (!inCarDepartureConfirmedForSession && departureCountdownRemainingSec <= 0)) {
+                    enterInCarWithDepartureCountdown(source = "bt")
+                }
             } else {
                 stopNoStepGpsWindow()
                 updateDynamicAccelerometerRegistration(shouldListen = false)
@@ -5253,7 +5261,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         if (isDeviceCharging) {
             if (!chargingIgnoredUntilUnplug && !isAnchoredWithoutFixedWifi()) {
                 chargingSessionHandled = true
-                enterInCarWithDepartureCountdown(source = "charging")
+                if (userActivityState != STATE_IN_CAR || (!inCarDepartureConfirmedForSession && departureCountdownRemainingSec <= 0)) {
+                    enterInCarWithDepartureCountdown(source = "charging")
+                }
             } else {
                 stopNoStepGpsWindow()
                 updateDynamicAccelerometerRegistration(shouldListen = false)
