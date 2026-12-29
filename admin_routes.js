@@ -9,6 +9,7 @@ const PARAM_DEFAULTS = {
   search_fee: 5,
   reward_release: 10,
   release_reward: 10,
+  reward_booking: 10,
   penalty_false_release: 15,
   cancellation_penalty: 15,
   monthly_credits_primary_car: 0,
@@ -562,6 +563,7 @@ const ADMIN_SECTIONS = [
         items: [
           {k:'initial_credits', type:'int', min:0, max:1000, def:50, title:'Crediti iniziali nuovo utente', meta:'Default: 50 cr', desc:'Saldo di benvenuto assegnato automaticamente alla creazione di un nuovo profilo utente.'},
           {k:'reward_release', type:'int', min:0, max:200, def:10, title:'Premio rilascio stallo completato (crediti)', meta:'Default: 10 cr', desc:'Crediti accreditati all’utente quando libera effettivamente il posto auto (transizione a FREE verificata).'},
+          {k:'reward_booking', type:'int', min:0, max:200, def:10, title:'Premio prenotazione stallo (crediti)', meta:'Default: 10 cr', desc:'Crediti accreditati al proprietario dello stallo solo quando un altro utente prenota effettivamente il posto liberato.'},
           {k:'fee_search', type:'int', min:0, max:200, def:5, title:'Costo prenotazione / ricerca stallo (crediti)', meta:'Default: 5 cr', desc:'Crediti scalati per la ricerca/prenotazione (gratuito per profili con flag Beta Tester).'},
           {k:'penalty_false_release', type:'int', min:0, max:200, def:15, title:'Penale falso rilascio / scadenza verifica (crediti)', meta:'Default: 15 cr', desc:'Crediti detratti se un rilascio confermato manualmente scade senza che l’auto lasci lo stallo (0 per auto-attivazioni Beta revocate).'},
           {k:'p_errata_auto', type:'int', min:0, max:200, def:10, title:'Perrata_auto — Penale partenza con auto diversa (crediti)', meta:'Default: 10 cr', desc:'Penale applicata se l’utente annuncia il rilascio di un’auto (es. P1) ma riparte effettivamente con l’altra (P2).'},

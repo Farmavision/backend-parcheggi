@@ -214,6 +214,35 @@ module.exports = function registerParkingRoutes(app, { useSupabase, supabase, db
       }
       const foundOwner = await findUser(spot.user_id);
       const owner = foundOwner ? foundOwner.row : null;
+
+      // Accredito premio prenotazione al proprietario dello stallo (solo se prenotato da altro utente)
+      const bookingReward = Math.max(0, Math.trunc(Number(settings.reward_booking ?? 10)));
+      if (useSupabase && owner && bookingReward > 0 && String(spot.user_id) !== String(userId)) {
+        try {
+          const { data: alreadyRewarded } = await supabase
+            .from('credit_transactions')
+            .select('id')
+            .eq('spot_id', spot.id)
+            .eq('transaction_type', 'REWARD_BOOKING')
+            .limit(1);
+          if (!alreadyRewarded || alreadyRewarded.length === 0) {
+            const ownerBalCol = 'credits_balance' in owner ? 'credits_balance' : 'credits';
+            const ownerNewBal = Number(owner[ownerBalCol] ?? 0) + bookingReward;
+            await supabase
+              .from('users')
+              .update({ [ownerBalCol]: ownerNewBal, updated_at: new Date().toISOString() })
+              .eq(foundOwner.keyCol, owner[foundOwner.keyCol]);
+            await supabase.from('credit_transactions').insert({
+              user_id: owner.id,
+              amount: bookingReward,
+              transaction_type: 'REWARD_BOOKING',
+              spot_id: spot.id,
+            });
+          }
+        } catch (rewErr) {
+          console.error('Errore accredito reward_booking:', rewErr);
+        }
+      }
       const visRaw = String(vehRow?.plate_visible || owner?.car_plate_visible || owner?.license_plate || owner?.plate || '')
         .replace(/\*/g, '')
         .replace(/\s+/g, '');
