@@ -275,6 +275,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private var pendingServiceTtsQueuedElapsedMs: Long = 0L
     private var pendingDepartureTtsRunnable: Runnable? = null
     private var activeTtsFocusReq: Any? = null
+    private var abandonTtsFocusRunnable: Runnable? = null
     private var btDisconnectDebounceRunnable: Runnable? = null
     private var btDisconnectPendingSlot: Int = 0
     private var btDisconnectCurbSnapshot: Location? = null
@@ -2319,16 +2320,26 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
             .build()
     }
 
-    private fun requestServiceTtsAudioFocus(attrs: android.media.AudioAttributes) {
+    private fun requestServiceTtsAudioFocus(
+        attrs: android.media.AudioAttributes,
+        holdMs: Long
+    ) {
         try {
-            val am = getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager ?: return
+            abandonTtsFocusRunnable?.let {
+                handler.removeCallbacks(it)
+                abandonTtsFocusRunnable = null
+            }
+            val am = getSystemService(Context.AUDIO_SERVICE)
+                as? android.media.AudioManager ?: return
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                 abandonServiceTtsAudioFocus()
+                val focusListener =
+                    android.media.AudioManager.OnAudioFocusChangeListener { _ -> }
                 val req = android.media.AudioFocusRequest.Builder(
                     android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
                 )
                     .setAudioAttributes(attrs)
-                    .setOnAudioFocusChangeListener {}
+                    .setOnAudioFocusChangeListener(focusListener)
                     .build()
                 activeTtsFocusReq = req
                 am.requestAudioFocus(req)
@@ -2340,12 +2351,23 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                     android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
                 )
             }
+            val relRun = Runnable {
+                abandonTtsFocusRunnable = null
+                abandonServiceTtsAudioFocus()
+            }
+            abandonTtsFocusRunnable = relRun
+            handler.postDelayed(relRun, holdMs)
         } catch (_: Exception) {}
     }
 
     private fun abandonServiceTtsAudioFocus() {
         try {
-            val am = getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager ?: return
+            abandonTtsFocusRunnable?.let {
+                handler.removeCallbacks(it)
+                abandonTtsFocusRunnable = null
+            }
+            val am = getSystemService(Context.AUDIO_SERVICE)
+                as? android.media.AudioManager ?: return
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                 val req = activeTtsFocusReq as? android.media.AudioFocusRequest
                 activeTtsFocusReq = null
@@ -2363,20 +2385,41 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         try {
             tts.setAudioAttributes(audioAttrs)
         } catch (_: Exception) {}
-        requestServiceTtsAudioFocus(audioAttrs)
+        val holdMs = (phrase.length * 80L + 1500L).coerceIn(3000L, 10_000L)
+        requestServiceTtsAudioFocus(audioAttrs, holdMs)
         val uttId = "parkadvisor_cd_${System.currentTimeMillis()}"
         val res = try {
             tts.speak(phrase, TextToSpeech.QUEUE_FLUSH, null, uttId)
         } catch (e: Exception) {
             abandonServiceTtsAudioFocus()
-            logDeviceTrace("DEV_TTS_EVENT", "SPEAK_EXC", mapOf("err" to (e.message ?: "err"), "btConn" to isCarBtConnected))
+            logDeviceTrace(
+                "DEV_TTS_EVENT",
+                "SPEAK_EXC",
+                mapOf("err" to (e.message ?: "err"), "btConn" to isCarBtConnected)
+            )
             TextToSpeech.ERROR
         }
         if (res == TextToSpeech.ERROR) {
             abandonServiceTtsAudioFocus()
-            logDeviceTrace("DEV_TTS_EVENT", "SPEAK_ERR", mapOf("btConn" to isCarBtConnected, "slot" to connectedCarBtSlot, "src" to departureTriggerSource))
+            logDeviceTrace(
+                "DEV_TTS_EVENT",
+                "SPEAK_ERR",
+                mapOf(
+                    "btConn" to isCarBtConnected,
+                    "slot" to connectedCarBtSlot,
+                    "src" to departureTriggerSource
+                )
+            )
         } else {
-            logDeviceTrace("DEV_TTS_EVENT", "SPEAK_OK", mapOf("btConn" to isCarBtConnected, "slot" to connectedCarBtSlot, "src" to departureTriggerSource))
+            logDeviceTrace(
+                "DEV_TTS_EVENT",
+                "SPEAK_OK",
+                mapOf(
+                    "btConn" to isCarBtConnected,
+                    "slot" to connectedCarBtSlot,
+                    "src" to departureTriggerSource
+                )
+            )
         }
     }
 
@@ -2387,36 +2430,35 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         serviceTts = TextToSpeech(applicationContext) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 val langRes = serviceTts?.setLanguage(java.util.Locale.ITALIAN)
-                if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                if (langRes == TextToSpeech.LANG_MISSING_DATA ||
+                    langRes == TextToSpeech.LANG_NOT_SUPPORTED
+                ) {
                     serviceTts?.setLanguage(java.util.Locale.getDefault())
                 }
                 try {
                     serviceTts?.setAudioAttributes(audioAttrs)
-                    serviceTts?.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
-                        override fun onStart(utteranceId: String?) {}
-                        override fun onDone(utteranceId: String?) {
-                            handler.post { abandonServiceTtsAudioFocus() }
-                        }
-                        @Deprecated("Deprecated in Java")
-                        override fun onError(utteranceId: String?) {
-                            handler.post { abandonServiceTtsAudioFocus() }
-                        }
-                    })
                 } catch (_: Exception) {}
                 serviceTtsReady = true
                 val queued = pendingServiceTtsText
                 val queuedAt = pendingServiceTtsQueuedElapsedMs
                 pendingServiceTtsText = null
                 pendingServiceTtsQueuedElapsedMs = 0L
-                val stillFresh = queuedAt > 0L && (SystemClock.elapsedRealtime() - queuedAt) <= 8_000L
-                if (!queued.isNullOrEmpty() && (departureCountdownRemainingSec > 0 || stillFresh)) {
+                val stillFresh = queuedAt > 0L &&
+                    (SystemClock.elapsedRealtime() - queuedAt) <= 8_000L
+                if (!queued.isNullOrEmpty() &&
+                    (departureCountdownRemainingSec > 0 || stillFresh)
+                ) {
                     dispatchServiceTtsPhrase(queued)
                 }
             } else {
                 serviceTtsReady = false
                 pendingServiceTtsText = null
                 pendingServiceTtsQueuedElapsedMs = 0L
-                logDeviceTrace("DEV_TTS_EVENT", "INIT_ERR", mapOf("status" to status, "btConn" to isCarBtConnected))
+                logDeviceTrace(
+                    "DEV_TTS_EVENT",
+                    "INIT_ERR",
+                    mapOf("status" to status, "btConn" to isCarBtConnected)
+                )
             }
         }
     }
@@ -2429,29 +2471,42 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     ): String {
         fun cleanSpeech(raw: String): String {
             return raw
-                .replace(Regex("\{sec\}\s*s\b", RegexOption.IGNORE_CASE), "$countdownSec secondi")
+                .replace(
+                    Regex("\\{sec\\}\\s*s\\b", RegexOption.IGNORE_CASE),
+                    "$countdownSec secondi"
+                )
                 .replace("{sec}", "$countdownSec")
                 .replace("•", ". ")
                 .replace("·", ". ")
                 .replace("|", ". ")
-                .replace(Regex("\s+"), " ")
+                .replace(Regex("\\s+"), " ")
                 .trim()
                 .trimEnd('.', ',', ';', ':')
         }
         val validSlot = if (slot == 2) 2 else 1
-        val rawCar = if (validSlot == 2) prefs.getString("car_p2_label", null) else prefs.getString("car_p1_label", null)
+        val rawCar = if (validSlot == 2) {
+            prefs.getString("car_p2_label", null)
+        } else {
+            prefs.getString("car_p1_label", null)
+        }
         val defCar = if (validSlot == 2) "Auto 2" else "Auto 1"
         val spokenCar = cleanCarDisplayLabel(rawCar, defCar)
-            .replace(Regex("\s*\(P[12]\)\s*", RegexOption.IGNORE_CASE), " ")
-            .replace(Regex("\s+"), " ")
+            .replace(Regex("\\s*\\(P[12]\\)\\s*", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("\\s+"), " ")
             .trim()
             .ifEmpty { defCar }
         val isCustomSingleCar = !spokenCar.equals("Auto 1", ignoreCase = true) &&
             !spokenCar.equals("Auto P1", ignoreCase = true)
-        val includeCar = willAutoRelease && (hasSecondaryCarConfigured() || isCustomSingleCar)
+        val includeCar = willAutoRelease &&
+            (hasSecondaryCarConfigured() || isCustomSingleCar)
 
-        val rawTitle = getNotifText("departure_countdown", "title", "Il sistema ha rilevato la ripartenza")
-        val baseTitle = cleanSpeech(rawTitle).ifEmpty { "Il sistema ha rilevato la ripartenza" }
+        val rawTitle = getNotifText(
+            "departure_countdown",
+            "title",
+            "Il sistema ha rilevato la ripartenza"
+        )
+        val baseTitle = cleanSpeech(rawTitle)
+            .ifEmpty { "Il sistema ha rilevato la ripartenza" }
         val head = if (includeCar && !baseTitle.contains(spokenCar, ignoreCase = true)) {
             "$baseTitle con $spokenCar"
         } else {
