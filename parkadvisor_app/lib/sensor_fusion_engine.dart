@@ -1445,6 +1445,11 @@ class SensorFusionEngine extends ChangeNotifier {
     await _recordParkingSpot('SIMULATION', slot: effSlot);
   }
 
+  Future<void> manualParkHere({int? slot}) async {
+    final int effSlot = ((slot ?? effectiveSimulationSlot) == 2 && hasSecondaryCarConfigured) ? 2 : 1;
+    await _recordParkingSpot('MANUAL_FIX', slot: effSlot);
+  }
+
   Future<void> simulateApproach100m({int? slot}) async {
     final int effSlot = ((slot ?? effectiveSimulationSlot) == 2 && hasSecondaryCarConfigured) ? 2 : 1;
     final bool slotHasPark = effSlot == 2 ? (isP2CarParked && !p2HiddenByPrivacy) : isCarParked;

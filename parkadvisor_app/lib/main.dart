@@ -2,6 +2,7 @@ import 'package:geolocator/geolocator.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'vehicle_avatar.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -583,6 +584,87 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     } catch (_) {}
   }
 
+  Future<void> _manualFixParkingForSlot(int slot) async {
+    final int effSlot = (slot == 2 && _sensorEngine.hasSecondaryCarConfigured) ? 2 : 1;
+    final String carLbl = effSlot == 2 ? _sensorEngine.secondaryCarLabel : _sensorEngine.primaryCarLabel;
+    if (_sensorEngine.isCoMoving) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Bloccato: sei in Co-Movimento. Sgancia prima il co-movimento.')),
+        );
+      }
+      return;
+    }
+    await _sensorEngine.manualParkHere(slot: effSlot);
+    _loadLocalAndRemoteUser();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: const Color(0xFF0F9D73),
+          content: Text('Fix parcheggio salvato per P$effSlot • $carLbl.'),
+        ),
+      );
+    }
+  }
+
+  Future<void> _confirmAndCancelParkingForSlot(int slot) async {
+    final int effSlot = (slot == 2 && _sensorEngine.hasSecondaryCarConfigured) ? 2 : 1;
+    final String carLbl = effSlot == 2 ? _sensorEngine.secondaryCarLabel : _sensorEngine.primaryCarLabel;
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dCtx) => AlertDialog(
+        title: Text('Cancella parcheggio (P$effSlot)'),
+        content: Text(
+          'Vuoi rimuovere il pin del parcheggio per P$effSlot • $carLbl?\n\n'
+          'La posizione verrà cancellata senza condividere lo stallo con la community.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dCtx, false),
+            child: const Text('Mantieni'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.red.shade700),
+            onPressed: () => Navigator.pop(dCtx, true),
+            child: const Text('Cancella parcheggio'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$_backendBaseUrl/api/parking/cancel-park'),
+            headers: _headers,
+            body: json.encode({
+              'userId': _userId,
+              'vehicleSlot': effSlot,
+            }),
+          )
+          .timeout(const Duration(seconds: 6));
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        await _sensorEngine.clearLocalParkingOnly(effSlot);
+        _loadLocalAndRemoteUser();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Parcheggio P$effSlot • $carLbl cancellato.')),
+          );
+        }
+      } else if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Impossibile cancellare il parcheggio (HTTP ${res.statusCode}).')),
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Errore di rete durante la cancellazione del parcheggio.')),
+        );
+      }
+    }
+  }
+
   // [GEOFENCE_SOLID_V4]
   BuildContext? _releaseAlertCtx;
   bool _isReleaseAlertOpen = false;
@@ -833,13 +915,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('ParkNow!'),
-        backgroundColor: Colors.indigo,
+        title: const Text('ParkNow!', style: TextStyle(fontWeight: FontWeight.w700)),
+        backgroundColor: const Color(0xFF1D63ED),
         foregroundColor: Colors.white,
+        elevation: 0,
         actions: [
           Center(
             child: Padding(
-              padding: const EdgeInsets.only(right: 6),
+              padding: const EdgeInsets.only(right: 12),
               child: Material(
                 color: Colors.white24,
                 borderRadius: BorderRadius.circular(16),
@@ -869,15 +952,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               ),
             ),
           ),
-          IconButton(
-            icon: const Icon(Icons.person),
-            tooltip: 'Profilo e Impostazioni',
-            onPressed: () async {
-              await Navigator.push(context, MaterialPageRoute(builder: (_) => const ProfileScreen()));
-              await _sensorEngine.reloadUserPreferences();
-              _loadLocalAndRemoteUser();
-            },
-          ),
         ],
       ),
       bottomNavigationBar: Container(
@@ -902,12 +976,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 await Navigator.push(
                   context,
                   MaterialPageRoute(
-                    builder: (_) => SearchParkingScreen(
-                      sensorEngine: _sensorEngine,
-                      backendBaseUrl: _backendBaseUrl,
-                      userId: _userId,
-                      searchRadiusM: _searchRadiusM,
-                    ),
+                    builder: (_) => CreditsScreen(initialBalance: _creditsBalance),
                   ),
                 );
                 if (mounted) _loadLocalAndRemoteUser();
@@ -939,9 +1008,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 label: 'Home',
               ),
               BottomNavigationBarItem(
-                icon: Icon(Icons.map_outlined),
-                activeIcon: Icon(Icons.map),
-                label: 'Mappa',
+                icon: Icon(Icons.account_balance_wallet_outlined),
+                activeIcon: Icon(Icons.account_balance_wallet),
+                label: 'Crediti',
               ),
               BottomNavigationBarItem(
                 icon: Icon(Icons.directions_car_outlined),
@@ -1062,212 +1131,427 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             ),
           ],
           const SizedBox(height: 16),
-          Row(
-            children: [
-              Expanded(
-                child: ElevatedButton.icon(
-                  onPressed: () {
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (_) => FindMyCarScreen(
-                          sensorEngine: _sensorEngine,
-                          backendBaseUrl: _backendBaseUrl,
-                          userId: _userId,
-                        ),
-                      ),
-                    );
-                  },
-                  icon: const Icon(Icons.directions_car),
-                  label: const Text('Trova la mia auto', textAlign: TextAlign.center),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.teal.shade700,
-                    foregroundColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 8),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: ElevatedButton.icon(
-                  onPressed: () async {
-                    await Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (_) => SearchParkingScreen(
-                          sensorEngine: _sensorEngine,
-                          backendBaseUrl: _backendBaseUrl,
-                          userId: _userId,
-                          searchRadiusM: _searchRadiusM,
-                        ),
-                      ),
-                    );
-                    _loadLocalAndRemoteUser();
-                  },
-                  icon: const Icon(Icons.local_parking),
-                  label: const Text('Trova parcheggio', textAlign: TextAlign.center),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.indigo,
-                    foregroundColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 8),
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 18),
-          const Text('I tuoi veicoli', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
-          const SizedBox(height: 8),
-          SizedBox(
-            height: 92,
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              children: [
-                SizedBox(
+          Builder(
+            builder: (context) {
+              final int selSlot = _sensorEngine.effectiveSimulationSlot;
+              final bool hasP2 = _sensorEngine.hasSecondaryCarConfigured;
+              final String selLabel = (selSlot == 2 && hasP2)
+                  ? _sensorEngine.secondaryCarLabel
+                  : _sensorEngine.primaryCarLabel;
+              final bool p1Parked = _sensorEngine.isCarParked;
+              final bool p2Parked = _sensorEngine.isP2CarParked && !_sensorEngine.p2HiddenByPrivacy;
+              final bool selParked = selSlot == 2 ? p2Parked : p1Parked;
+              final String findCarSub = selParked
+                  ? 'Ultima sosta: ${_sensorEngine.userActivityLabel}'
+                  : 'Nessuna sosta attiva (P$selSlot)';
+
+              Widget buildVehicleCard({
+                required int slot,
+                required String label,
+                required bool isSelected,
+                required bool isParked,
+              }) {
+                return SizedBox(
                   width: 196,
-                  child: Card(
-                    elevation: 0,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      side: BorderSide(
-                        color: _sensorEngine.effectiveSimulationSlot == 1 ? const Color(0xFF1D63ED) : Colors.grey.shade300,
-                        width: _sensorEngine.effectiveSimulationSlot == 1 ? 1.8 : 1,
-                      ),
-                    ),
+                  child: Material(
+                    color: isSelected ? const Color(0xFFF2F7FF) : Colors.white,
+                    borderRadius: BorderRadius.circular(14),
                     child: InkWell(
-                      borderRadius: BorderRadius.circular(12),
-                      onTap: () => _sensorEngine.setSimulationTargetSlot(1),
-                      child: Padding(
-                        padding: const EdgeInsets.all(12),
+                      borderRadius: BorderRadius.circular(14),
+                      onTap: () {
+                        _sensorEngine.setSimulationTargetSlot(slot);
+                        _sensorEngine.selectActiveCarSlot(slot);
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: isSelected ? const Color(0xFF1D63ED) : const Color(0xFFDDE3EC),
+                            width: isSelected ? 2.0 : 1.0,
+                          ),
+                        ),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
                             Row(
                               mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                const Icon(Icons.directions_car, size: 22),
-                                if (_sensorEngine.effectiveSimulationSlot == 1)
+                                VehicleAvatarWidget(
+                                  label: label,
+                                  slot: slot,
+                                  width: 72,
+                                  height: 40,
+                                  isActive: isSelected,
+                                ),
+                                if (isSelected)
                                   Container(
-                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
                                     decoration: BoxDecoration(
-                                      color: const Color(0xFF15803D),
+                                      color: const Color(0xFF0F9D73),
                                       borderRadius: BorderRadius.circular(999),
                                     ),
-                                    child: const Text('Active', style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w600)),
+                                    child: const Text(
+                                      'Active',
+                                      style: TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  )
+                                else if (isParked)
+                                  Container(
+                                    width: 9,
+                                    height: 9,
+                                    margin: const EdgeInsets.only(top: 4),
+                                    decoration: const BoxDecoration(
+                                      color: Color(0xFF0F9D73),
+                                      shape: BoxShape.circle,
+                                    ),
                                   ),
                               ],
                             ),
-                            Text('P1 • ${_sensorEngine.primaryCarLabel}', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
+                            Text(
+                              'P$slot • $label',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w700,
+                                fontSize: 13.5,
+                                color: Color(0xFF0F172A),
+                              ),
+                            ),
                           ],
                         ),
                       ),
                     ),
                   ),
-                ),
-                if (_sensorEngine.hasSecondaryCarConfigured) ...[
-                  const SizedBox(width: 10),
-                  SizedBox(
-                    width: 196,
-                    child: Card(
-                      elevation: 0,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        side: BorderSide(
-                          color: _sensorEngine.effectiveSimulationSlot == 2 ? const Color(0xFF1D63ED) : Colors.grey.shade300,
-                          width: _sensorEngine.effectiveSimulationSlot == 2 ? 1.8 : 1,
-                        ),
-                      ),
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(12),
-                        onTap: () => _sensorEngine.setSimulationTargetSlot(2),
-                        child: Padding(
-                          padding: const EdgeInsets.all(12),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              Row(
-                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                children: [
-                                  const Icon(Icons.directions_car_outlined, size: 22),
-                                  if (_sensorEngine.effectiveSimulationSlot == 2)
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                                      decoration: BoxDecoration(
-                                        color: const Color(0xFF15803D),
-                                        borderRadius: BorderRadius.circular(999),
-                                      ),
-                                      child: const Text('Active', style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w600)),
+                );
+              }
+
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: SizedBox(
+                          height: 116,
+                          child: Material(
+                            color: const Color(0xFF009B72),
+                            borderRadius: BorderRadius.circular(16),
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(16),
+                              onTap: () {
+                                Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (_) => FindMyCarScreen(
+                                      sensorEngine: _sensorEngine,
+                                      backendBaseUrl: _backendBaseUrl,
+                                      userId: _userId,
                                     ),
-                                ],
+                                  ),
+                                );
+                              },
+                              child: Padding(
+                                padding: const EdgeInsets.all(14),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    const Row(
+                                      children: [
+                                        Icon(Icons.location_on, color: Colors.white, size: 28),
+                                        SizedBox(width: 2),
+                                        Icon(Icons.directions_car_filled, color: Colors.white, size: 20),
+                                      ],
+                                    ),
+                                    Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        const Text(
+                                          'Trova la mia auto',
+                                          style: TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 15.5,
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          findCarSub,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            color: Color(0xFFD9F7EE),
+                                            fontSize: 12,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
                               ),
-                              Text('P2 • ${_sensorEngine.secondaryCarLabel}', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
-                            ],
+                            ),
                           ),
                         ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: SizedBox(
+                          height: 116,
+                          child: Material(
+                            color: const Color(0xFF1D63ED),
+                            borderRadius: BorderRadius.circular(16),
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(16),
+                              onTap: () async {
+                                await Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (_) => SearchParkingScreen(
+                                      sensorEngine: _sensorEngine,
+                                      backendBaseUrl: _backendBaseUrl,
+                                      userId: _userId,
+                                      searchRadiusM: _searchRadiusM,
+                                    ),
+                                  ),
+                                );
+                                _loadLocalAndRemoteUser();
+                              },
+                              child: Padding(
+                                padding: const EdgeInsets.all(14),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    Container(
+                                      width: 28,
+                                      height: 28,
+                                      decoration: BoxDecoration(
+                                        color: Colors.white,
+                                        borderRadius: BorderRadius.circular(14),
+                                      ),
+                                      alignment: Alignment.center,
+                                      child: const Text(
+                                        'P',
+                                        style: TextStyle(
+                                          color: Color(0xFF1D63ED),
+                                          fontWeight: FontWeight.w900,
+                                          fontSize: 16,
+                                        ),
+                                      ),
+                                    ),
+                                    const Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          'Trova parcheggio',
+                                          style: TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 15.5,
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                        SizedBox(height: 2),
+                                        Text(
+                                          'Cerca parcheggi vicini',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            color: Color(0xFFDBE8FF),
+                                            fontSize: 12,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 18),
+                  const Text(
+                    'I tuoi veicoli',
+                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: Color(0xFF0F172A)),
+                  ),
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    height: 102,
+                    child: ListView(
+                      scrollDirection: Axis.horizontal,
+                      children: [
+                        buildVehicleCard(
+                          slot: 1,
+                          label: _sensorEngine.primaryCarLabel,
+                          isSelected: selSlot == 1,
+                          isParked: p1Parked,
+                        ),
+                        if (hasP2) ...[
+                          const SizedBox(width: 10),
+                          buildVehicleCard(
+                            slot: 2,
+                            label: _sensorEngine.secondaryCarLabel,
+                            isSelected: selSlot == 2,
+                            isParked: p2Parked,
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  Card(
+                    elevation: 0,
+                    color: Colors.white,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(16),
+                      side: const BorderSide(color: Color(0xFFDDE3EC)),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Text(
+                            'Sosta Attiva • $selLabel',
+                            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: Color(0xFF0F172A)),
+                          ),
+                          const SizedBox(height: 6),
+                          Row(
+                            children: [
+                              Icon(
+                                selParked ? Icons.check_circle : Icons.info_outline,
+                                size: 16,
+                                color: selParked ? const Color(0xFF0F9D73) : Colors.grey.shade600,
+                              ),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  selParked
+                                      ? '${_sensorEngine.userActivityLabel} (P$selSlot) • Sosta registrata'
+                                      : '${_sensorEngine.userActivityLabel} (P$selSlot) • Nessuna sosta attiva',
+                                  style: TextStyle(color: Colors.grey.shade700, fontSize: 13),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 12),
+                          OutlinedButton(
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: const Color(0xFF0F172A),
+                              side: const BorderSide(color: Color(0xFFCBD5E1)),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              padding: const EdgeInsets.symmetric(vertical: 12),
+                            ),
+                            onPressed: () {
+                              Navigator.push(
+                                context,
+                                MaterialPageRoute(
+                                  builder: (_) => FindMyCarScreen(
+                                    sensorEngine: _sensorEngine,
+                                    backendBaseUrl: _backendBaseUrl,
+                                    userId: _userId,
+                                  ),
+                                ),
+                              );
+                            },
+                            child: const Text(
+                              'Gestisci / Termina sosta',
+                              style: TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Card(
+                    elevation: 0,
+                    color: Colors.white,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(16),
+                      side: const BorderSide(color: Color(0xFFDDE3EC)),
+                    ),
+                    child: Theme(
+                      data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+                      child: ExpansionTile(
+                        leading: const Icon(Icons.tune, color: Color(0xFF1E293B)),
+                        title: const Text(
+                          'Calibrazione manuale',
+                          style: TextStyle(fontWeight: FontWeight.w600, color: Color(0xFF0F172A)),
+                        ),
+                        subtitle: Text(
+                          'Auto selezionata: P$selSlot • $selLabel',
+                          style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                        ),
+                        childrenPadding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: ElevatedButton.icon(
+                                  style: ElevatedButton.styleFrom(
+                                    backgroundColor: const Color(0xFF1D63ED),
+                                    foregroundColor: Colors.white,
+                                    elevation: 0,
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(10),
+                                    ),
+                                    padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
+                                  ),
+                                  onPressed: () => _manualFixParkingForSlot(selSlot),
+                                  icon: const Icon(Icons.my_location, size: 18),
+                                  label: const Text('Fix parcheggio', textAlign: TextAlign.center),
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: OutlinedButton.icon(
+                                  style: OutlinedButton.styleFrom(
+                                    foregroundColor: const Color(0xFFB91C1C),
+                                    side: const BorderSide(color: Color(0xFFFCA5A5)),
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(10),
+                                    ),
+                                    padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
+                                  ),
+                                  onPressed: () => _confirmAndCancelParkingForSlot(selSlot),
+                                  icon: const Icon(Icons.delete_outline, size: 18),
+                                  label: const Text('Cancella parcheggio', textAlign: TextAlign.center),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          Align(
+                            alignment: Alignment.centerRight,
+                            child: TextButton.icon(
+                              onPressed: () async {
+                                await Navigator.push(context, MaterialPageRoute(builder: (_) => const ProfileScreen()));
+                                await _sensorEngine.reloadUserPreferences();
+                                _loadLocalAndRemoteUser();
+                              },
+                              icon: const Icon(Icons.settings_outlined, size: 16),
+                              label: const Text('Impostazioni profilo e sensori'),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ),
                 ],
-              ],
-            ),
-          ),
-          const SizedBox(height: 14),
-          Card(
-            elevation: 0,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
-              side: BorderSide(color: Colors.grey.shade300),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(
-                    'Sosta Attiva • ${_sensorEngine.effectiveSimulationSlot == 2 && _sensorEngine.hasSecondaryCarConfigured ? _sensorEngine.secondaryCarLabel : _sensorEngine.primaryCarLabel}',
-                    style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(_sensorEngine.userActivityLabel, style: TextStyle(color: Colors.grey.shade700, fontSize: 13)),
-                  const SizedBox(height: 12),
-                  OutlinedButton(
-                    onPressed: () {
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (_) => FindMyCarScreen(
-                            sensorEngine: _sensorEngine,
-                            backendBaseUrl: _backendBaseUrl,
-                            userId: _userId,
-                          ),
-                        ),
-                      );
-                    },
-                    child: const Text('Gestisci / Termina sosta'),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 10),
-          Card(
-            elevation: 0,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
-              side: BorderSide(color: Colors.grey.shade300),
-            ),
-            child: ListTile(
-              leading: const Icon(Icons.tune),
-              title: const Text('Calibrazione manuale'),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () async {
-                await Navigator.push(context, MaterialPageRoute(builder: (_) => const ProfileScreen()));
-                await _sensorEngine.reloadUserPreferences();
-                _loadLocalAndRemoteUser();
-              },
-            ),
+              );
+            },
           ),
           const SizedBox(height: 24),
           const Text('Pannello Collaudo & Simulazione', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
