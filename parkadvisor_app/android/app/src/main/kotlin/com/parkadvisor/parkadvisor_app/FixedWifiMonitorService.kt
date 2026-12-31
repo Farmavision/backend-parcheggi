@@ -272,6 +272,9 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
     private var serviceTts: TextToSpeech? = null
     private var serviceTtsReady: Boolean = false
     private var pendingServiceTtsText: String? = null
+    private var pendingServiceTtsQueuedElapsedMs: Long = 0L
+    private var pendingDepartureTtsRunnable: Runnable? = null
+    private var activeTtsFocusReq: Any? = null
     private var btDisconnectDebounceRunnable: Runnable? = null
     private var btDisconnectPendingSlot: Int = 0
     private var btDisconnectCurbSnapshot: Location? = null
@@ -1242,6 +1245,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         syncRemoteSystemSettingsIfNeeded(force = true)
         ScheduledReleaseEngine.reconcileAndSchedule(this, prefs)
         startGeofenceSyncWatchdog()
+        warmUpServiceTts()
 
         evaluateConnectedWifiState()
     }
@@ -1279,6 +1283,8 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         cleanupCoTravelTimersAndGps()
         stopPassiveInCarLocation()
         stopParkingCaptureSession()
+        pendingDepartureTtsRunnable?.let { handler.removeCallbacks(it); pendingDepartureTtsRunnable = null }
+        abandonServiceTtsAudioFocus()
         try {
             serviceTts?.stop()
             serviceTts?.shutdown()
@@ -1286,6 +1292,7 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         serviceTts = null
         serviceTtsReady = false
         pendingServiceTtsText = null
+        pendingServiceTtsQueuedElapsedMs = 0L
         updateDynamicAccelerometerRegistration(shouldListen = false)
         stepStoppedRunnable?.let { handler.removeCallbacks(it) }
         anchoredStepResetRunnable?.let { handler.removeCallbacks(it) }
@@ -2305,63 +2312,184 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         handler.postDelayed(checkRun, 240L)
     }
 
+    private fun buildServiceTtsAudioAttrs(): android.media.AudioAttributes {
+        return android.media.AudioAttributes.Builder()
+            .setUsage(android.media.AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+    }
+
+    private fun requestServiceTtsAudioFocus(attrs: android.media.AudioAttributes) {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager ?: return
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                abandonServiceTtsAudioFocus()
+                val req = android.media.AudioFocusRequest.Builder(
+                    android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+                )
+                    .setAudioAttributes(attrs)
+                    .setOnAudioFocusChangeListener {}
+                    .build()
+                activeTtsFocusReq = req
+                am.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(
+                    null,
+                    android.media.AudioManager.STREAM_MUSIC,
+                    android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+                )
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun abandonServiceTtsAudioFocus() {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager ?: return
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                val req = activeTtsFocusReq as? android.media.AudioFocusRequest
+                activeTtsFocusReq = null
+                if (req != null) am.abandonAudioFocusRequest(req)
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(null)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun dispatchServiceTtsPhrase(phrase: String) {
+        val tts = serviceTts ?: return
+        val audioAttrs = buildServiceTtsAudioAttrs()
+        try {
+            tts.setAudioAttributes(audioAttrs)
+        } catch (_: Exception) {}
+        requestServiceTtsAudioFocus(audioAttrs)
+        val uttId = "parkadvisor_cd_${System.currentTimeMillis()}"
+        val res = try {
+            tts.speak(phrase, TextToSpeech.QUEUE_FLUSH, null, uttId)
+        } catch (e: Exception) {
+            abandonServiceTtsAudioFocus()
+            logDeviceTrace("DEV_TTS_EVENT", "SPEAK_EXC", mapOf("err" to (e.message ?: "err"), "btConn" to isCarBtConnected))
+            TextToSpeech.ERROR
+        }
+        if (res == TextToSpeech.ERROR) {
+            abandonServiceTtsAudioFocus()
+            logDeviceTrace("DEV_TTS_EVENT", "SPEAK_ERR", mapOf("btConn" to isCarBtConnected, "slot" to connectedCarBtSlot, "src" to departureTriggerSource))
+        } else {
+            logDeviceTrace("DEV_TTS_EVENT", "SPEAK_OK", mapOf("btConn" to isCarBtConnected, "slot" to connectedCarBtSlot, "src" to departureTriggerSource))
+        }
+    }
+
+    private fun warmUpServiceTts() {
+        if (serviceTts != null) return
+        serviceTtsReady = false
+        val audioAttrs = buildServiceTtsAudioAttrs()
+        serviceTts = TextToSpeech(applicationContext) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                val langRes = serviceTts?.setLanguage(java.util.Locale.ITALIAN)
+                if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    serviceTts?.setLanguage(java.util.Locale.getDefault())
+                }
+                try {
+                    serviceTts?.setAudioAttributes(audioAttrs)
+                    serviceTts?.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) {}
+                        override fun onDone(utteranceId: String?) {
+                            handler.post { abandonServiceTtsAudioFocus() }
+                        }
+                        @Deprecated("Deprecated in Java")
+                        override fun onError(utteranceId: String?) {
+                            handler.post { abandonServiceTtsAudioFocus() }
+                        }
+                    })
+                } catch (_: Exception) {}
+                serviceTtsReady = true
+                val queued = pendingServiceTtsText
+                val queuedAt = pendingServiceTtsQueuedElapsedMs
+                pendingServiceTtsText = null
+                pendingServiceTtsQueuedElapsedMs = 0L
+                val stillFresh = queuedAt > 0L && (SystemClock.elapsedRealtime() - queuedAt) <= 8_000L
+                if (!queued.isNullOrEmpty() && (departureCountdownRemainingSec > 0 || stillFresh)) {
+                    dispatchServiceTtsPhrase(queued)
+                }
+            } else {
+                serviceTtsReady = false
+                pendingServiceTtsText = null
+                pendingServiceTtsQueuedElapsedMs = 0L
+                logDeviceTrace("DEV_TTS_EVENT", "INIT_ERR", mapOf("status" to status, "btConn" to isCarBtConnected))
+            }
+        }
+    }
+
+    private fun buildDepartureVoicePhrase(
+        userLvl: Int,
+        slot: Int,
+        countdownSec: Int,
+        willAutoRelease: Boolean
+    ): String {
+        fun cleanSpeech(raw: String): String {
+            return raw
+                .replace(Regex("\{sec\}\s*s\b", RegexOption.IGNORE_CASE), "$countdownSec secondi")
+                .replace("{sec}", "$countdownSec")
+                .replace("•", ". ")
+                .replace("·", ". ")
+                .replace("|", ". ")
+                .replace(Regex("\s+"), " ")
+                .trim()
+                .trimEnd('.', ',', ';', ':')
+        }
+        val validSlot = if (slot == 2) 2 else 1
+        val rawCar = if (validSlot == 2) prefs.getString("car_p2_label", null) else prefs.getString("car_p1_label", null)
+        val defCar = if (validSlot == 2) "Auto 2" else "Auto 1"
+        val spokenCar = cleanCarDisplayLabel(rawCar, defCar)
+            .replace(Regex("\s*\(P[12]\)\s*", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("\s+"), " ")
+            .trim()
+            .ifEmpty { defCar }
+        val isCustomSingleCar = !spokenCar.equals("Auto 1", ignoreCase = true) &&
+            !spokenCar.equals("Auto P1", ignoreCase = true)
+        val includeCar = willAutoRelease && (hasSecondaryCarConfigured() || isCustomSingleCar)
+
+        val rawTitle = getNotifText("departure_countdown", "title", "Il sistema ha rilevato la ripartenza")
+        val baseTitle = cleanSpeech(rawTitle).ifEmpty { "Il sistema ha rilevato la ripartenza" }
+        val head = if (includeCar && !baseTitle.contains(spokenCar, ignoreCase = true)) {
+            "$baseTitle con $spokenCar"
+        } else {
+            baseTitle
+        }
+
+        if (userLvl == 2) {
+            return "$head. Vuoi condividere il parcheggio?"
+        }
+        if (!willAutoRelease) {
+            return "$head. Conferma ingresso in auto tra $countdownSec secondi. Premi nega se non sei in auto."
+        }
+        if (countdownSec <= 8) {
+            return "$head. Condivisione tra $countdownSec secondi."
+        }
+        val rawBody = getNotifText(
+            "departure_countdown",
+            "body",
+            "Conferma automatica tra {sec}s • Premi NEGA se non sei in auto."
+        )
+        val bodySpeech = cleanSpeech(rawBody)
+        return if (bodySpeech.isNotEmpty()) "$head. $bodySpeech." else head
+    }
+
     private fun speakServiceAnnouncement(text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
-        val audioAttrs = android.media.AudioAttributes.Builder()
-            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
-            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
-            .build()
-
-        fun dispatchSpeak(phrase: String) {
-            val tts = serviceTts ?: return
-            try {
-                tts.setAudioAttributes(audioAttrs)
-            } catch (_: Exception) {}
-            val uttId = "parkadvisor_cd_${System.currentTimeMillis()}"
-            val res = try {
-                tts.speak(phrase, TextToSpeech.QUEUE_FLUSH, null, uttId)
-            } catch (e: Exception) {
-                logDeviceTrace("DEV_TTS_EVENT", "SPEAK_EXC", mapOf("err" to (e.message ?: "err"), "btConn" to isCarBtConnected))
-                TextToSpeech.ERROR
-            }
-            if (res == TextToSpeech.ERROR) {
-                logDeviceTrace("DEV_TTS_EVENT", "SPEAK_ERR", mapOf("btConn" to isCarBtConnected, "slot" to connectedCarBtSlot))
-            } else {
-                logDeviceTrace("DEV_TTS_EVENT", "SPEAK_OK", mapOf("btConn" to isCarBtConnected, "slot" to connectedCarBtSlot))
-            }
-        }
-
         if (serviceTts == null) {
             pendingServiceTtsText = clean
-            serviceTtsReady = false
-            serviceTts = TextToSpeech(applicationContext) { status ->
-                if (status == TextToSpeech.SUCCESS) {
-                    val langRes = serviceTts?.setLanguage(java.util.Locale.ITALIAN)
-                    if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
-                        serviceTts?.setLanguage(java.util.Locale.getDefault())
-                    }
-                    try {
-                        serviceTts?.setAudioAttributes(audioAttrs)
-                    } catch (_: Exception) {}
-                    serviceTtsReady = true
-                    val queued = pendingServiceTtsText
-                    pendingServiceTtsText = null
-                    if (!queued.isNullOrEmpty() && departureCountdownRemainingSec > 0) {
-                        dispatchSpeak(queued)
-                    }
-                } else {
-                    serviceTtsReady = false
-                    pendingServiceTtsText = null
-                    logDeviceTrace("DEV_TTS_EVENT", "INIT_ERR", mapOf("status" to status, "btConn" to isCarBtConnected))
-                }
-            }
+            pendingServiceTtsQueuedElapsedMs = SystemClock.elapsedRealtime()
+            warmUpServiceTts()
             return
         }
         if (serviceTtsReady) {
-            dispatchSpeak(clean)
+            dispatchServiceTtsPhrase(clean)
         } else {
             pendingServiceTtsText = clean
+            pendingServiceTtsQueuedElapsedMs = SystemClock.elapsedRealtime()
         }
     }
 
@@ -2629,6 +2757,13 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
 
     private fun stopDepartureCountdown(clearNotif: Boolean = true, reason: String = "STOP") {
         val prevRem = departureCountdownRemainingSec
+        pendingDepartureTtsRunnable?.let { handler.removeCallbacks(it); pendingDepartureTtsRunnable = null }
+        if (reason != "COMPLETED") {
+            pendingServiceTtsText = null
+            pendingServiceTtsQueuedElapsedMs = 0L
+            try { serviceTts?.stop() } catch (_: Exception) {}
+            abandonServiceTtsAudioFocus()
+        }
         gpsCountdownSteps = 0
         preCountdownPedSteps6s = 0
         val prevSrc = departureTriggerSource
@@ -2822,12 +2957,31 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         acquireDepartureCountdownWakeLock((departureCountdownRemainingSec + 15) * 1000L)
         logDeviceTrace("DEV_CD_START", source.uppercase(), mapOf("sec" to departureCountdownRemainingSec, "btConn" to isCarBtConnected, "btSlot" to connectedCarBtSlot, "charging" to isDeviceCharging, "leavingSoon" to isLeavingSoonActive, "activeSlot" to activeTargetVehicleSlot, "declSlot" to declaredLeavingSlot, "spd" to getRecentVehicleSpeedKmh()))
         wakeScreenForDepartureAlert()
-        val ttsPhrase = if (userLvl == 2) {
-            "Rilevata ripartenza, vuoi condividere il parcheggio?"
-        } else {
-            "Rilevata ripartenza, condivisione automatica in corso. Premi nega se non sei in auto."
+        val departingSlotForTts = when {
+            isCarBtConnected && (connectedCarBtSlot == 1 || connectedCarBtSlot == 2) -> connectedCarBtSlot
+            declaredLeavingSlot == 1 || declaredLeavingSlot == 2 -> declaredLeavingSlot
+            else -> resolveActualDepartingSlot()
         }
-        speakServiceAnnouncement(ttsPhrase)
+        val willAutoReleaseForTts = shouldExecuteAutoDepartureOnActiveParking()
+        val ttsPhrase = buildDepartureVoicePhrase(
+            userLvl = userLvl,
+            slot = departingSlotForTts,
+            countdownSec = departureCountdownRemainingSec,
+            willAutoRelease = willAutoReleaseForTts
+        )
+        pendingDepartureTtsRunnable?.let { handler.removeCallbacks(it); pendingDepartureTtsRunnable = null }
+        if (source == "bt") {
+            val r = Runnable {
+                pendingDepartureTtsRunnable = null
+                if (departureCountdownRemainingSec > 0) {
+                    speakServiceAnnouncement(ttsPhrase)
+                }
+            }
+            pendingDepartureTtsRunnable = r
+            handler.postDelayed(r, 650L)
+        } else {
+            speakServiceAnnouncement(ttsPhrase)
+        }
         showDepartureCountdownNotification(departureCountdownRemainingSec, isInitial = true)
         persistAndBroadcastState(forceNotification = true)
 
@@ -4305,11 +4459,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         val decl = getPersistedDeclaredLeavingSlot()
         if (decl == 1 || decl == 2) return getParkedLatLonForSlot(decl) != null
         val drv = getPersistedLastDrivenVehicleSlot()
-        if ((drv == 1 || drv == 2) && getParkedLatLonForSlot(drv) == null) return false
         val candSlot = resolveActualDepartingSlot()
         val candCoords = getParkedLatLonForSlot(candSlot) ?: return false
         val nowMs = System.currentTimeMillis()
         val nearCand = if (candSlot == 2) (nowMs - lastNearStallP2Ms) <= 300_000L else (nowMs - lastNearStallP1Ms) <= 300_000L
+        val switchingFromUnparkedLastDriven = (drv == 1 || drv == 2) && getParkedLatLonForSlot(drv) == null
+        if (switchingFromUnparkedLastDriven && candSlot == drv) return false
         if (!nearCand) {
             val refLoc = listOfNotNull(
                 inCarBoardingLocation?.takeIf { (nowMs - inCarBoardingMs) <= 180_000L && it.accuracy <= 65f },
@@ -4320,6 +4475,13 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
                 val dCand = distanceMetersBetween(refLoc.latitude, refLoc.longitude, candCoords.first, candCoords.second)
                 val maxDepDist = max(140f, getRProssimitaStalloM().toFloat() + 110f)
                 if (dCand > maxDepDist) return false
+            } else if (switchingFromUnparkedLastDriven) {
+                val p1Chg = prefs.getBoolean("car_p1_use_charging", true)
+                val p2Chg = prefs.getBoolean("car_p2_use_charging", true)
+                val exclusiveChargingMatch = (isDeviceCharging || departureTriggerSource == "charging") &&
+                    hasSecondaryCarConfigured() &&
+                    ((candSlot == 2 && !p1Chg && p2Chg) || (candSlot == 1 && p1Chg && !p2Chg))
+                if (!exclusiveChargingMatch) return false
             }
         }
         return true
@@ -4405,6 +4567,12 @@ class FixedWifiMonitorService : Service(), SensorEventListener {
         if (declared == 1 || declared == 2) return declared
         if (p1 == null && p2 != null) return 2
         if (p1 != null && p2 == null) return 1
+        if ((isDeviceCharging || departureTriggerSource == "charging") && hasSecondaryCarConfigured()) {
+            val p1Chg = prefs.getBoolean("car_p1_use_charging", true)
+            val p2Chg = prefs.getBoolean("car_p2_use_charging", true)
+            if (!p1Chg && p2Chg && p2 != null) return 2
+            if (p1Chg && !p2Chg && p1 != null) return 1
+        }
         return activeTargetVehicleSlot.coerceIn(1, 2)
     }
 
