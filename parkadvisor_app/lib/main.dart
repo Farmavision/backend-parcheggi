@@ -3,6 +3,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'vehicle_avatar.dart';
+import 'mandatory_onboarding_screen.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -48,6 +49,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   int _searchRadiusM = 500;
   int _creditsBalance = 50;
   Timer? _antiFraudWatchTimer;
+  bool _onboardingCheckDone = false;
+  bool _isOnboardingComplete = false;
+  bool _sensorInitialized = false;
+  OnboardingStatus _onboardingStatus = const OnboardingStatus();
 
   Map<String, String> get _headers => {'Content-Type': 'application/json', 'Accept': 'application/json'};
 
@@ -110,9 +115,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       setState(() {
         _userId = nextId;
         _creditsBalance = 50;
+        _onboardingCheckDone = false;
+        _isOnboardingComplete = false;
       });
       await _sensorEngine.resetForAccountSwitch(nextId);
-      await _loadLocalAndRemoteUser();
+      await _refreshOnboardingGate(syncSensorsIfReady: true);
     }
   }
 
@@ -171,7 +178,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           .timeout(const Duration(seconds: 8));
       if (res.statusCode == 410 && mounted) {
         final deletedId = _userId;
-        if (!SensorFusionEngine.initialPermissionsCompleter.isCompleted) {
+        if (_sensorInitialized && !SensorFusionEngine.initialPermissionsCompleter.isCompleted) {
           await SensorFusionEngine.initialPermissionsCompleter.future.timeout(const Duration(seconds: 4), onTimeout: () {});
         }
         await UserIdentity.handleRemoteAccountDeleted(deletedId);
@@ -183,6 +190,29 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         final remoteRad = (data['search_radius_m'] as num?)?.toInt();
         final remoteLvl = (data['user_level'] as num?)?.toInt();
         final remoteLvlNames = data['user_level_names'] as Map?;
+        final remoteEmail = (data['email'] ?? '').toString().trim();
+        final remotePhone = (data['phone_number'] ?? '').toString().trim();
+        final remoteBrand = (data['car_brand'] ?? '').toString().trim();
+        final remoteModel = (data['car_model'] ?? '').toString().trim();
+        final remoteColor = (data['car_color'] ?? '').toString().trim();
+        final encPlate = (data['car_plate_encrypted'] ?? '').toString().trim();
+        String decodedPlate = '';
+        if (encPlate.isNotEmpty) {
+          try {
+            decodedPlate = utf8.decode(base64Decode(encPlate)).trim().toUpperCase();
+          } catch (_) {}
+        }
+
+        if (remoteEmail.isNotEmpty) await prefs.setString('user_email', remoteEmail);
+        if (data.containsKey('email_verified')) {
+          await prefs.setBool('email_verified', data['email_verified'] == true);
+        }
+        if (remotePhone.isNotEmpty) await prefs.setString('user_phone', remotePhone);
+        if (remoteBrand.isNotEmpty) await prefs.setString('car_brand', remoteBrand);
+        if (remoteModel.isNotEmpty) await prefs.setString('car_model', remoteModel);
+        if (remoteColor.isNotEmpty) await prefs.setString('car_color', remoteColor);
+        if (decodedPlate.isNotEmpty) await prefs.setString('car_plate', decodedPlate);
+
         if (remoteBal != null) {
           await prefs.setInt('credits_balance', remoteBal);
           setState(() => _creditsBalance = remoteBal);
@@ -211,14 +241,39 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         }
       }
     } catch (_) {}
+
+    try {
+      final vRes = await http
+          .get(Uri.parse('$_backendBaseUrl/api/vehicles/my?userId=${Uri.encodeComponent(_userId)}'))
+          .timeout(const Duration(seconds: 8));
+      if (vRes.statusCode == 200) {
+        final vData = json.decode(vRes.body);
+        if (vData is Map) {
+          final dynamic rawPri = vData['primaryVehicle'] ?? vData['primaryCar'] ?? vData['primary'];
+          if (rawPri is Map) {
+            final b = (rawPri['brand'] ?? rawPri['carBrand'] ?? '').toString().trim();
+            final m = (rawPri['model'] ?? rawPri['carModel'] ?? '').toString().trim();
+            final cust = (rawPri['customMakeModel'] ?? rawPri['custom_make_model'] ?? '').toString().trim();
+            final p = (rawPri['plate'] ?? rawPri['carPlate'] ?? '').toString().trim().toUpperCase();
+            final dynamic rawLb = rawPri['lengthBand'] ?? rawPri['length_band'];
+            final int? lb = rawLb is num ? rawLb.toInt() : int.tryParse(rawLb?.toString() ?? '');
+            if (b.isNotEmpty) await prefs.setString('car_brand', b);
+            if (m.isNotEmpty) await prefs.setString('car_model', m);
+            if (cust.isNotEmpty) await prefs.setString('car_custom_make_model', cust);
+            if (p.isNotEmpty) await prefs.setString('car_plate', p);
+            if (lb != null && lb >= 1 && lb <= 5) await prefs.setInt('car_length_band', lb);
+          }
+        }
+      }
+    } catch (_) {}
   }
 
-  Future<void> _initApp() async {
-    unawaited(_loadLocalAndRemoteUser());
+  Future<void> _ensureSensorEngineStarted() async {
+    if (_sensorInitialized) return;
+    _sensorInitialized = true;
     await _sensorEngine.initialize();
     if (mounted) {
       _syncDepartureFullScreenAlert();
-      unawaited(_showFirstLaunchWelcomeIfNeeded());
     }
     try {
       await Future.delayed(const Duration(milliseconds: 500));
@@ -226,6 +281,50 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         await const MethodChannel('parknow/bg_service').invokeMethod('requestFullScreenIntentPermission');
       }
     } catch (_) {}
+  }
+
+  Future<void> _refreshOnboardingGate({bool syncSensorsIfReady = false}) async {
+    await _loadLocalAndRemoteUser();
+    final st = await OnboardingStatus.fromPrefs();
+    final bool ready = st.isComplete && !UserIdentity.needsFirstLaunchChoice;
+    if (mounted) {
+      setState(() {
+        _onboardingStatus = st;
+        _isOnboardingComplete = ready;
+        _onboardingCheckDone = true;
+      });
+    }
+    if (ready && syncSensorsIfReady) {
+      if (_sensorInitialized) {
+        await _sensorEngine.reloadUserPreferences();
+      } else {
+        await _ensureSensorEngineStarted();
+      }
+    }
+  }
+
+  Future<void> _initApp() async {
+    final localStatus = await OnboardingStatus.fromPrefs();
+    if (localStatus.isComplete && !UserIdentity.needsFirstLaunchChoice) {
+      if (mounted) {
+        setState(() {
+          _onboardingStatus = localStatus;
+          _isOnboardingComplete = true;
+          _onboardingCheckDone = true;
+        });
+      }
+      unawaited(_loadLocalAndRemoteUser());
+      await _ensureSensorEngineStarted();
+      return;
+    }
+
+    if (UserIdentity.needsFirstLaunchChoice && mounted) {
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      if (mounted) {
+        await _showFirstLaunchWelcomeIfNeeded();
+      }
+    }
+    await _refreshOnboardingGate(syncSensorsIfReady: true);
   }
 
   Future<void> _checkPendingReleaseExpiration() async {
@@ -913,6 +1012,57 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    if (!_onboardingCheckDone) {
+      return const Scaffold(
+        backgroundColor: Color(0xFFF4F7FB),
+        body: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              CircularProgressIndicator(color: Color(0xFF1D63ED)),
+              SizedBox(height: 16),
+              Text(
+                'Verifica configurazione ParkNow!...',
+                style: TextStyle(fontWeight: FontWeight.w600, color: Color(0xFF334155)),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    if (!_isOnboardingComplete) {
+      return MandatoryOnboardingScreen(
+        status: _onboardingStatus,
+        userId: _userId,
+        backendBaseUrl: _backendBaseUrl,
+        onOpenProfile: () async {
+          await Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => const ProfileScreen()),
+          );
+          await _refreshOnboardingGate(syncSensorsIfReady: true);
+        },
+        onOpenVehicles: () async {
+          await Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (_) => MyCarsScreen(
+                backendBaseUrl: _backendBaseUrl,
+                userId: _userId,
+              ),
+            ),
+          );
+          await _refreshOnboardingGate(syncSensorsIfReady: true);
+        },
+        onRecoverAccount: () async {
+          final rec = await UserIdentity.showEmailRecoveryDialog(context, _backendBaseUrl);
+          if (rec != null && mounted) {
+            await _refreshOnboardingGate(syncSensorsIfReady: true);
+          }
+        },
+        onRetrySync: () => _refreshOnboardingGate(syncSensorsIfReady: true),
+      );
+    }
     return Scaffold(
       appBar: AppBar(
         title: const Text('ParkNow!', style: TextStyle(fontWeight: FontWeight.w700)),
