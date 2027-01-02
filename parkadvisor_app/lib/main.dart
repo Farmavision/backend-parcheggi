@@ -128,7 +128,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     await showDialog<void>(
       context: context,
       barrierDismissible: false,
-      builder: (ctx) => AlertDialog(
+      builder: (ctx) => PopScope(
+        canPop: false,
+        child: AlertDialog(
         icon: Icon(Icons.directions_car_filled, color: Colors.indigo.shade800, size: 38),
         title: const Text('Benvenuto su ParkNow!'),
         content: Text(
@@ -159,6 +161,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             child: const Text('Inizia come Nuovo Utente'),
           ),
         ],
+      ),
       ),
     );
   }
@@ -1036,19 +1039,26 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         userId: _userId,
         backendBaseUrl: _backendBaseUrl,
         onOpenProfile: () async {
+          if (UserIdentity.needsFirstLaunchChoice) {
+            await UserIdentity.confirmStartAsNewUser();
+          }
           await Navigator.push(
             context,
-            MaterialPageRoute(builder: (_) => const ProfileScreen()),
+            MaterialPageRoute(builder: (_) => const ProfileScreen(isOnboardingMandatory: true)),
           );
           await _refreshOnboardingGate(syncSensorsIfReady: true);
         },
         onOpenVehicles: () async {
+          if (UserIdentity.needsFirstLaunchChoice) {
+            await UserIdentity.confirmStartAsNewUser();
+          }
           await Navigator.push(
             context,
             MaterialPageRoute(
               builder: (_) => MyCarsScreen(
                 backendBaseUrl: _backendBaseUrl,
                 userId: _userId,
+                isOnboardingMandatory: true,
               ),
             ),
           );

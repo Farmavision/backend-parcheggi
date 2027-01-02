@@ -10,10 +10,12 @@ typedef _JsonMap = Map<String, dynamic>;
 class MyCarsScreen extends StatefulWidget {
   final String backendBaseUrl;
   final String userId;
+  final bool isOnboardingMandatory;
   const MyCarsScreen({
     super.key,
     required this.backendBaseUrl,
     required this.userId,
+    this.isOnboardingMandatory = false,
   });
 
   @override
@@ -435,6 +437,13 @@ class _MyCarsScreenState extends State<MyCarsScreen> {
       _snack('Seleziona la fascia di lunghezza della tua auto (obbligatoria).', isError: true);
       return;
     }
+    final hasVehicleName = _p1BrandCtrl.text.trim().isNotEmpty ||
+        _p1ModelCtrl.text.trim().isNotEmpty ||
+        _p1CustomMakeModelCtrl.text.trim().isNotEmpty;
+    if (!hasVehicleName) {
+      _snack('Inserisci marca/modello (dal catalogo o testo libero) per l\'auto principale.', isError: true);
+      return;
+    }
     setState(() => _savingP1 = true);
     try {
       final res = await http.post(
@@ -464,6 +473,9 @@ class _MyCarsScreenState extends State<MyCarsScreen> {
               ? 'Auto principale salvata. Targa modificata: $revokedCount condivisione/i revocata/e per sicurezza.'
               : 'Auto principale (P1) salvata con successo!',
         );
+        if (widget.isOnboardingMandatory && mounted) {
+          Navigator.pop(context, true);
+        }
       } else {
         _snack((data is Map ? data['error'] : null)?.toString() ?? 'Errore salvataggio auto principale', isError: true);
       }
@@ -696,14 +708,14 @@ class _MyCarsScreenState extends State<MyCarsScreen> {
                 Expanded(
                   child: TextField(
                     controller: _p1BrandCtrl,
-                    decoration: const InputDecoration(labelText: 'Marca (es. Fiat)', border: OutlineInputBorder(), isDense: true),
+                    decoration: const InputDecoration(labelText: 'Marca * (es. Fiat)', border: OutlineInputBorder(), isDense: true),
                   ),
                 ),
                 const SizedBox(width: 10),
                 Expanded(
                   child: TextField(
                     controller: _p1ModelCtrl,
-                    decoration: const InputDecoration(labelText: 'Modello (es. Panda)', border: OutlineInputBorder(), isDense: true),
+                    decoration: const InputDecoration(labelText: 'Modello * (es. Panda)', border: OutlineInputBorder(), isDense: true),
                   ),
                 ),
               ],
@@ -757,7 +769,7 @@ class _MyCarsScreenState extends State<MyCarsScreen> {
                   child: TextField(
                     controller: _p1PlateCtrl,
                     textCapitalization: TextCapitalization.characters,
-                    decoration: const InputDecoration(labelText: 'Targa', border: OutlineInputBorder(), isDense: true),
+                    decoration: const InputDecoration(labelText: 'Targa * (obbligatoria)', border: OutlineInputBorder(), isDense: true),
                   ),
                 ),
               ],
@@ -1065,7 +1077,7 @@ class _MyCarsScreenState extends State<MyCarsScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Le mie Auto (P1 / P2)'),
+        title: Text(widget.isOnboardingMandatory ? 'Step 2 • Scheda Veicolo (P1)' : 'Le mie Auto (P1 / P2)'),
         backgroundColor: Colors.indigo.shade800,
         foregroundColor: Colors.white,
         actions: [
@@ -1079,6 +1091,40 @@ class _MyCarsScreenState extends State<MyCarsScreen> {
               child: ListView(
                 padding: const EdgeInsets.all(14),
                 children: [
+                  if (widget.isOnboardingMandatory) ...[
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 12),
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFFF7ED),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: const Color(0xFFFB923C), width: 1.5),
+                      ),
+                      child: const Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Icon(Icons.directions_car_filled_outlined, color: Color(0xFFC2410C), size: 22),
+                          SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'Compilazione obbligatoria • Step 2 di 2',
+                                  style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5, color: Color(0xFF9A3412)),
+                                ),
+                                SizedBox(height: 3),
+                                Text(
+                                  'Compila Marca/Modello (*), Fascia lunghezza (*) e Targa (*) della tua auto principale (P1), poi premi "Salva Auto Principale".',
+                                  style: TextStyle(fontSize: 12.5, color: Color(0xFF9A3412)),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                     decoration: BoxDecoration(color: Colors.indigo.shade50, borderRadius: BorderRadius.circular(12)),

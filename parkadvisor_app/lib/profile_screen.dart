@@ -11,7 +11,8 @@ import 'scheduled_release_screen.dart';
 import 'credits_screen.dart';
 
 class ProfileScreen extends StatefulWidget {
-  const ProfileScreen({super.key});
+  final bool isOnboardingMandatory;
+  const ProfileScreen({super.key, this.isOnboardingMandatory = false});
   @override
   State<ProfileScreen> createState() => _ProfileScreenState();
 }
@@ -856,6 +857,28 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   Future<void> _saveProfile() async {
+    if (widget.isOnboardingMandatory) {
+      final mail = _emailController.text.trim();
+      final phoneDigits = _phoneController.text.trim().replaceAll(RegExp(r'[^0-9]'), '');
+      if (!mail.contains('@') || !mail.contains('.') || mail.length < 6) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: Colors.red.shade700,
+            content: const Text('Inserisci un indirizzo Email valido (obbligatorio).'),
+          ),
+        );
+        return;
+      }
+      if (phoneDigits.length < 6) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: Colors.red.shade700,
+            content: const Text('Inserisci un numero di Telefono valido (obbligatorio).'),
+          ),
+        );
+        return;
+      }
+    }
     setState(() => _isSaving = true);
     _autoShare = (_userLevel == 3);
     final prefs = await SharedPreferences.getInstance();
@@ -945,6 +968,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
             : 'Salvato sul telefono (sync cloud rimandata: $syncError)'),
       ),
     );
+    if (widget.isOnboardingMandatory && mounted) {
+      Navigator.pop(context, true);
+    }
   }
 
   @override
@@ -964,7 +990,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Profilo e Impostazioni'),
+        title: Text(widget.isOnboardingMandatory ? 'Step 1 • Scheda Utente' : 'Profilo e Impostazioni'),
         backgroundColor: Colors.blue.shade800,
         foregroundColor: Colors.white,
         actions: [
@@ -984,6 +1010,40 @@ class _ProfileScreenState extends State<ProfileScreen> {
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
         children: [
+          if (widget.isOnboardingMandatory) ...[
+            Container(
+              margin: const EdgeInsets.only(bottom: 12),
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFFF7ED),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: const Color(0xFFFB923C), width: 1.5),
+              ),
+              child: const Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(Icons.assignment_late_outlined, color: Color(0xFFC2410C), size: 22),
+                  SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Compilazione obbligatoria • Step 1 di 2',
+                          style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5, color: Color(0xFF9A3412)),
+                        ),
+                        SizedBox(height: 3),
+                        Text(
+                          'Inserisci Email (*) e Telefono (*) nella sezione Dati utente qui sotto e premi "Salva" in fondo per proseguire.',
+                          style: TextStyle(fontSize: 12.5, color: Color(0xFF9A3412)),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
           Card(
             color: Colors.blue.shade50,
             child: ListTile(
@@ -1046,18 +1106,42 @@ class _ProfileScreenState extends State<ProfileScreen> {
           // 1. DATI UTENTE
           Card(
             margin: EdgeInsets.zero,
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: widget.isOnboardingMandatory
+                  ? const BorderSide(color: Color(0xFF1D63ED), width: 1.8)
+                  : BorderSide.none,
+            ),
             child: Theme(
               data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
               child: ExpansionTile(
+                initiallyExpanded: widget.isOnboardingMandatory,
                 tilePadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
                 childrenPadding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
                 leading: Icon(Icons.person_outline, color: Colors.blue.shade800),
-                title: const Text('Dati utente', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+                title: Row(
+                  children: [
+                    const Text('Dati utente', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+                    if (widget.isOnboardingMandatory) ...[
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFFFF3E0),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: const Text(
+                          'Obbligatorio',
+                          style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: Color(0xFFC2410C)),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
                 subtitle: Text(
                   _emailController.text.trim().isNotEmpty
                       ? _emailController.text.trim()
-                      : 'Inserisci email* e telefono',
+                      : 'Inserisci email* e telefono* (obbligatori)',
                   style: const TextStyle(fontSize: 12),
                   overflow: TextOverflow.ellipsis,
                 ),
@@ -1083,7 +1167,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                   TextField(
                     controller: _phoneController,
                     keyboardType: TextInputType.phone,
-                    decoration: const InputDecoration(labelText: 'Telefono', border: OutlineInputBorder(), isDense: true),
+                    decoration: const InputDecoration(labelText: 'Telefono * (obbligatorio)', border: OutlineInputBorder(), isDense: true),
                   ),
                   const SizedBox(height: 10),
                   _buildAccountIdentityCard(),
